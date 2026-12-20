@@ -13,11 +13,6 @@ cacheSource = cacheSource.replace(/from "(\.\/[^"\r\n]+)"/gu, (_match, relative)
 const touch = "async function touchCachedImage(entry, options, fence) {";
 assert.equal(cacheSource.split(touch).length, 2);
 cacheSource = cacheSource.replace(touch, `${touch}\n  await globalThis.__privateImageTouchGate?.();`);
-if (process.argv.includes("--legacy-image-clear")) {
-  const guard = "function isCachedImageFenceCurrent(fence) {";
-  assert.equal(cacheSource.split(guard).length, 2);
-  cacheSource = cacheSource.replace(guard, `${guard}\n  return true;`);
-}
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const cacheUrl = moduleUrl(cacheSource), cache = await import(cacheUrl);
 const imageSource = fs.readFileSync(new URL("../android-client/www/js/image.js", import.meta.url), "utf8")

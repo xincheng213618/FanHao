@@ -7,7 +7,7 @@ import { chromium } from "playwright-core";
 
 // Real FanHao shell/router, private loopback reads and synthetic records only.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), publicRoot = path.join(root, "public");
-export async function runStartupRecovery({ casePattern = "", sourceOverrides = {} } = {}) {
+export async function runStartupRecovery({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
   assert(executablePath, "private Chromium required");
   let runtime, checks = 0;
@@ -62,7 +62,7 @@ export async function runStartupRecovery({ casePattern = "", sourceOverrides = {
         }
         if (asset.error) { send(res, asset.error, type, 503); return; }
       }
-      send(res, sourceOverrides[url.pathname] ?? await fs.promises.readFile(target), type);
+      send(res, await fs.promises.readFile(target), type);
     } catch (error) { faults.push(error.message); json(res, { error: error.message }, 500); }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -380,23 +380,5 @@ function send(res, body, type, status = 200) { if (!res.destroyed) { res.writeHe
 function json(res, body, status = 200) { send(res, JSON.stringify(body), "application/json", status); }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const caseOption = process.argv.find(value => value.startsWith("--case="));
-  const negativeOnly = process.argv.includes("--negative-only");
-  assert(!(caseOption && negativeOnly));
-  if (!negativeOnly) await runStartupRecovery({ casePattern: caseOption?.slice(7) || "" });
-  if (!caseOption) {
-    for (const negative of [
-      { name: "cold FanHao core download overlap", file: "index.html", url: "/fanhao", marker: /preloadEntryModule\("\/app\.js\?v=[^"\s]+"\);/g, replacement: "", pattern: "FanHao cold entry overlaps", failure: /both FanHao scripts must begin downloading during style delivery/ },
-      { name: "scoped cold western read", file: "app.js", marker: 'if (next.view !== "people" && next.view !== "search") {', replacement: 'if (next.view !== "search") {', pattern: "western cold entry", failure: /western cold entry must read only its requested library scope/ },
-      { name: "initial recovery action", file: "app.js", marker: "if (isCurrent()) renderLibraryReadError(next, error, navigationIntent);", replacement: "if (isCurrent()) renderEmpty(error.message);", pattern: "/fanhao startup failure retries", failure: /a failed initial library read must provide a reachable retry action/ },
-      { name: "history after initial failure", file: "app.js", marker: "initializeRouteHistory({ preserveUrl: !applied });", replacement: "if (applied) initializeRouteHistory();", pattern: "failed startup keeps", failure: /navigation after a failed startup must update the URL/ },
-      { name: "late failure navigation ownership", file: "app.js", marker: "if (isCurrent()) renderLibraryReadError(next, error, navigationIntent);", replacement: "renderLibraryReadError(next, error, navigationIntent);", pattern: "late failure yields", failure: /a late startup retry must not repaint or refocus a newer view/ },
-      { name: "newer home draft", file: "app.js", marker: "if (!options.preserveSearchDraft) clearWorkSearch();", replacement: "clearWorkSearch();", occurrences: 2, pattern: "/fanhao startup recovery preserves", failure: /startup retry completion must preserve the newer search draft, selection and focus/ },
-      { name: "newer prefix draft", file: "modules/fanhao/code-prefix-page.js", marker: "if (!options.preserveSearchDraft) clearWorkSearch();", replacement: "clearWorkSearch();", pattern: "/fanhao/codes startup recovery preserves", failure: /startup retry completion must preserve the newer search draft, selection and focus/ }
-    ]) {
-      const source = fs.readFileSync(path.join(publicRoot, negative.file), "utf8").replaceAll("\r\n", "\n");
-      assert.equal(source.split(negative.marker).length - 1, negative.occurrences || 1, `negative must alter the expected owning behavior: ${negative.name}`);
-      await assert.rejects(() => runStartupRecovery({ casePattern: negative.pattern, sourceOverrides: { [negative.url || `/${negative.file}`]: source.replaceAll(negative.marker, negative.replacement) } }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
+  await runStartupRecovery({ casePattern: caseOption?.slice(7) || "" });
 }

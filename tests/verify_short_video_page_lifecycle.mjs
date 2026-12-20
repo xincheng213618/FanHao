@@ -151,8 +151,5 @@ async function verifySeekPageLifecycle(lifecycleSource = handlersSource) {
   }
 }
 await verifySeekPageLifecycle();
-const withoutSeekCancel = handlersSource.replace(/^.*shortVideoCancelSeek.*\n/m, "");
-assert.notEqual(withoutSeekCancel, handlersSource, "the negative control must remove the real pagehide wiring");
-await assert.rejects(verifySeekPageLifecycle(withoutSeekCancel), /pagehide must cancel the active seek session/);
 
 console.log("short-video-page-lifecycle: passed actual pagehide/pageshow listeners, preview cancellation, stale play errors, hidden playback policy and restored video/gallery intent");

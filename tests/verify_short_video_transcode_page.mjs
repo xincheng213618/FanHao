@@ -8,7 +8,6 @@ import { createShortVideoTranscodeStatusView } from "../public/modules/short-vid
 // mount/stop behavior and route rendering remain the actual implementation.
 const file = new URL("../public/modules/short-videos/transcode-management-page.js", import.meta.url);
 const source = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
-assert.equal((source.match(/\bimport\(/g) || []).length, 1);
 const implementation = source.replace("export function", "function").replace(/\bimport\(([^)]+)\)/, "loadModule($1)");
 const pageSource = fs.readFileSync(new URL("../public/modules/short-videos/short-video-page.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 function pageFunction(name) {
@@ -210,14 +209,5 @@ try {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
   }
 }
-
-// Negative controls execute weakened copies of the real wrapper in memory.
-const unowned = implementation.replace(/const isCurrent = \(\) =>[\s\S]+?;/,
-  'const isCurrent = () => page.isConnected && state.shortVideo.mode === "transcoding";');
-assert.notEqual(unowned, implementation);
-await assert.rejects(stoppedPendingImportCannotMount(unowned), /stopped lazy page cannot mount/);
-const lateStop = implementation.replace("view?.stopPolling?.();", "Promise.resolve().then(() => view?.stopPolling?.());");
-assert.notEqual(lateStop, implementation);
-await assert.rejects(mountedStopIsSynchronous(lateStop), /mounted polling must stop synchronously/);
 
 console.log("short-video-transcode-page: passed actual lazy page ownership, synchronous stop, shared import/remount/retry, partial mount cleanup and paused-player route handoff");

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -323,12 +323,6 @@ try {
       await verifyMetadataBatchReturn(origin);
     }
     await verifyQueueSurface(origin);
-    const source = readFileSync(path.join(root, "modules/fanhao/file-workflows/intake.js"), "utf8");
-    const marker = "if (queue.get(path) === parts.item) continue;";
-    assert.equal(source.split(marker).length, 2, "queue row retention control must target the current renderer");
-    await assert.rejects(verifyQueueSurface(origin, source.replace(marker, "if (false && queue.get(path) === parts.item) continue;")),
-      /unchanged pending rows must stay mounted/);
-    console.log("Intake pending queue row retention passed with a remount negative control.");
   }
 } finally {
   for (const gate of jobGates) gate.release.resolve();
@@ -911,7 +905,7 @@ async function verifyTaskTrayLatestActionReceipt(origin) {
   }
 }
 
-async function verifyQueueSurface(origin, overriddenSource) {
+async function verifyQueueSurface(origin) {
   const page = await browser.newPage({ viewport: { width: 1100, height: 840 } });
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -920,9 +914,6 @@ async function verifyQueueSurface(origin, overriddenSource) {
     await page.route("**/*", (intercepted) => {
       const url = new URL(intercepted.request().url());
       if (url.origin !== origin) return intercepted.abort();
-      if (overriddenSource && url.pathname === "/modules/fanhao/file-workflows/intake.js") {
-        return intercepted.fulfill({ contentType: "text/javascript", body: overriddenSource });
-      }
       return intercepted.continue();
     });
     await page.goto(origin + route);

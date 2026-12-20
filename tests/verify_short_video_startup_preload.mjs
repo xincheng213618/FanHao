@@ -7,10 +7,9 @@ import { allowShortVideoSpeculativePrewarm } from "../public/modules/short-video
 // Guessed media URLs must not start a stream before canonical detail arrives.
 const source = fs.readFileSync(new URL("../public/short-video-app.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const earlyStart = source.indexOf("const shortVideoPlaybackPrimerPromise =");
-const scheduleStart = source.indexOf("function scheduleShortVideoPlaybackDecoderPrimer()");
 const primeStart = source.indexOf("function primeShortVideoPlaybackDecoder()");
-assert(earlyStart >= 0 && scheduleStart > earlyStart && primeStart > scheduleStart);
-const implementation = source.slice(earlyStart, scheduleStart) + source.slice(scheduleStart, primeStart);
+assert(earlyStart >= 0 && primeStart > earlyStart);
+const implementation = source.slice(earlyStart, primeStart);
 
 function fixture({ route = {}, saveData = false, effectiveType = "4g", idle = true } = {}) {
   let clock = 0, timerSequence = 0, idleSequence = 0, decoded = 0;
@@ -57,7 +56,6 @@ for (const route of [
   assert.equal(f.idleCallbacks.size, 0);
   assert(f.marks.some(([name, detail]) => name === "playback-decoder-primer-skipped" && detail.reason === "direct-video-uses-canonical-stream"));
 }
-assert(!source.includes("createDirectShortVideoPlaybackPrewarm") && !source.includes("/media/short-video-smooth/"), "the entry cannot guess a second rendition URL before detail metadata supplies the canonical source");
 
 for (const options of [{ saveData: true }, { effectiveType: "2g" }, { effectiveType: "slow-2g" }]) {
   const f = fixture(options);

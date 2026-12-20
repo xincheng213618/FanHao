@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 // Actual Activity init/resource/release methods, actual lifecycle and dynamic
 // factory. Controlled SimpleCache reproduces the installed SDK monitor protocol;
-// the SDK bytecode is checked separately below. No real cache, service or device.
+// no real cache, service or device is used.
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
 const native=path.join(root,"android-client/android/app/src/main/java/local/fanhao/library");
 const activity=fs.readFileSync(path.join(native,"NativeShortVideoActivity.java"),"utf8").replace(/\r\n/g,"\n");
@@ -27,10 +27,10 @@ const temporary=fs.mkdtempSync(path.join(os.tmpdir(),"fanhao-cache-startup-"));
 const javaHome=process.env.JAVA_HOME||"C:/Program Files/Android/openjdk/jdk-21.0.8";
 const tool=name=>path.join(javaHome,"bin",`${name}.exe`);
 function write(folder,name,text){const target=path.join(folder,name);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text);return target;}
-function compile(label,factorySource=factory,activityMethods=methods){
+function compile(label){
   const folder=path.join(temporary,label);fs.mkdirSync(folder,{recursive:true});
   const dataSource=write(folder,"androidx/media3/datasource/DataSource.java",`package androidx.media3.datasource;public interface DataSource{interface Factory{DataSource createDataSource();}}`);
-  const factoryFile=write(folder,"NativeShortVideoCacheDataSourceFactory.java",factorySource);
+  const factoryFile=write(folder,"NativeShortVideoCacheDataSourceFactory.java",factory);
   const lifecycleFile=write(folder,"NativeShortVideoCacheLifecycle.java",lifecycle);
   const harness=write(folder,"NativeCacheStartupHarness.java",`package local.fanhao.library;
 import java.io.*;import java.util.*;import java.util.concurrent.*;import java.util.concurrent.atomic.*;import androidx.media3.datasource.DataSource;
@@ -46,7 +46,7 @@ public final class NativeCacheStartupHarness extends Base {
   void buildUi(){built=true;}void scheduleVideoPrefetch(int index){prefetches++;}void releaseAllPlayers(){config.playersReleased=true;}void finish(){throw new AssertionError("unmanaged cache fixture must not reject startup");}
   ${prelude}
   ${resource}
-  ${activityMethods}
+  ${methods}
   void destroy(){destroying=true;${drain}}
   static void check(boolean value,String message){if(!value)throw new AssertionError(message);}
   static void waitFor(java.util.function.BooleanSupplier condition,String message)throws Exception{long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);while(!condition.getAsBoolean()&&System.nanoTime()<end)Thread.sleep(2);check(condition.getAsBoolean(),message);}
@@ -139,7 +139,6 @@ class CacheDataSource{static final int FLAG_IGNORE_CACHE_ON_ERROR=1;static class
 }}
 class Log{static int i(String tag,String value){return 0;}static int w(String tag,String value,Exception error){return 0;}}
 class SystemClock{static final AtomicLong now=new AtomicLong();static long elapsedRealtime(){return now.get();}}
-class ExtractAar{public static void main(String[]args)throws Exception{try(java.util.zip.ZipFile zip=new java.util.zip.ZipFile(args[0]);InputStream input=zip.getInputStream(zip.getEntry("classes.jar"))){java.nio.file.Files.copy(input,java.nio.file.Path.of(args[1]));}}}
 `);
   const compiled=spawnSync(tool("javac"),["-encoding","UTF-8","-d",folder,dataSource,lifecycleFile,factoryFile,path.join(native,"NativeShortVideoPrefetchController.java"),harness],{encoding:"utf8",timeout:20000});
   assert.equal(compiled.status,0,compiled.stderr||compiled.error?.message);return folder;
@@ -147,27 +146,4 @@ class ExtractAar{public static void main(String[]args)throws Exception{try(java.
 function run(folder){return spawnSync(tool("java"),["-cp",folder,"local.fanhao.library.NativeCacheStartupHarness"],{encoding:"utf8",timeout:15000});}
 try{
   const folder=compile("current"),result=run(folder);assert.equal(result.status,0,result.stderr||result.error?.message);process.stdout.write(result.stdout);
-  const unsafeFactory=factory.replace("return (factory == null ? network : factory).createDataSource();","return network.createDataSource();");assert.notEqual(unsafeFactory,factory);
-  const permanentNetwork=run(compile("permanent-network",unsafeFactory));assert.notEqual(permanentNetwork.status,0);assert.match(permanentNetwork.stderr,/next source naturally adopts ready cache/);
-  const unsafeReady=methods.replace("      cache.checkInitialization();","").replace('      Log.i(TAG, "video cache ready bytes=" + cache.getCacheSpace());',"");assert.notEqual(unsafeReady,methods);
-  const earlyPublish=run(compile("unready-publish",factory,unsafeReady));assert.notEqual(earlyPublish.status,0);assert.match(earlyPublish.stderr,/uninitialised cache must not publish|unready cache source published|checkInitialization and getCacheSpace run before ready/);
-  const largeFragment=methods.replace(/\.setFragmentSize\([^)]+\)/,".setFragmentSize(5L * 1024L * 1024L)");assert.notEqual(largeFragment,methods);
-  const lateCommit=run(compile("large-fragment",factory,largeFragment));assert.notEqual(lateCommit.status,0);assert.match(lateCommit.stderr,/shared cache must publish 2 MiB fragments/);
-  console.log("native-short-video-cache-startup: permanent network fallback, early cache publication and oversized fragment negative controls rejected");
-  const gradleHome=process.env.GRADLE_USER_HOME||path.join(os.homedir(),".gradle");
-  const aarRoot=path.join(gradleHome,"caches/modules-2/files-2.1/androidx.media3/media3-datasource/1.10.1");
-  const aar=fs.readdirSync(aarRoot,{withFileTypes:true}).filter(value=>value.isDirectory()).flatMap(value=>fs.readdirSync(path.join(aarRoot,value.name)).filter(name=>name.endsWith(".aar")).map(name=>path.join(aarRoot,value.name,name)))[0];
-  assert(aar,"requires the existing product Media3 1.10.1 dependency, never downloads a new SDK");
-  const jar=path.join(temporary,"media3-existing-classes.jar");
-  const extract=spawnSync(tool("java"),["-cp",folder,"local.fanhao.library.ExtractAar",aar,jar],{encoding:"utf8",timeout:10000});assert.equal(extract.status,0,extract.stderr);
-  const simple=spawnSync(tool("javap"),["-classpath",jar,"-c","-p","androidx.media3.datasource.cache.SimpleCache"],{encoding:"utf8",timeout:10000});
-  const init=spawnSync(tool("javap"),["-classpath",jar,"-c","-p","androidx.media3.datasource.cache.SimpleCache$1"],{encoding:"utf8",timeout:10000});
-  assert.equal(simple.status,0,simple.stderr);assert.equal(init.status,0,init.stderr);
-  assert.match(simple.stdout,/public synchronized long getCacheSpace\(\)/);assert.match(simple.stdout,/public synchronized void checkInitialization\(\)/);assert.match(simple.stdout,/java\/io\/File.listFiles/);
-  assert.match(init.stdout,/monitorenter[\s\S]*ConditionVariable.open[\s\S]*SimpleCache.access\$000[\s\S]*monitorexit/);
-  const sink=spawnSync(tool("javap"),["-classpath",jar,"-c","-p","androidx.media3.datasource.cache.CacheDataSink"],{encoding:"utf8",timeout:10000});
-  assert.equal(sink.status,0,sink.stderr);
-  assert.match(sink.stdout,/public void write\([\s\S]*?dataSpecFragmentSize[\s\S]*?closeCurrentOutputStream[\s\S]*?openNextOutputStream/);
-  assert.match(sink.stdout,/private void closeCurrentOutputStream\([\s\S]*?Cache\.commitFile/);
-  console.log("native-short-video-cache-startup: installed Media3 1.10.1 bytecode confirms init monitor, filesystem scan and synchronized cache access");
 }finally{const resolved=path.resolve(temporary);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});}

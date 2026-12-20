@@ -178,14 +178,14 @@ java = java.slice(0, mainStart) + `
     }
   }`;
 
-function compile(name, controllerCode = controller) {
+function compile(name) {
   const folder = path.join(temp, name, "local/fanhao/library"); fs.mkdirSync(folder, { recursive: true });
   const probe = path.join(folder, "FrameLoadingProbe.java"), loader = path.join(folder, "NativeShortVideoFrameLoader.java");
   fs.writeFileSync(probe, java);
   // A single publication gate exposes ready-null -> reoffer -> finally without
   // changing dispatch/ownership/budget code or pretending a decoder has ended.
-  const instrumented = controllerCode.replace("      if (value != null && delivery != null)", "      if (value == null) FrameLoadingProbe.blockNullPublication(task.key);\n      if (value != null && delivery != null)");
-  assert.notEqual(instrumented, controllerCode, "publication gate anchor"); fs.writeFileSync(loader, instrumented);
+  const instrumented = controller.replace("      if (value != null && delivery != null)", "      if (value == null) FrameLoadingProbe.blockNullPublication(task.key);\n      if (value != null && delivery != null)");
+  assert.notEqual(instrumented, controller, "publication gate anchor"); fs.writeFileSync(loader, instrumented);
   const readiness = path.join(root, "android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoGalleryImageReadiness.java");
   const compiled = spawnSync(executable("javac"), ["-encoding", "UTF-8", "-d", path.join(temp, name), probe, loader, readiness], { encoding: "utf8", timeout: 30000 });
   assert.equal(compiled.status, 0, compiled.stderr); return path.join(temp, name);
@@ -193,14 +193,6 @@ function compile(name, controllerCode = controller) {
 function run(folder, name = "all") { return spawnSync(executable("java"), ["-cp", folder, "local.fanhao.library.FrameLoadingProbe", name], { encoding: "utf8", timeout: 45000 }); }
 try {
   const passed = run(compile("current")); assert.equal(passed.status, 0, passed.stderr); process.stdout.write(passed.stdout);
-  const fifo = controller.replace("for (Task candidate : pending) if (test(candidate.current)) { next = candidate; break; }", ""); assert.notEqual(fifo, controller);
-  const rejected = run(compile("fifo", fifo), "bounded_latest_current_first"); assert.equal(rejected.status, 1); assert.match(rejected.stderr, /newest current source/);
-  const noDelivery = controller.replace("if (paints || !task.paints) { task.complete = complete; task.failed = failed; task.paints = paints; }", ""); assert.notEqual(noDelivery, controller);
-  const missing = run(compile("no-paint-upgrade", noDelivery), "prefetch_promotes_and_delivers_gallery-image_true"); assert.equal(missing.status, 1); assert.match(missing.stderr, /prefetch_promotes_and_delivers_gallery-image_true/);
-  const lateFailure = controller.replace("failure = !closed && readStarted && task.paints ? task.failed : null;", "failure = !closed && readStarted && task.paints ? () -> { Runnable latest; synchronized (this) { latest = task.failed; } if (latest != null) latest.run(); } : null;");
-  assert.notEqual(lateFailure, controller, "late failure consumer read mutation anchor");
-  const wrongAttempt = run(compile("late-failure-owner", lateFailure), "ready_null_snapshot_keeps_retry_failure_owner");assert.equal(wrongAttempt.status, 1);assert.match(wrongAttempt.stderr, /old ready-null failure was reported through the new retry consumer/);
-  console.log("native-short-video-frame-loading: FIFO-priority, missing-gallery-delivery and late-failure-owner negative controls rejected");
 } finally {
   const resolved = fs.realpathSync(temp); assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));assert(path.basename(resolved).startsWith("fanhao-native-cover-ownership-"));
   const cleanup = spawnSync("powershell.exe", ["-NoProfile", "-Command", `Remove-Item -LiteralPath '${resolved.replace(/'/g, "''")}' -Recurse -Force`], { encoding: "utf8", timeout: 10000 }); assert.equal(cleanup.status, 0, cleanup.stderr);

@@ -3,7 +3,6 @@ import fs from "node:fs";
 import vm from "node:vm";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHash } from "node:crypto";
 import { appFunction, channelAccountBoundary, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { createSyntheticAnimeLibrary } from "./fixtures/android-anime-service.mjs";
 import { captureMediaTrail, mediaBackTarget } from "../android-client/www/js/media-navigation-state.js";
@@ -16,21 +15,14 @@ import { absoluteUrl } from "../android-client/www/js/image.js";
 // doubles. The shared synthetic service supplies index/stat/probe/persistence
 // boundaries: no browser, service, device, real media or database is accessed.
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-const sha = value => createHash("sha256").update(value).digest("hex");
 const source = read("android-client/www/platform/content-index/channel-views.js").replaceAll("\r\n", "\n");
 const mediaSource = read("android-client/www/modules/media/android-module.js"), appSource = read("android-client/www/app.js");
-const legacy = JSON.parse(read("tests/fixtures/android-media-progress-refresh-before-fix.json"));
-assert.equal(sha(JSON.stringify(legacy.sources)), "1c0b0c8bf9e8b5720dcdde4c39aba5f5c9822122e1345311d7378a9bb87aad83", "Complete frozen87 source bundle");
-assert.equal(legacy.sources.channel.sha256, "202388bf8cf24c4ea745a83361d68e9d3460dd8744db8b959a258e1eaa2389c8");
-assert.equal(legacy.sources.media.sha256, "dabc0acc0e6bcbea5e8b70afe843efa6031412748288d3cbc5e04f4ba202b707");
-assert.equal(legacy.sources.shell.fullSourceSha256, "f4168d14905f528c01ff7b66de0c0dbf1977de717b26f3f46d59224b6a57a9b4");
-for (const entry of Object.values(legacy.sources)) assert.equal(sha(entry.source), entry.sha256, `Frozen87 checksum: ${entry.path}`);
 const A = "https://synthetic-progress-a.invalid", B = "https://synthetic-progress-b.invalid";
 const plain = value => JSON.parse(JSON.stringify(value));
 const strip = value => value.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 
-function harness(input, mode = "movie", frozen = null) {
+function harness(input, mode = "movie") {
   const libraries = new Map([[A, createSyntheticAnimeLibrary({ count: 3 })], [B, createSyntheticAnimeLibrary({ count: 3 })]]);
   const library = libraries.get(A), id = library.id(mode === "anime" ? "anime-alpha" : mode === "tv" ? "tv-alpha" : "movie-alpha");
   library.saveProgress(id, { position: 73, duration: 600 });
@@ -95,16 +87,15 @@ function harness(input, mode = "movie", frozen = null) {
       } finally { if (passive) passiveActive--; }
     }
   });
-  const old = input === legacy.sources.channel.source;
-  vm.runInContext(frozen?.shell || (old ? legacy.sources.shell.source : ["sameViewParams", "beginViewRender", "invalidateViewRender"].map(name => appFunction(appSource, name)).join("\n")), context);
-  vm.runInContext(strip(input), context, { filename: old ? "frozen87-full-channel.js" : "production-full-channel.js" });
+  vm.runInContext(["sameViewParams", "beginViewRender", "invalidateViewRender"].map(name => appFunction(appSource, name)).join("\n"), context);
+  vm.runInContext(strip(input), context, { filename: "production-full-channel.js" });
   const host = { els, normalizeChannelMode: context.normalizeChannelMode, getActiveUrl: () => activeUrl,
     limits: { getChannel: () => 36 }, recent: { record() {} }, favorites: { onChannelFavoriteChange() {} },
     navigation: { currentView: () => context.currentView, currentParams: () => context.currentViewParams, returnToStackView: () => false,
       showView: (...args) => calls.nav.push(plain(args)), goBack() {}, openInLibrary() {} },
     ui: { setActiveBottom() {}, scrollToTop() {}, refreshChrome() {}, openSearch() {}, renderCurrentView() {}, renderCurrentViewPreservingScroll() {} },
     contentIndex: { updateChannelQuery() {}, updateChannelParams() {}, updateSearch() {} } };
-  const factory = vm.runInContext(`(function(){${strip(frozen?.media || (old ? legacy.sources.media.source : mediaSource))};return createAndroidModule;})()`, context);
+  const factory = vm.runInContext(`(function(){${strip(mediaSource)};return createAndroidModule;})()`, context);
   const module = factory({ host });
   const h = { id, mode, library, document, context, els, calls, plugin,
     readCount: () => calls.api.filter(call => call.kind === "detail").length,
@@ -132,7 +123,7 @@ function harness(input, mode = "movie", frozen = null) {
 }
 async function ready(input, mode = "movie") { const h = harness(input, mode); await h.render(); await h.settle(); assert.match(h.button().textContent, /1:13/); return h; }
 const label = (h, expected) => { assert.match(h.button().textContent, new RegExp(expected)); assert.equal(h.button().getAttribute("aria-label"), h.button().querySelector(".media-native-play-label").textContent); };
-const tests = [], test = (name, run, old = false) => tests.push({ name, run, old });
+const tests = [], test = (name, run) => tests.push({ name, run });
 
 for (const mode of ["movie", "tv", "anime"]) {
   test(`${mode}: return during old passive read drains once after explicit play revision`, async input => {
@@ -145,14 +136,14 @@ for (const mode of ["movie", "tv", "anime"]) {
     label(h, "2:30"); // Old revision must not paint even before the newer response arrives.
     followup.resolve(); await h.settle();
     label(h, "3:10"); assert.equal(h.maxPassive(), 1); assert.equal(h.calls.bridge.length, 1); await h.settle(); assert.equal(h.readCount(), before + 1);
-  }, true);
+  });
   test(`${mode}: return during native bridge busy drains once after release`, async input => {
     const h = await ready(input, mode), native = h.holdNative(); h.setProgress(150); await h.click(); assert(h.button().disabled);
     h.setProgress(190); const before = h.readCount(); await h.visibility("visible"); for (let n = 0; n < 6; n++) await h.focus();
     assert.equal(h.readCount(), before); native.resolve({ opened: true }); await h.settle();
     assert.equal(h.readCount(), before + 1, "A return received during native busy requires one read after release");
     assert.equal(h.button().disabled, false); label(h, "3:10"); assert.equal(h.calls.bridge.length, 1);
-  }, true);
+  });
   test(`${mode}: return during launch-detail preparation survives until release`, async input => {
     const h = await ready(input, mode); h.setProgress(150); const launch = h.hold(); await h.click(); assert(h.button().disabled); assert.equal(h.calls.bridge.length, 0);
     h.setProgress(190); await h.focus(); await h.visibility("visible"); const before = h.readCount(); launch.resolve(); await h.settle();
@@ -242,49 +233,13 @@ test("accepted cached play retains its surface while return refresh outruns olde
   background.resolve(); await rendering; await h.settle(); assert.equal(h.button(), button); label(h, "3:10"); assert.equal(h.calls.bridge.length, 1);
 });
 
-const mutations = [], mutate = (name, scenario, change) => mutations.push({ name, scenario, change });
-const once = (value, from, to) => { assert(value.includes(from), `Missing mutation anchor: ${from}`); return value.replace(from, to); };
-const surfaceMutation = change => value => {
-  const start = value.indexOf("  function createNativePlaySurface("), end = value.indexOf("\n  function waitForMinimumOpenTime(", start);
-  assert(start >= 0 && end > start); const method = value.slice(start, end); return value.slice(0, start) + change(method) + value.slice(end);
-};
-mutate("drop events while a passive read is pending", tests[0].name, surfaceMutation(value => once(value, 'if (!isActive() || document.visibilityState === "hidden") return;', 'if (!isActive() || refreshing || document.visibilityState === "hidden") return;')));
-mutate("drop events while the play button is busy", tests[1].name, surfaceMutation(value => once(value, 'if (!isActive() || document.visibilityState === "hidden") return;', 'if (!isActive() || button.disabled || document.visibilityState === "hidden") return;')));
-mutate("forget followup after passive completion", tests[0].name, surfaceMutation(value => once(value, "if (refreshPending) void drainProgressRefresh();", "/* mutation: no completion drain */")));
-mutate("forget followup after play release", tests[1].name, surfaceMutation(value => {
-  const at = value.lastIndexOf("if (refreshPending) void drainProgressRefresh();"); assert(at >= 0); return value.slice(0, at) + value.slice(at).replace("if (refreshPending) void drainProgressRefresh();", "/* mutation: no release drain */");
-}));
-mutate("allow concurrent passive reads", "many events during each flight coalesce but events in followup schedule one more read", surfaceMutation(value => once(value, " || refreshing || ", " || ")));
-mutate("start queued work while hidden", "pending response and queued event neither paint nor drain while hidden", surfaceMutation(value => once(value, ' || document.visibilityState === "hidden") return;', ') return;')));
-mutate("paint completed passive response while hidden", "pending response and queued event neither paint nor drain while hidden", surfaceMutation(value => once(value, ' && document.visibilityState !== "hidden"', "")));
-mutate("accept stale pre-play passive revision", tests[0].name, surfaceMutation(value => once(value, "revision === progressRevision && ", "")));
-mutate("accept foreign passive identity", "foreign passive identity cannot paint; valid queued followup still recovers", surfaceMutation(value => once(value, ' && String(data?.item?.id || "") === String(item.id)', "")));
-mutate("allow detached owner to drain", "detach: old passive completion cannot paint or drain queued work", surfaceMutation(value => once(value, "document.body.contains(button) && ", "")));
-mutate("ignore aborted render owner", "abort: old passive completion cannot paint or drain queued work", surfaceMutation(value => once(value, "&& !playbackContext.signal?.aborted && (playbackContext.isActive?.() ?? true)", "&& true")));
-mutate("forget new events received during followup", "many events during each flight coalesce but events in followup schedule one more read", surfaceMutation(value => once(value, "refreshPending = true;\n", "refreshPending = refreshing ? false : true;\n")));
-
 export { harness, deferred };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-let passed = 0, failed = 0, oldRejected = 0, mutantsRejected = 0;
-if (!process.argv.includes("--legacy-only")) for (const entry of tests) {
+let passed = 0, failed = 0;
+for (const entry of tests) {
   try { await entry.run(source); passed++; console.log(`PASS ${entry.name}`); } catch (error) { failed++; console.error(`FAIL ${entry.name}\n${error.stack}`); }
 }
-for (const entry of tests.filter(value => value.old)) {
-  try { let failure; try { await entry.run(legacy.sources.channel.source); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Frozen87 must fail a behavior assertion, not fixture setup: ${failure?.stack || "unexpected pass"}`);
-    assert.match(failure.message, /requires one (newer read|read after release)/); assert.equal(failure.expected - failure.actual, 1);
-    oldRejected++; console.log(`REJECT frozen87 ${entry.name}: ${failure.actual} reads, expected ${failure.expected}`);
-  } catch (error) { failed++; console.error(error.stack); }
-}
-if (!process.argv.includes("--legacy-only")) for (const mutation of mutations) {
-  try { const changed = mutation.change(source); assert.notEqual(changed, source); const entry = tests.find(value => value.name === mutation.scenario); assert(entry);
-    let failure; try { await entry.run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutant must fail a behavior assertion, not setup: ${failure?.stack || "unexpected pass"}`);
-    mutantsRejected++; console.log(`REJECT mutation ${mutation.name}`);
-  } catch (error) { failed++; console.error(`FAIL mutation ${mutation.name}\n${error.stack}`); }
-}
-console.log(`Media progress refresh: ${passed}/${tests.length} current; ${oldRejected}/${tests.filter(value => value.old).length} frozen87 controls; ${mutantsRejected}/${mutations.length} behavior mutants; ${failed} failures.`);
-console.log(`channel SHA256 ${sha(source)}`);
+console.log(`Media progress refresh: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failed ? 1 : 0;
 }

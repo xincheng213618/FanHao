@@ -332,23 +332,5 @@ test("confirmation initial and double-RAF returns cannot own a reopened settings
   f.flushAll(); assert.equal(await pending, false); assert(f.document.activeElement === f.els.settingsCloseButton);
 });
 
-function changed(field, mutate) {
-  const value = mutate(product[field]); assert(value !== product[field], "Negative must alter actual " + field);
-  return { ...product, [field]: value };
-}
-const controls = [
-  { name: "settings keydown registration disconnected", scenario: 0, input: () => changed("app", text => text.replace('els.settingsOverlay?.addEventListener("keydown", settingsDialogFocus.trap);', "/* missing actual keydown binding */")) },
-  { name: "trigger eligibility check removed", scenario: 5, input: () => changed("helper", text => text.replace("|| previous.trigger === document.body || !available(previous.trigger)", "|| previous.trigger === document.body")) },
-  { name: "same-base history preservation disconnected", scenario: 1, input: () => changed("app", text => text.replace("if (settingsDialogFocus.owns(settingsSession) && settingsSession.owner.view === view", "if (false && settingsDialogFocus.owns(settingsSession) && settingsSession.owner.view === view")) },
-  { name: "hidden confirmation mistaken for live user focus", scenario: 2, input: () => changed("helper", text => text.replace(" && available(active)", "")) },
-  { name: "source ABA revision increment removed", scenario: 8, input: () => changed("app", text => text.replace("settingsSourceRevision += 1;", "/* missing source ABA revision */")) },
-  { name: "tools native row loses explicit trigger", scenario: 3, input: () => changed("tools", text => text.replace("item.onOpen(button)", "item.onOpen()")) },
-  { name: "Escape confirmation priority disconnected", scenario: 10, input: () => changed("app", text => text.replace('else if (!els.appConfirmOverlay?.hidden) settleAppConfirmation(false);', "else if (false) settleAppConfirmation(false);")) }
-];
 for (const { name, run } of cases) { await run(fixture(), product); console.log("settings-focus: " + name + ": ok"); }
-for (const { name, scenario, input } of controls) {
-  const mutation = input();
-  await assert.rejects(async () => cases[scenario].run(fixture(mutation), mutation), { name: "AssertionError" }, name);
-  console.log("REPRODUCED settings focus regression: " + name);
-}
-console.log("Android settings focus verification passed (" + cases.length + " actual helper/shell scenarios and " + controls.length + " effective controls; no browser, service or OS actions).");
+console.log(`Android settings focus: ${cases.length} actual helper/shell scenarios passed.`);

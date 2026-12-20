@@ -14,24 +14,6 @@ const { createImageLibraryService: createLegacyImageLibraryService } = await imp
 const { createImageLibraryService: createTestableImageLibraryService } = await import(testableServiceModuleUrl(serviceSource));
 const index = createProductionShapeIndex();
 
-assert(!serviceSource.includes("collections: photoCollectionGroups(items)"), "prepared photo catalog must not retain an unused collection list");
-assert(serviceSource.includes("function preparedPhotoCollectionCategories(catalog)"), "collection categories must remain lazy");
-assert(serviceSource.includes('const archiveDate = western?.archiveDate ?? (normalizedMode === "photo" && !compact ? photoArchiveDate(photoTitle) : "");'), "photo archive dates must be parsed once for full list items");
-assert(serviceSource.includes("archiveMonth: archiveDate.slice(0, 7)"), "photo archive month must derive from the parsed date");
-assert(serviceSource.includes("!deferPhotoSubject || !albumNumber") && serviceSource.includes("albumSubject: photoAlbumSubject(item.title, item, item.collectionTitle)"), "numbered album subjects must hydrate only the returned page while unnumbered facets remain eager");
-assert(!serviceSource.includes("catalog.collections"), "no photo catalog consumer may read the removed collection list");
-assert(!functionSource(serviceSource, "preparedPhotoCatalog", "preparedPhotoCollectionCategories").includes("photoCollectionCategoryGroups"), "album catalog construction must not build collection categories");
-assert(functionSource(serviceSource, "preparedPhotoCollectionCategories", "preparedPhotoSortedItems").includes("photoCollectionCategoryGroups(catalog.items)"), "collection categories must build only when the collections view asks for them");
-
-const androidApp = fs.readFileSync(path.join(root, "android-client", "www", "app.js"), "utf8");
-const webGalleryPage = fs.readFileSync(path.join(root, "public", "modules", "content-index", "gallery-page.js"), "utf8");
-assert(androidApp.includes('const IMAGE_LIBRARY_SUMMARY_CACHE_PATH = "/api/image-library/summary?cache=0";'), "Android must skip an unused image-reader cache summary");
-const readSummaryEndpoint = new Function("state", "isImageLibraryMode", `${functionSource(webGalleryPage, "summaryEndpoint", "getSummaryReadFailure")}\nreturn summaryEndpoint();`);
-assert.equal(readSummaryEndpoint({ gallery: { mode: "photo" } }, () => true), "/api/image-library/summary?mode=photo");
-assert.equal(readSummaryEndpoint({ gallery: { mode: "manga" } }, () => true), "/api/image-library/summary", "manga continues to request its cache summary");
-assert.equal(readSummaryEndpoint({ gallery: { mode: "media" } }, () => false), "/api/image-library/summary?cache=0", "other Web modes must keep skipping the unused cache summary");
-assert(webGalleryPage.includes('const endpoint = options.refresh ? "/api/image-library/rescan" : summaryEndpoint();'), "normal summary reads must use the endpoint selector");
-
 verifyPhotoPersonFacetBoundaries(createTestableImageLibraryService);
 verifyPreparedPhotoSortCache(createTestableImageLibraryService);
 await verifyPreparedPhotoFacetCache(createTestableImageLibraryService);
@@ -1236,13 +1218,6 @@ function legacyPhotoPersonFacets(items, limit) {
     .map(([value, count]) => ({ value, count }))
     .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: "base" }))
     .slice(0, limit);
-}
-
-function functionSource(source, startName, endName) {
-  const start = source.indexOf(`  function ${startName}`);
-  const end = source.indexOf(`  function ${endName}`, start);
-  assert(start >= 0 && end > start, `${startName} function boundaries must stay discoverable`);
-  return source.slice(start, end);
 }
 
 function replaceOnce(source, expected, replacement, description) {

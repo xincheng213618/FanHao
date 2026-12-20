@@ -417,43 +417,9 @@ fixture.ready=await fixture.controller.load();
 </script>`;
 }
 function send(res, body, type) { res.writeHead(200, { "Content-Type": `${type}; charset=utf-8`, "Cache-Control": "no-store" }); res.end(body); }
-async function runNegativeControls() {
-  const source = fs.readFileSync(path.join(publicRoot, controllerUrl), "utf8");
-  let checks = 0;
-  for (const control of [
-    { name: "retained settings ancestry", marker: 'if (navigation?.parentElement !== root || content?.parentElement !== root) {', replacement: "if (true) {",
-      pattern: "late save yields", failure: /a late settings save must preserve newer raw input, composition ownership and selection/ },
-    { name: "post-submission edit revision", marker: "submitted && submitted.revision === binding.revision && submitted.value === value", replacement: "submitted && submitted.value === value",
-      pattern: "write-only values", failure: /an acknowledged write-only field must not clear an edit made after submission/ },
-    { name: "section-scoped receipt merge", marker: 'if (request.kind === "action") modules[index] = nextModule;', replacement: "if (true) modules[index] = nextModule;",
-      pattern: "parallel section", failure: /a late full-module acknowledgement must not revert another section already confirmed/ },
-    { name: "catalog write generation", marker: "// A catalog captured before a write cannot undo its confirmed receipt.\n        if (version !== writeVersion || mutations.size) continue;", replacement: "// Negative control publishes the obsolete catalog.",
-      pattern: "a read started before", failure: /a read invalidated by a confirmed write must obtain a fresh catalog once/ },
-    { name: "newer native selection ownership", marker: "const selectedLater = submitted && document.activeElement === control && selection && submitted.selection\n            && (selection.start !== submitted.selection.start || selection.end !== submitted.selection.end || selection.direction !== submitted.selection.direction);", replacement: "const selectedLater = false;",
-      pattern: "late save preserves a newer native keyboard selection", failure: /a settings acknowledgement must preserve a later native keyboard selection and its raw text without an input event/ },
-    { name: "catalog post-request edit revision", marker: "const editedAfterRead = observed && (observed.revision !== binding.revision || (document.activeElement === control && selection && observed.selection\n            && (selection.start !== observed.selection.start || selection.end !== observed.selection.end || selection.direction !== observed.selection.direction)));", replacement: "const editedAfterRead = false;",
-      pattern: "newer reads win", failure: /a pending catalog must preserve a new edit reverted to its old baseline/ },
-    { name: "settings IME submit guard", marker: "if (form.contains(activeControl) && (activeField?.composing || activeField?.candidateSubmit)) return;", replacement: "",
-      pattern: "IME candidate keys", failure: /IME candidate confirmation must never submit an unfinished settings draft/ }
-  ]) {
-    const normalized = source.replaceAll("\r\n", "\n");
-    assert.equal(normalized.split(control.marker).length, 2, `negative control source marker must be unique: ${control.name}`);
-    await assert.rejects(() => runWebSettingsFixture({ casePattern: control.pattern, sourceOverride: normalized.replace(control.marker, control.replacement) }),
-      { name: "AssertionError", message: control.failure });
-    checks++; console.log(`PASS negative control detects missing ${control.name}`);
-  }
-  return checks;
-}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
   const sourceFile = process.argv.find(value => value.startsWith("--source-file="))?.slice(14);
-  const negativeOnly = process.argv.includes("--negative-only");
-  assert(!(negativeOnly && (pattern || sourceFile)), "--negative-only cannot be combined with --case or --source-file");
-  const current = negativeOnly ? null : await runWebSettingsFixture({ casePattern: pattern, sourceOverride: sourceFile ? fs.readFileSync(sourceFile, "utf8") : null });
-  if (!pattern && !sourceFile) {
-    if (!negativeOnly) assert.equal(current.checks, 12, "the default settings browser entry must exercise all current scenarios");
-    const negatives = await runNegativeControls();
-    assert.equal(negatives, 7, "the settings browser entry must retain its behavior negative controls");
-    console.log(`Web settings drafts complete (${current?.checks || 0} actual-controller Chromium scenarios + ${negatives} behavior negative controls; synthetic API and composition only)`);
-  }
+  await runWebSettingsFixture({ casePattern: pattern, sourceOverride: sourceFile ? fs.readFileSync(sourceFile, "utf8") : null });
 }

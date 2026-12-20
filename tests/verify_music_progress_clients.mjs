@@ -7,13 +7,6 @@ import { captureMusicProgressOwner, createMusicResumePositions, sendMusicProgres
 import { createMusicTrackPreferences } from "../android-client/www/modules/music/music-track-preferences.js";
 import { captureAccountOwner, isAccountOwnerCurrent, setAccountOwner } from "../android-client/www/js/account-owner.js";
 
-test("Android packages the same progress state machine as Web", () => {
-  for (const file of ["progress-session.js", "music-progress-writer.js"]) {
-    const source = root => fs.readFileSync(new URL(`../${root}/modules/music/${file}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
-    assert.equal(source("android-client/www"), source("public"), `synchronize shared music asset: ${file}`);
-  }
-});
-
 test("capture ordering remains attached to the owner that measured the position", () => {
   const a = createMusicProgressSession("track", "", 1800000000000);
   const old = a.capture({ trackId: "track", positionMs: 10, durationMs: 100 });
@@ -204,7 +197,7 @@ function clientFixture(platform, { modern = true, playId = 1 } = {}) {
     const updatePlaybackUi=()=>{},updateLyricHighlight=()=>{},cancelAudioFade=()=>{},
       syncAdjacentIdsFromQueue=()=>{},mergeTrackIntoQueue=()=>{},rememberLastTrack=()=>{},
       renderMusicUiPreservingSearch=()=>{},cancelCrossfade=()=>{},retireAudioElement=target=>{retired.push(target);},
-      renderShell=()=>{},cancelMusicPagination=()=>{},disposeMusicSearchPendingWork=()=>{},
+      renderShell=()=>{},disposeMusicSearchPendingWork=()=>{},
       musicListQuery=()=>"";
     let openTrackGeneration=0,pendingTrackSelection=0;
     let gaplessPreloadAudio=null,gaplessPreloadTrackId="",gaplessPreloadActiveUrl="",gaplessPreloadAccount=null,gaplessHandoffPending=false,

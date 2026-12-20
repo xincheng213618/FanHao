@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:http";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -13,23 +12,11 @@ import { MUSIC_LIBRARY_SEARCH_DEBOUNCE_MS } from "../public/modules/music/consta
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
 
-export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = false, legacySearchAppend = false, sourceOverrides = {}, casePattern = "" } = {}) {
+export async function runMusicReaderFixture({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"]
     .filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge required for private music browser fixture");
-  const overrides = new Map(sourceOverrides instanceof Map ? sourceOverrides : Object.entries(sourceOverrides));
-  for (const relative of [...(legacyMusic ? ["public/modules/music/music-page.js", "public/modules/music/actions.js"] : []), ...(legacyHost ? ["public/js/standalone-host.js"] : [])]) {
-    const result = spawnSync("git", ["show", `HEAD:${relative}`], { cwd: root, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr); overrides.set(`/${relative.slice(7)}`, result.stdout);
-  }
-  if (legacySearchAppend) {
-    // Send a search page through the raw append branch without changing ownership.
-    const source = fs.readFileSync(path.join(publicRoot, "modules/music/actions.js"), "utf8");
-    const marker = "view.appendSearchTrackPage?.(mergedTracks, previousSearchCount)";
-    assert.equal(source.split(marker).length, 2);
-    overrides.set("/modules/music/actions.js", source.replace(marker, "view.appendLibraryTrackPage(incomingTracks, previousRawTracks.length)"));
-  }
   const held = new Set(), requests = new Map(), faults = [], unexpected = [];
   const pageStartupFailures = new WeakMap();
   const methodRequests = [], playlistMutations = [];
@@ -192,7 +179,6 @@ export async function runMusicReaderFixture({ legacyMusic = false, legacyHost = 
       if (url.pathname.startsWith("/synthetic/") || (testOwner && url.pathname.startsWith("/media/music-cover/")) || url.pathname === "/assets/music/turntable-dark-v1.png") {
         sendText(res, '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="#729b7c"/></svg>', "image/svg+xml", "public, max-age=86400"); return;
       }
-      if (overrides.has(url.pathname)) { sendText(res, overrides.get(url.pathname), url.pathname.endsWith(".css") ? "text/css" : "text/javascript"); return; }
       const target = /^\/music(?:\/|$)/.test(url.pathname) ? path.join(publicRoot, "index.html") : path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
       assert(target.startsWith(`${publicRoot}${path.sep}`), "fixture static paths must stay in public");
       const type = target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript" : target.endsWith(".css") ? "text/css" : target.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream";
@@ -6649,4 +6635,4 @@ window.fixture={state,page,pending:[],rejections:[],ready:true};page.enter({skip
 </script>`;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runMusicReaderFixture({ legacyMusic: process.argv.includes("--legacy-music"), legacyHost: process.argv.includes("--legacy-host"), legacySearchAppend: process.argv.includes("--legacy-search-append"), casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runMusicReaderFixture({ casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });

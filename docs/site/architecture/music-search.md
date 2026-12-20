@@ -26,7 +26,6 @@ sources:
   - tests/verify_music_search_deduplication.mjs
   - tests/verify_music_reader_requests.mjs
   - tests/verify_music_request_ownership.mjs
-  - tests/verify_music_search_suggestions.mjs
   - tests/verify_android_music_requests.mjs
   - tests/verify_music_active_catalogue.mjs
   - tests/verify_music_facet_cache.mjs

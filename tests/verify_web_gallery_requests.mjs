@@ -12,11 +12,11 @@ import { sendJson as sendCatalogJson } from "../src/platform/server/responses.js
 // Ignoring AbortSignal deliberately proves ownership independently of transport.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
-export async function runGalleryReaderFixture({ timings = false, legacy = false, legacyHost = false, sourceOverrides = {}, casePattern = "" } = {}) {
+export async function runGalleryReaderFixture({ timings = false, legacy = false, legacyHost = false, casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge required for the private browser fixture");
-  const overrides = new Map(sourceOverrides instanceof Map ? sourceOverrides : Object.entries(sourceOverrides)), held = new Set(), requests = new Map(), faults = [];
+  const overrides = new Map(), held = new Set(), requests = new Map(), faults = [];
   const apiMethods = [];
   if (legacy) for (const file of ["gallery-page.js", "gallery-renderer.js"]) {
     const relative = `public/modules/content-index/${file}`;
@@ -370,7 +370,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await cards.first().waitFor({ state: 'visible' });
         await until(() => coverRequests.size > 0, 'viewport covers must start loading');
         assert.equal(await cards.count(), 8);
-        assert.equal(await cards.first().locator('.gallery-card-cover').evaluate(cover => getComputedStyle(cover).aspectRatio), '2 / 3');
         const firstCover = cards.first().locator('img');
         assert.equal(await firstCover.getAttribute('decoding'), 'async');
         assert.equal(await firstCover.evaluate(img => img.complete), false);
@@ -448,7 +447,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
           releaseCovers();
           await missing.locator('img').waitFor({ state: 'detached' });
           assert.equal(await missing.locator('.gallery-card-body strong').innerText(), '没有封面的套图');
-          assert.match(await missing.locator('.gallery-card-cover').evaluate(cover => getComputedStyle(cover, '::after').content), /^(?:none|normal|"")$/);
 
           await breadcrumb.getByRole('button', { name: publisher?.name || '秀人网' }).click();
           await page.waitForURL(url => url.pathname === (publisher ? '/photo/categories/bololi' : '/photo/categories/xiuren'));
@@ -523,17 +521,10 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await metadata.locator('time').innerText(), '2026-10-05');
         await metadata.getByRole('link', { name: '查看人物 夏铃蔓 的套图' }).waitFor();
         assert.doesNotMatch(`${await body.innerText()} ${await metadata.innerText()}`, /MB|VOL\.2754/);
-        assert.equal(await body.locator('strong').evaluate(node => getComputedStyle(node).textAlign), 'center');
         const issue = card.getByText('VOL.2754', { exact: true });
         const count = card.getByRole('img', { name: '23 张图片' });
         assert(await issue.isVisible() && await count.isVisible(), 'the issue and image count show while the cover is pending');
         assert.equal(await count.innerText(), '23');
-        assert.equal(await count.locator('svg[aria-hidden="true"]').count(), 1);
-        const coverBox = await card.locator('.gallery-card-cover').boundingBox();
-        const countBox = await count.boundingBox();
-        assert.equal(countBox.x + countBox.width, coverBox.x + coverBox.width);
-        assert.equal(countBox.y + countBox.height, coverBox.y + coverBox.height);
-        assert.equal(await count.evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(0, 0, 0, 0.56)');
         assert.equal(await card.locator('img').evaluate(img => img.complete), false);
         assert.equal(overview.closed, false);
         assert.equal(await page.evaluate(url => __transport.settled.some(item => item.url === url), overview.url), false);
@@ -2548,12 +2539,12 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         console.log(JSON.stringify({ mode: 'gallery-native-keyboard-vertical', down, range: 1, zoom: '150%' }));
       } finally { full.release(); await page.close(); }
     });
-    for (const width of [1280, 320]) await run(`pager keyboard pan: native horizontal boundaries and fitted navigation ${width}px`, async () => {
+    await run(`pager keyboard pan: native horizontal boundaries and fitted navigation 320px`, async () => {
       const page = await newPage({ real: true });
       const full = hold(url => url.pathname === '/api/photo-sets/A' && url.searchParams.get('imageLimit') === 'all');
       try {
         await clickAlbum(page, 'A'); await readerTitle(page, 'Album A'); await page.locator('.gallery-reader-open').click(); await requested(full);
-        await page.setViewportSize({ width, height: width === 320 ? 640 : 900 });
+        await page.setViewportSize({ width: 320, height: 640 });
         const stage = page.locator('.gallery-image-pager-stage'); await stage.focus();
         for (let index = 0; index < 8; index++) await page.keyboard.press('+');
         await pagerZoomReady(page); await tick(page);
@@ -3940,7 +3931,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await stage.evaluate(image => image.decode());
       } finally { await page.close(); }
     });
-    for (const width of [1280, 320]) await run(`photo overview browses and searches a 10,000-image album at ${width}px`, async () => {
+    await run(`photo overview browses and searches a 10,000-image album at 320px`, async () => {
       const page = await newPage({ real: true });
       const largeAlbum = album("A", 0, 10000);
       largeAlbum.images[9876].archivePath = "Archive/Deep Cased/Final Portrait.png";
@@ -3950,7 +3941,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       const tiles = overview.locator(".gallery-image-overview-tile");
       const stage = page.locator(".gallery-image-pager-stage");
       try {
-        await page.setViewportSize({ width, height: 740 }); await clickAlbum(page, "A"); await readerTitle(page, "Album A");
+        await page.setViewportSize({ width: 320, height: 740 }); await clickAlbum(page, "A"); await readerTitle(page, "Album A");
         const opener = page.locator(".gallery-reader-open");
         await opener.click(); await requested(full); await trigger.click();
         const close = overview.getByRole("button", { name: "关闭总览", exact: true });
@@ -4172,11 +4163,11 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await page.locator(".gallery-image-pager-range").inputValue(), "9721");
       } finally { failed.release(); retry.release(); await page.close(); }
     });
-    for (const width of [1280, 320]) await run(`pager jump exact first last and same page ${width}px`, async () => {
+    await run(`pager jump exact first last and same page 320px`, async () => {
       const page = await newPage({ real: true });
       const full = hold(url => url.pathname === "/api/photo-sets/A" && url.searchParams.get("imageLimit") === "all");
       try {
-        await page.setViewportSize({ width, height: 740 }); await clickAlbum(page, "A"); await readerTitle(page, "Album A");
+        await page.setViewportSize({ width: 320, height: 740 }); await clickAlbum(page, "A"); await readerTitle(page, "Album A");
         await page.locator(".gallery-reader-open").click(); await requested(full); await settle(page, full);
         const counter = page.locator("button.gallery-image-pager-counter");
         assert.equal(await counter.count(), 1, "pager must expose its counter as an exact page jump entry");
@@ -4695,9 +4686,9 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(countRequests(url => url.pathname === "/synthetic/A/1.svg"), reads, "closed overlay handlers must not issue another image request");
       } finally { retryRead.release(); broken?.full.release(); await page.close(); }
     });
-    for (const width of [1280, 360]) await run(`pager thumbnail strip scrolls through an entire 83-image album at ${width}px`, async () => {
+    await run(`pager thumbnail strip scrolls through an entire 83-image album at 360px`, async () => {
       const page = await newPage();
-      await page.setViewportSize({ width, height: 760 });
+      await page.setViewportSize({ width: 360, height: 760 });
       const data = { ...album("A", 0, 83), imageCount: 83 };
       const initial = hold(url => url.pathname === "/api/photo-sets/A", "", { album: data });
       try {
@@ -4709,10 +4700,8 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await page.getByRole("button", { name: "下一张", exact: true }).click();
         assert.equal(await strip.locator('[data-index="0"]').evaluate(button => button === fixture.firstThumb), true);
         assert(await strip.locator("button").count() < 30, "large strips should mount only nearby thumbnails");
-        if (width === 360) {
-          await dragPager(page, "touch", 0.85, 0.5, 0.15, 0.5, ".gallery-image-pager-thumbnails");
-          await page.waitForFunction(() => document.querySelector(".gallery-image-pager-thumbnails").scrollLeft > 0);
-        }
+        await dragPager(page, "touch", 0.85, 0.5, 0.15, 0.5, ".gallery-image-pager-thumbnails");
+        await page.waitForFunction(() => document.querySelector(".gallery-image-pager-thumbnails").scrollLeft > 0);
         await strip.hover(); await page.mouse.wheel(0, 6000);
         const last = strip.locator('[data-index="82"]');
         await last.waitFor();

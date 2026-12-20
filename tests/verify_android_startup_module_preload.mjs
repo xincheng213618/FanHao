@@ -6,7 +6,6 @@ import { chromium } from "playwright-core";
 const chrome = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(chrome, "Chrome or Edge required for the actual Android startup fixture");
-const baseline = process.argv.includes("--baseline");
 const service = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: new URL("../", import.meta.url), stdio: ["ignore", "pipe", "inherit"] });
 const exit = new Promise(resolve => service.once("exit", resolve));
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -50,12 +49,6 @@ try {
           }
           return route.continue();
         });
-        if (baseline) await page.route(url => url.pathname.endsWith("/www/app.js"), async route => {
-          const response = await route.fetch(), body = await response.text();
-          const marker = "const preparedImports = prepareAndroidModuleImports(CLIENT_VERSION);";
-          assert.equal(body.split(marker).length, 2, "baseline removes only eager bundled module imports");
-          await route.fulfill({ response, body: body.replace(marker, "const preparedImports = undefined;") });
-        });
         await page.addInitScript(ms => {
           const state = window.startupMeasurements = {};
           window.Capacitor = { Plugins: { FanHaoAuth: { getSession: () => {
@@ -80,15 +73,15 @@ try {
         const firstModule = Math.min(...measurement.resources.map(value => value.startTime));
         assert.equal(measurement.resources.length, 7);
         assert(Number.isFinite(measurement.firstTools));
-        if (bridgeMs > 0) assert(baseline ? firstModule >= measurement.sessionEnd : firstModule < measurement.sessionEnd,
-          "bundled entries either wait for the native account bridge or overlap it");
+        if (bridgeMs > 0) assert(firstModule < measurement.sessionEnd,
+          "bundled module imports should overlap the account bridge");
         if (iteration > 0) samples.push({ firstTools: measurement.firstTools, firstModule, sessionEnd: measurement.sessionEnd });
       } finally { await page.close(); }
     }
-    console.log(JSON.stringify({ name, baseline, bridgeMs, assetMs, samples,
+    console.log(JSON.stringify({ name, bridgeMs, assetMs, samples,
       medianMs: median(samples.map(row => row.firstTools)), moduleRequests: 7 }));
   }
-  if (!baseline) await verifyCachedSelection(origin, entry);
+  await verifyCachedSelection(origin, entry);
 } finally {
   await browser?.close(); service.kill("SIGTERM"); await Promise.race([exit, delay(3000)]);
 }

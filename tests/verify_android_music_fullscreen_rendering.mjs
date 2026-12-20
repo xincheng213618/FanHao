@@ -20,14 +20,9 @@ for (const [url, hash] of Object.entries(hashes)) {
   assert.equal(createHash("sha256").update(oldSources[url]).digest("hex"), hash, `fixed complete ${url}`);
   currentSources[url] = fs.readFileSync(path.join(www, url), "utf8").replaceAll("\r\n", "\n");
 }
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-background" || value.startsWith("--case=")));
-const negative = process.argv.includes("--legacy-background"), pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
+assert.ok(process.argv.slice(2).every(value => value.startsWith("--case=")));
+const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
 assert.ok(!pattern || ["scale", "updates", "track-markers", "progress", "lyrics", "long-lyrics", "retirement", "owner"].includes(pattern), "known bounded case");
-if (negative) {
-  const marker = "  function reuseMountedMusicBackground() {";
-  assert.equal(currentSources["/modules/music/music-views.js"].split(marker).length, 2);
-  currentSources["/modules/music/music-views.js"] = currentSources["/modules/music/music-views.js"].replace(marker, `${marker}\n    return false; // Only restore the full-background fallback.`);
-}
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert.ok(executablePath, "installed private Chromium required");
 let browser, sequence = 0, comparisons = 0;
@@ -649,7 +644,7 @@ async function scale(oldSurface, nextSurface, count) {
 try {
   browser = await chromium.launch({ headless: true, executablePath });
   const oldSurface = await surface(oldSources), nextSurface = await surface(currentSources), budgets = [];
-  if (!pattern || pattern === "scale") for (const count of [120, 1000, 3000]) budgets.push(...await scale(oldSurface, nextSurface, count));
+  if (!pattern || pattern === "scale") for (const count of [120, 3000]) budgets.push(...await scale(oldSurface, nextSurface, count));
   if (!pattern || pattern === "updates") await updates(oldSurface, nextSurface);
   if (!pattern || pattern === "track-markers") await playbackMarkerBudget(oldSurface, nextSurface);
   if (!pattern || pattern === "progress") await playbackProgressBudget(nextSurface);

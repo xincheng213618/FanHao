@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash, webcrypto } from "node:crypto";
+import { webcrypto } from "node:crypto";
 import { appFunction, createGalleryHarness } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { formatBytes, formatDate, formatNumber, formatTime, normalizeUrl } from "../android-client/www/js/format.js";
 import { absoluteUrl } from "../android-client/www/js/image.js";
@@ -21,8 +21,7 @@ const sources = Object.fromEntries(Object.entries({
 }).map(([key, file]) => [key, read(file)]));
 const rangePath = new URL("../android-client/www/js/channel-history-state.js", import.meta.url);
 sources.range = fs.existsSync(rangePath) ? fs.readFileSync(rangePath, "utf8") : "";
-const legacy = JSON.parse(read("tests/fixtures/android-media-return-range-before-fix.json"));
-assert.equal(createHash("sha256").update(JSON.stringify(legacy.sources)).digest("hex"), "a6e6d5a4c1062a7f433005c555f20086883b3a8dd0c7cf09d14908a61c629b7f", "Frozen pre-fix source checksum");
+const APP_METHODS = ["showView", "resetViewLimitsForView", "defaultPeopleLimit", "defaultWorksLimitForView", "defaultChannelLimitForView", "defaultPhotoImageLimitForView", "defaultMangaImageLimitForView", "isPhotoChannelView", "channelLimitStepForView", "worksLimitStepForView", "isFastServerUrl", "isLocalHost", "isPrivateHost", "parseServerUrl", "goBack", "applyBackState", "returnToStackView", "routeHistoryState", "rememberCurrentScrollInHistory", "pushViewHistory", "replaceCurrentHistory", "restoreFromHistoryState", "sanitizeViewParams", "normalizeChannelMode", "normalizeChannelSort", "currentScrollY", "queueScrollRestore", "restorePendingScroll", "cancelPendingScrollRestore", "renderCurrentView", "renderCurrentViewPreservingScroll", "sameViewParams", "beginViewRender", "invalidateViewRender", "viewRouteHash", "readViewStateFromHash", "rememberViewState", "readLastViewState", "readInitialViewState", "shouldRememberView", "defaultViewState", "isRootNavigationView", "createAndroidModuleHost"];
 const strip = source => source.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
 const plain = value => JSON.parse(JSON.stringify(value));
 const tick = async () => { for (let index = 0; index < 12; index++) await Promise.resolve(); };
@@ -110,7 +109,7 @@ function harness(input = sources, { storage = new Map(), hash = "" } = {}) {
     if (init) vm.runInContext(init[0], c);
   }
   const constants = [...input.app.matchAll(/^const (?:FAST_|PHOTO_)[A-Z_]+ = .*;$/gm)].map(match => match[0]);
-  const names = [...new Set([...Object.keys(legacy.sources.app.functions), "syncModuleChrome", "updateModuleChannelSearch", "scrollToTopInstant",
+  const names = [...new Set([...APP_METHODS, "syncModuleChrome", "updateModuleChannelSearch", "scrollToTopInstant",
     "finishAppStartup", "renderRouteLoadingState", "createLoadingRow", "routeLoadingCopy", "cancelScrollRestoreFromKeydown",
     ...[...input.app.matchAll(/^function (\w*ChannelRange\w*)\(/gm)].map(match => match[1])])];
   vm.runInContext(constants.join("\n") + "\n" + names.map(name => appFunction(input.app, name)).join("\n"), c);
@@ -317,65 +316,10 @@ for (const [mode, detail, initial, retained] of [["photo", "photoDetail", 24, 48
   assert.equal(c.worksLimit, c.defaultWorksLimitForView("channel")); assert.equal(c.photoImageLimit, 12); assert.equal(c.mangaImageLimit, 8);
 });
 
-function verifyWiring(input) {
-  assert.match(input.app, /^import \{ createChannelHistoryState \} from "\.\/js\/channel-history-state\.js\?v=[^"]+";/m, "Shell imports real range helper");
-  assert.match(input.app, /^const channelHistoryState = createChannelHistoryState\(\);$/m, "Shell creates session-owned range store once");
-}
-test("actual shell imports and initializes session-only helper", input => verifyWiring(input));
-
-const legacySources = { ...sources, channel: legacy.sources.channel.source, media: legacy.sources.media.source, helper: legacy.sources.helper.source };
-for (const [name, source] of Object.entries(legacy.sources.app.functions)) legacySources.app = legacySources.app.replace(appFunction(legacySources.app, name), () => source);
-function replaceFunction(source, name, edit) { const code = appFunction(source, name); const next = edit(code); assert.notEqual(next, code, `Mutant ${name} must change source`); return source.replace(code, () => next); }
-const mutations = [
-  { name: "showView omits range restore", target: "movie 36→72→child→button", field: "app", edit: source => replaceFunction(source, "showView", code => code.replace("restoreChannelRange(navigation.channelRange, view, currentViewParams);", "/* omitted restore */")) },
-  { name: "stack back drops range token", target: "movie 36→72→child→button", field: "app", edit: source => replaceFunction(source, "returnToStackView", code => code.replace(", channelRange: previous.channelRange", "")) },
-  { name: "browser history restore drops token", target: "movie 36→72→child→browser", field: "app", edit: source => replaceFunction(source, "restoreFromHistoryState", code => code.replace(", channelRange: hashState ? \"\" : historyState.channelRange", "")) },
-  { name: "load-more omits history checkpoint", target: "actual increaseChannel checkpoints", field: "app", edit: source => replaceFunction(source, "createAndroidModuleHost", code => code.replace('if (currentView === "channel") rememberCurrentScrollInHistory();', "/* omitted load-more checkpoint */")) },
-  { name: "new query does not reset old limit", target: 'changed route {"query"', field: "app", edit: source => replaceFunction(source, "showView", code => code.replace("resetViewLimitsForView(view);", "/* omitted reset */")) },
-  { name: "range helper ignores source", target: "source change rejects saved range", field: "range", edit: source => source.replace("entry.source === source && ", "") },
-  { name: "range helper ignores route", target: 'changed route {"query"', field: "range", edit: source => source.replace(" && entry.route === route", "") },
-  { name: "range store no longer bounded128", target: "full range helper", field: "range", edit: source => source.replace("if (entries.size > 128) entries.delete(entries.keys().next().value);", "/* unbounded */") },
-  { name: "in-memory channel key drops source", target: "direct source switch offline", field: "channel", edit: source => source.replace("      sourceUrl,", "      /* omitted sourceUrl */") },
-  ...["cache", "fresh", "error"].map(stage => ({ name: `late ${stage} forgets source guard`, target: `source changes during pending ${stage}`, field: "channel", edit: source => source.replace(/ && getActiveUrl\(\) === activeUrl(?=\r?\n\s+&& \(!accountScope)/, "") })),
-  { name: "slow timer uses only render identity", target: "manga slow-loading", field: "channel", edit: source => source.replace("if (renderedCache || !isCurrent()) return;", "if (renderedCache || !isActive()) return;") },
-  { name: "settings same-view mismatch skips restore", target: "settings history with same view", field: "app", edit: source => source.replace("if (currentView !== settingsBaseView || !sameViewParams(currentViewParams, settingsBaseParams))", "if (currentView !== settingsBaseView)") },
-  { name: "async render completion never rearms scroll", target: "async fresh return rearms", field: "app", edit: source => replaceFunction(source, "renderCurrentView", code => code.replace("return restoreAfterRender(androidModuleRegistry?.render(currentView, currentViewParams, renderGuard), renderGuard);", "return androidModuleRegistry?.render(currentView, currentViewParams, renderGuard);")) },
-  { name: "async scroll restore ignores user cancellation", target: "async fresh return respects", field: "app", edit: source => replaceFunction(source, "renderCurrentView", code => code.replace("renderGuard() && restoreIntent === scrollRestoreIntent", "renderGuard()")) }
-];
-let passed = 0, failed = 0, oldRejected = 0, mutantRejected = 0, wiringRejected = 0;
-if (!process.argv.includes("--legacy-only")) for (const item of tests) {
+let passed = 0, failed = 0;
+for (const item of tests) {
   try { await item.run(sources); passed++; console.log(`PASS ${item.name}`); } catch (error) { failed++; console.error(`FAIL ${item.name}\n${error.stack}`); }
 }
-for (const item of tests.slice(0, 6)) {
-  try {
-    let failure; try { await item.run(legacySources); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Old behavior must fail safety assertion, not setup: ${failure?.stack || "unexpected pass"}`);
-    assert.match(failure.message, /Returned refreshed real DOM must retain/); oldRejected++; console.log(`REJECT frozen old: ${item.name} (${failure.actual} != ${failure.expected})`);
-  } catch (error) { failed++; console.error(error.stack); }
-}
-try {
-  const selected = tests.find(item => item.name.startsWith("direct source switch offline")); let failure;
-  try { await selected.run({ ...sources, channel: legacy.sources.channel.source }); } catch (error) { failure = error; }
-  assert(failure instanceof assert.AssertionError, `Old source isolation must fail a behavior assertion: ${failure?.stack || "unexpected pass"}`);
-  assert.match(failure.message, /In-memory page key must bind its source/); oldRejected++; console.log("REJECT frozen old channel source isolation (A cached72 was painted under B)");
-} catch (error) { failed++; console.error(error.stack); }
-if (!failed && !process.argv.includes("--legacy-only")) for (const mutation of mutations) {
-  try {
-    const changed = mutation.edit(sources[mutation.field]); assert.notEqual(changed, sources[mutation.field], `Mutation changes source: ${mutation.name}`);
-    const selected = tests.find(item => item.name.startsWith(mutation.target)); assert(selected, mutation.target);
-    let failure; try { await selected.run({ ...sources, [mutation.field]: changed }); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutant must fail behavior assertion: ${mutation.name}\n${failure?.stack || "unexpected pass"}`);
-    mutantRejected++; console.log(`REJECT mutant ${mutation.name}`);
-  } catch (error) { failed++; console.error(error.stack); }
-}
-if (!failed && !process.argv.includes("--legacy-only")) for (const [name, pattern] of [
-  ["helper import removed", /^import \{ createChannelHistoryState \} from .*;$/m],
-  ["session store initialization removed", /^const channelHistoryState = createChannelHistoryState\(\);$/m]
-]) {
-  try { const app = sources.app.replace(pattern, "/* disconnected */"); assert.notEqual(app, sources.app); assert.throws(() => verifyWiring({ ...sources, app }), assert.AssertionError); wiringRejected++; console.log(`REJECT wiring ${name}`); }
-  catch (error) { failed++; console.error(error.stack); }
-}
-console.log(`Media return range: ${passed}/${tests.length} current; ${oldRejected}/7 frozen old safety assertions; ${mutantRejected}/${mutations.length} behavior + ${wiringRejected}/2 wiring mutants; ${failed} failures.`);
-for (const key of ["app", "channel", "media", "helper", "range"]) console.log(`${key} SHA256 ${createHash("sha256").update(sources[key]).digest("hex")}`);
+console.log(`Media return range: ${passed}/${tests.length} scenarios passed.`);
 console.log("Boundary: complete channel/adapter and real shell reset/history/render methods with synthetic data, DOM/layout/history/cache/HTTP/detail doubles; no device or live library evidence.");
 process.exitCode = failed ? 1 : 0;

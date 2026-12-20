@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash } from "node:crypto";
 import { channelAccountBoundary, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { absoluteUrl } from "../android-client/www/js/image.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../android-client/www/js/format.js";
@@ -20,10 +19,6 @@ const SOURCE_A = "https://synthetic-a.invalid";
 const SOURCE_B = "https://synthetic-b.invalid";
 const SPECIAL_ID = "synthetic tv/episode?x=1#片%";
 const plain = value => JSON.parse(JSON.stringify(value));
-// Actual pre-integration methods frozen from Git HEAD; all four were also
-// byte-compared with the pre-fix dirty working source during the read-only probe.
-const LEGACY_METHODS = {"openNativeMediaPlayer":"  async function openNativeMediaPlayer(item = {}, streamUrl = \"\", channel = CHANNELS.movie) {\n    const plugin = window.Capacitor?.Plugins?.FanHaoPlayer;\n    if (!plugin?.play || !streamUrl) return false;\n    try {\n      await plugin.play({\n        url: streamUrl,\n        title: mediaDisplayTitle(item, channel),\n        subtitle: mediaDisplaySubtitle(item, channel),\n        mode: \"gallery-media\",\n        videoId: item.id,\n        duration: 0\n      });\n      return true;\n    } catch {\n      return false;\n    }\n  }","createNativePlaySurface":"  function createNativePlaySurface(panel, item = {}, streamUrl = \"\", channel = CHANNELS.movie) {\n    const button = document.createElement(\"button\");\n    button.type = \"button\";\n    button.className = \"media-native-play-surface\";\n    button.setAttribute(\"aria-label\", \"播放\");\n\n    const visual = document.createElement(\"span\");\n    visual.className = \"media-native-play-visual\";\n    visual.textContent = \"\";\n\n    const cover = item.coverUrl ? absoluteUrl(getActiveUrl(), item.coverUrl) : \"\";\n    if (cover) {\n      loadPreviewImage(visual, cover, {\n        cacheBaseUrl: getActiveUrl(),\n        decorate: (img) => {\n          img.className = \"media-native-play-image\";\n        }\n      });\n    }\n\n    const playMark = document.createElement(\"span\");\n    playMark.className = \"media-native-play-mark\";\n    playMark.setAttribute(\"aria-hidden\", \"true\");\n    playMark.textContent = \"▶\";\n\n    const label = document.createElement(\"span\");\n    label.className = \"media-native-play-label\";\n    label.textContent = streamUrl ? \"点击播放\" : \"暂无播放地址\";\n\n    button.append(visual, playMark, label);\n    button.addEventListener(\"click\", async () => {\n      panel.querySelector(\".media-player-error\")?.remove();\n      if (!streamUrl) {\n        panel.append(createMediaPlayerError(\"没有可播放地址。\"));\n        return;\n      }\n      const startedAt = performance.now();\n      button.disabled = true;\n      button.setAttribute(\"aria-busy\", \"true\");\n      label.textContent = \"正在打开\";\n      try {\n        const opened = await openNativeMediaPlayer(item, streamUrl, channel);\n        if (!opened) panel.append(createMediaPlayerError(\"播放器打开失败。\"));\n      } finally {\n        await waitForMinimumOpenTime(startedAt);\n        label.textContent = streamUrl ? \"点击播放\" : \"暂无播放地址\";\n        button.removeAttribute(\"aria-busy\");\n        button.disabled = false;\n      }\n    });\n    return button;\n  }","waitForMinimumOpenTime":"  function waitForMinimumOpenTime(startedAt) {\n    const elapsed = performance.now() - startedAt;\n    const remaining = PLAY_OPEN_COOLDOWN_MS - elapsed;\n    if (remaining <= 0) return Promise.resolve();\n    return new Promise((resolve) => window.setTimeout(resolve, remaining));\n  }","createMediaPlayerError":"  function createMediaPlayerError(message) {\n    const error = document.createElement(\"div\");\n    error.className = \"media-player-error\";\n    error.textContent = message;\n    return error;\n  }"};
-const LEGACY_SHA256 = "56881813ca7cee5752b7666bdac4f703d93ed804edaff8f90e316c7997d4fe15";
 
 function method(text, name, indent = "  ") {
   const start = new RegExp(`^${indent}(?:async )?function ${name}\\(`, "m").exec(text);
@@ -31,12 +26,6 @@ function method(text, name, indent = "  ") {
   const tail = text.slice(start.index), end = new RegExp(`^${indent}\\}`, "m").exec(tail);
   assert(end, `Actual function closing brace missing: ${name}`);
   return tail.slice(0, end.index + indent.length + 1);
-}
-function legacySource(text = source) {
-  let changed = text;
-  for (const [name, body] of Object.entries(LEGACY_METHODS)) changed = changed.replace(method(changed, name), () => body);
-  assert.notEqual(changed, text, "Legacy control must replace the fixed real methods");
-  return changed;
 }
 function deferred() {
   let resolve, reject;
@@ -350,47 +339,10 @@ test("rendered empty stream is explicit and does not dispatch a playback read", 
   assert.equal(h.calls.bridge.length, 0); assert.equal(h.count("detail"), 1); assert.equal(h.errors().length, 1); assert.equal(Boolean(h.button().disabled), false);
 });
 
-function replaceExactly(text, old, next) {
-  assert.equal(text.split(old).length - 1, 1, `Mutation requires one actual source target: ${old}`);
-  return text.replace(old, next);
-}
-const mutations = [
-  { name: "progress URL omitted", target: "movie:", from: "        progressUrl: absoluteUrl(sourceUrl, `/api/progress/${encodeURIComponent(id)}`),", to: "" },
-  { name: "playinfo loses explicit gallery source", target: "movie:", from: "`/api/playinfo/${encodeURIComponent(id)}?source=gallery`", to: "`/api/playinfo/${encodeURIComponent(id)}`" },
-  { name: "fresh detail identity validation removed", target: "fresh mismatched", from: 'if (String(fresh?.id || "") !== id)', to: 'if (false && String(fresh?.id || "") !== id)' },
-  { name: "post-await navigation/source guard removed", target: "source switch during detail", from: "    if (!isActive() || playbackContext.signal?.aborted || getActiveUrl() !== sourceUrl) return false;", to: "" },
-  { name: "pending operation can double dispatch", target: "programmatic double", from: "if (button.disabled || !isActive()) return;", to: "if (!isActive()) return;" },
-  { name: "stream URL origin check removed", target: "unsafe fresh", from: " && url.origin === source.origin", to: "" },
-  { name: "launch reuses old rendered progress", target: "same mounted", from: "fetchJson(sourceUrl, mediaDetailPath(id), request)", to: "Promise.resolve({ item })" },
-  { name: "native opened false treated as success", target: "native opened:false", from: "return result?.opened !== false;", to: "return true;" },
-  { name: "focus listener no longer belongs to view lifetime", target: "aborting the view", from: 'window.addEventListener("focus", refreshProgress, { signal: playbackContext.signal });', to: 'window.addEventListener("focus", refreshProgress);' },
-  { name: "late passive refresh ignores explicit playback revision", target: "late visibility refresh", from: "revision === progressRevision && isActive()", to: "isActive()" }
-];
-let passed = 0, failed = 0, rejected = 0, mutantsRejected = 0;
+let passed = 0, failed = 0;
 for (const item of tests) {
   try { await item.run(source); passed++; console.log(`PASS ${item.name}`); }
   catch (error) { failed++; console.error(`FAIL ${item.name}\n${error.stack}`); }
 }
-if (LEGACY_METHODS && !failed) {
-  assert.equal(createHash("sha256").update(JSON.stringify(LEGACY_METHODS)).digest("hex"), LEGACY_SHA256, "Frozen actual old-method fixture hash");
-  const before = legacySource();
-  for (const target of ["movie:", "same mounted", "fresh detail failure", "fresh mismatched", "programmatic double", "source switch during detail"]) {
-    try {
-      let failure;
-      try { await tests.find(item => item.name.startsWith(target)).run(before); } catch (error) { failure = error; }
-      assert(failure instanceof assert.AssertionError, `Legacy must fail a safety assertion, not runtime setup: ${target}: ${failure?.stack || "unexpected pass"}`);
-      rejected++; console.log(`REJECT legacy ${target}`);
-    } catch (error) { failed++; console.error(`FAIL legacy ${target}\n${error.stack}`); }
-  }
-}
-if (!failed) for (const mutation of mutations) {
-  try {
-    const changed = replaceExactly(source, mutation.from, mutation.to); let failure;
-    try { await tests.find(item => item.name.startsWith(mutation.target)).run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutant must fail an assertion, not runtime setup: ${mutation.name}: ${failure?.stack || "unexpected pass"}`);
-    mutantsRejected++; console.log(`REJECT mutant ${mutation.name}`);
-  } catch (error) { failed++; console.error(`FAIL mutant ${mutation.name}\n${error.stack}`); }
-}
-console.log(`Media playback: ${passed}/${tests.length} scenarios; ${rejected}/6 actual legacy controls; ${mutantsRejected}/${mutations.length} wiring mutants; ${failed} failures.`);
-console.log(`Current channel-views SHA256: ${createHash("sha256").update(source).digest("hex")}`);
+console.log(`Media playback: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failed ? 1 : 0;

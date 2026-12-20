@@ -15,26 +15,6 @@ import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepar
 const sourcePath = new URL("../android-client/www/modules/music/music-views.js", import.meta.url);
 const currentSource = fs.readFileSync(sourcePath, "utf8");
 
-function replaceOnce(source, before, after) {
-  assert.equal(source.split(before).length, 2, `negative control source boundary: ${before}`);
-  return source.replace(before, after);
-}
-
-function selectionLegacy(source) {
-  for (const [before, after] of [
-    ["loadMusic(isListCurrent)", "loadMusic(isCurrent)"],
-    ["if (!isListCurrent()) return;", "if (!isCurrent()) return;"],
-    ["if (!isCurrent() || openTrackGeneration !== restoringSelection) return;", "if (!isCurrent()) return;"],
-    ["const isCurrent = () => generation === openTrackGeneration && getActiveUrl() === activeUrl", "const isCurrent = () => getActiveUrl() === activeUrl"],
-    ["if (pendingTrackSelection === generation) pendingTrackSelection = 0;", "pendingTrackSelection = 0;"],
-    ["if (pendingTrackSelection) return;", "// Previous ended path had no pending-selection gate."],
-    ["if (pendingTrackSelection || !transitionPreloadEnabled()", "if (!transitionPreloadEnabled()"],
-    ["&& openTrackGeneration === handoffSelection;", ";"],
-    ["&& playReportSession === session && openTrackGeneration === selection;", "&& playReportSession === session;"]
-  ]) source = replaceOnce(source, before, after);
-  return source;
-}
-
 function body(source, start, end) {
   const first = source.indexOf(start);
   const last = source.indexOf(end, first + start.length);
@@ -339,8 +319,7 @@ add("hydrate:invalid-details-preserve-the-promoted-song", async source => {
   assert.deepEqual(f.remembered, ["P"]);
 });
 
-export async function runAndroidMusicTransitionRequestsFixture({ caseName = "", legacy = false } = {}) {
-  const source = legacy ? selectionLegacy(currentSource) : currentSource;
+export async function runAndroidMusicTransitionRequestsFixture({ caseName = "" } = {}) {
   const selected = cases.filter(test => !caseName || test.name === caseName);
   assert(selected.length, `unknown case: ${caseName}`);
   // Real account-owner capture must stay inside this synthetic fixture even if
@@ -352,7 +331,7 @@ export async function runAndroidMusicTransitionRequestsFixture({ caseName = "", 
   } });
   try {
     for (const test of selected) {
-      await test.run(source);
+      await test.run(currentSource);
       console.log(`android-music-transition-requests: PASS ${test.name}`);
     }
     console.log(`android-music-transition-requests: ${selected.length} cases PASS`);
@@ -364,5 +343,5 @@ export async function runAndroidMusicTransitionRequestsFixture({ caseName = "", 
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const caseName = process.argv.find(arg => arg.startsWith("--case="))?.slice(7) || "";
-  await runAndroidMusicTransitionRequestsFixture({ caseName, legacy: process.argv.includes("--legacy-selection") });
+  await runAndroidMusicTransitionRequestsFixture({ caseName });
 }

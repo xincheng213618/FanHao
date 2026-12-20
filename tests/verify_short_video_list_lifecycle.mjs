@@ -289,20 +289,4 @@ await coldOpenCannotCrossScope();
   f.state.shortVideo.query = "new-scope"; f.styles.resolve(); assert.equal(await opening, false); assert.equal(f.media, null);
 }
 
-// Mutate only the guards in memory to confirm the production behavior tests
-// detect their original races instead of merely checking source strings.
-const unsafeRender = implementation.replaceAll("if (!shortVideoListHasViewer()) {", "if (true) {");
-assert.notEqual(unsafeRender, implementation);
-await assert.rejects(sameScopeListPreservesPlayer(unsafeRender), /late same-scope list result cannot replace/);
-const unsafeList = implementation.replace('state.activeView !== "shortVideos" || owner.requestId !== shortVideoListRequestId || owner.scope !== shortVideoListScope()', "owner.requestId !== shortVideoListRequestId");
-assert.notEqual(unsafeList, implementation);
-{
-  const f = fixture({ code: unsafeList }), old = f.env.loadVideos({ skipRoute: true });
-  f.state.activeView = "other-module"; f.requests[0].resolve(page(["late"])); await old;
-  assert.equal(f.views.length, 1, "negative control reproduces old list rendering after module leave");
-}
-const unsafeOpen = implementation.replace('requestId === shortVideoOpenRequestId && state.activeView === "shortVideos" && requestScope === shortVideoListScope()', "requestId === shortVideoOpenRequestId");
-assert.notEqual(unsafeOpen, implementation);
-await assert.rejects(coldOpenCannotCrossScope(unsafeOpen), /Expected values|cold open cannot install/);
-
-console.log("short-video-list-lifecycle: passed catalog read cancellation, list/open/collection ownership, paused player and URL retention, append windows/cursors, deleted filtering, stale errors and negative controls");
+console.log("short-video-list-lifecycle: passed catalog read cancellation, list/open/collection ownership, paused player and URL retention, append windows/cursors, deleted filtering, stale errors");

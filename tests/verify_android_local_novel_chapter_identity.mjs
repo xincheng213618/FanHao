@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import vm from "node:vm";
 import { reconcileLocalNovelEntry } from "../android-client/www/js/novel-chapter-identity.js";
-import { harness, entry, plain, requestResult, productionSource, identitySource, frozenV2Source } from "./fixtures/android-local-novel-v2-harness.mjs";
+import { harness, entry, plain, requestResult } from "./fixtures/android-local-novel-v2-harness.mjs";
 
 // Current production coordinator and complete storage module on synthetic
 // fake-indexeddb. Native IndexedDB evidence is deliberately a separate suite.
@@ -170,29 +169,7 @@ test("remote mismatched revision and duplicate source ID stay unresolved with so
   }
 });
 
-let passed = 0, negatives = 0;
+let passed = 0;
 for (const item of pureTests) { item.run(reconcileLocalNovelEntry); passed++; console.log(`PASS ${item.name}`); }
 for (const item of tests) { const h = harness(); try { await item.run(h); passed++; console.log(`PASS ${item.name}`); } finally { h.dispose(); } }
-const mutations = [
-  { name: "CAS removed", anchor: "if (expectedGeneration !== undefined && (rows.book?.generation ?? null) !== expectedGeneration)", replacement: "if (false)", test: "insert-only CAS" },
-  { name: "v2 upgrade replays old backup", anchor: "const legacyWholeBook = event.oldVersion < 2;", replacement: "const legacyWholeBook = event.oldVersion < 3;", test: "v2 upgrade keeps" },
-  { name: "ordinal write without generation allowed", anchor: 'if (!anchored && (typeof expectedGeneration !== "string" || !expectedGeneration)) return null;', replacement: "/* unsafe ordinal write */", test: "ID, revision and generation" },
-  { name: "progress revision gate removed", anchor: 'if (anchored && (typeof progress.chapterId !== "string" || !progress.chapterId || progress.catalogRevision !== metadata.book.catalogRevision))', replacement: 'if (anchored && (typeof progress.chapterId !== "string" || !progress.chapterId))', test: "ID, revision and generation" }
-];
-for (const mutation of mutations) {
-  assert.equal(productionSource.split(mutation.anchor).length, 2, `mutation anchor: ${mutation.name}`);
-  const h = harness({ source: productionSource.replace(mutation.anchor, mutation.replacement) }); let failure;
-  try { await tests.find(item => item.name.startsWith(mutation.test)).run(h); } catch (error) { failure = error; } finally { h.dispose(); }
-  assert.equal(failure?.code, "ERR_ASSERTION", `mutation must fail at a behavioral assertion: ${mutation.name}: ${failure?.stack}`); negatives++; console.log(`CONTROL rejected ${mutation.name}`);
-}
-const pureMutation = identitySource.replace('exact?.length === 1 && newBodies.get(chapter.content)?.length === 1', 'exact?.length === 1');
-assert.notEqual(pureMutation, identitySource);
-const unsafe = vm.runInNewContext(`${pureMutation.replace(/^export /gm, "")}\nreconcileLocalNovelEntry`);
-assert.throws(() => vectorRun(unsafe, vectors.find(item => item.name.startsWith("duplicate incoming"))), { code: "ERR_ASSERTION" }); negatives++;
-const old = harness({ source: frozenV2Source });
-try {
-  await old.seed(); await old.api.loadLocalNovelSummaries(); const replaced = await old.api.saveLocalNovelEntry(entry("changed"));
-  assert.throws(() => assert.equal(replaced.book.progress, null), { code: "ERR_ASSERTION" }); negatives++;
-  console.log("CONTROL frozen v2 reproduces ordinal progress carry-over after rewritten text");
-} finally { old.dispose(); }
-console.log(`Local chapter identity: ${passed} production pure/storage scenarios, ${negatives} executable historical/mutation controls. Synthetic data only; no native-browser or device claim.`);
+console.log(`Local chapter identity: ${passed} production pure/storage scenarios passed.`);

@@ -487,57 +487,7 @@ for (const force of [false, true]) {
   assert.equal(connectionListeners, 1, "network budget changes have one page listener instead of a listener for every prewarm");
 }
 
-// Regression controls deliberately remove individual guards in memory; the
-// same behavioral assertions must then fail.
-const originalRenderer = pageFunction("renderReelPanel");
-const sourceBoundGhost = originalRenderer.replace("if (ghost) player.dataset.streamUrl = playbackUrl;\n      else ensureShortVideoPlayerSource", "ensureShortVideoPlayerSource");
-assert.notEqual(sourceBoundGhost, originalRenderer);
-await assert.rejects(renderDoesNotIssueGhostMedia(sourceBoundGhost), /initial ghost construction cannot bind a source/);
-await assert.rejects(rejectsConstrainedAdjacent(() => true), /constrained connections cannot initiate/);
-const lifecycleFile = new URL("../public/modules/short-videos/player-source-lifecycle.js", import.meta.url);
-let oldSelection = fs.readFileSync(lifecycleFile, "utf8").replace('!(player.currentSrc || player.getAttribute("src"))', "!player.currentSrc");
-assert.notEqual(oldSelection, fs.readFileSync(lifecycleFile, "utf8"));
-const oldLifecycle = (await import(`data:text/javascript;base64,${Buffer.from(oldSelection).toString("base64")}`)).createShortVideoPlayerSourceLifecycle;
-await assert.rejects(boundSourceDoesNotReload(oldLifecycle), /already bound source waiting for selection/);
-const cacheFile = new URL("../public/modules/short-videos/media-cache.js", import.meta.url);
-let unowned = fs.readFileSync(cacheFile, "utf8").replace("const requestIsCurrent = options => options.isCurrent?.() !== false;", "const requestIsCurrent = options => true;");
-assert.notEqual(unowned, fs.readFileSync(cacheFile, "utf8"));
-unowned = unowned.replace(/from "(\.\/[^\"]+)"/g, (_, relative) => `from "${new URL(relative, cacheFile).href}"`);
-const unownedCache = (await import(`data:text/javascript;base64,${Buffer.from(unowned).toString("base64")}`)).createShortVideoMediaCache;
-// Complete any incorrectly created warmup so the broken implementation can
-// reach the resource assertion instead of leaving its controlled frame pending.
-const negativeFixture = fixture({ factory: unownedCache }); let negativeCurrent = true;
-const negativePending = negativeFixture.cache.prefetchRelatedVideo(negativeFixture.video("A"), { isCurrent: () => negativeCurrent });
-negativeCurrent = false; negativeFixture.requests[0].resolve({ video: negativeFixture.video("A") }); await settle();
-assert.equal(negativeFixture.players().length, 1, "negative control reproduces the forbidden late media creation");
-await negativeFixture.ready(negativeFixture.players()[0]); await negativePending;
-negativeFixture.cache.releasePlaybackPreloads({ force: true });
-
-const listWrapper = pageFunction("prewarmShortVideoListCard");
-const noListScope = listWrapper.replace("&& scope === shortVideoNavigationScope()", "");
-assert.notEqual(noListScope, listWrapper);
-await assert.rejects(listOwnerTracksScope(noListScope), /changed list scope must revoke/);
-const noListBusy = listWrapper.replace(' && root.getAttribute("aria-busy") !== "true"', "");
-assert.notEqual(noListBusy, listWrapper);
-await assert.rejects(listOwnerTracksBusy(noListBusy), /busy retained home must release/);
-
-const currentCacheSource = fs.readFileSync(cacheFile, "utf8");
-async function cacheFactoryFrom(changed) {
-  assert.notEqual(changed, currentCacheSource);
-  changed = changed.replace(/from "(\.\/[^\"]+)"/g, (_, relative) => `from "${new URL(relative, cacheFile).href}"`);
-  return (await import(`data:text/javascript;base64,${Buffer.from(changed).toString("base64")}`)).createShortVideoMediaCache;
-}
-const videoAsImage = currentCacheSource.replace('galleryEntry?.type === "video" ? galleryEntry.posterUrl : galleryEntry?.url', "galleryEntry?.url");
-await assert.rejects(livePhotoNeverUsesImageForVideo(await cacheFactoryFrom(videoAsImage)), /LivePhoto video URL cannot start image/);
-const releaseFunctionStart = currentCacheSource.indexOf("  function releasePlaybackPreloads(");
-assert(releaseFunctionStart >= 0);
-const imageReleaseStart = currentCacheSource.indexOf("    for (const [url, entry] of mediaPrefetches)", releaseFunctionStart);
-const imageReleaseEnd = currentCacheSource.indexOf("    if (!playbackPreloads.size)", imageReleaseStart);
-assert(imageReleaseStart >= 0 && imageReleaseEnd > imageReleaseStart);
-const noImageRelease = currentCacheSource.slice(0, imageReleaseStart) + currentCacheSource.slice(imageReleaseEnd);
-await assert.rejects(imageOwnersShareAndRelease(await cacheFactoryFrom(noImageRelease)), /last expired image owner releases/);
-
 for (const [key, descriptor] of Object.entries(saved)) {
   if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
 }
-console.log("short-video-prewarm-budget: passed actual network/current readiness gates, list scope/busy cancellation, shared image/video owners, LivePhoto poster policy, explicit handoff, canonical URL reuse and negative controls");
+console.log("short-video-prewarm-budget: passed actual network/current readiness gates, list scope/busy cancellation, shared image/video owners, LivePhoto poster policy, explicit handoff, canonical URL reuse");

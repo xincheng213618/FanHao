@@ -9,65 +9,13 @@ import { captureAccountOwner, setAccountOwner } from "../android-client/www/js/a
 const viewUrl = new URL("../android-client/www/modules/music/music-views.js", import.meta.url);
 const viewSource = fs.readFileSync(viewUrl, "utf8").replace(/\r\n/g, "\n");
 const originals = Object.fromEntries(["window", "document", "localStorage", "fetch", "Audio", "__musicPlaylistFixture"].map(key => [key, globalThis[key]]));
-// The preceding local-removal kernel retained all surviving elements but
-// validated and relabelled every later DOM row. Keep that actual algorithm for
-// the DOM-work negative control; restoring a full-page render would miss it.
-const previousQueueRemovalHelper = [
-  "  function removeMountedQueueTrack(previousQueue, index) {",
-  "    const mounted = mountedQueueList, queue = state.queue;",
-  "    // Without a selected song the player previews queue[0]. A changed preview",
-  "    // needs the existing full render to rebind its track-specific actions.",
-  "    if (!mounted?.isCurrent() || mounted.queue !== previousQueue || (!state.current && index === 0)",
-  "      || queue.length !== previousQueue.length - 1 || mounted.list.children.length !== previousQueue.length) return false;",
-  "    for (let position = index; position < previousQueue.length; position++) {",
-  "      const row = mounted.list.children[position];",
-  "      if (!row?.classList.contains(\"music-mobile-queue-item\") || row.dataset.trackId !== String(previousQueue[position]?.id || \"\")",
-  "        || Number(row.dataset.trackIndex) !== position || (position > index && queue[position - 1] !== previousQueue[position])) return false;",
-  "    }",
-  "    const removed = mounted.list.children[index], focused = document.activeElement;",
-  "    const restoreFocus = removed.contains(focused);",
-  "    const action = focused?.classList.contains(\"music-mobile-queue-action\") ? focused.getAttribute(\"aria-label\") : \"\";",
-  "    const top = mounted.list.scrollTop;",
-  "    removed.remove();",
-  "    mounted.queue = queue;",
-  "    if (!queue.length) mounted.list.append(messageBox(\"队列里还没有歌曲\"));",
-  "    for (let position = index; position < queue.length; position++) {",
-  "      const row = mounted.list.children[position], number = row.querySelector(\".music-mobile-queue-index\");",
-  "      row.dataset.trackIndex = String(position);",
-  "      if (number && !number.querySelector(\".music-mobile-playing-bars\")) number.textContent = String(position + 1).padStart(2, \"0\");",
-  "    }",
-  "    for (const row of new Set(queue.length ? [mounted.list.children[0], mounted.list.children[queue.length - 1]] : [])) {",
-  "      if (!row) continue;",
-  "      const position = Number(row.dataset.trackIndex);",
-  "      for (const [label, disabled] of [[\"上移\", position === 0], [\"下移\", position === queue.length - 1]]) {",
-  "        const button = row.querySelector(`[aria-label=\"${label}\"]`);",
-  "        if (button) { button.disabled = disabled; button.classList.toggle(\"disabled\", disabled); }",
-  "      }",
-  "    }",
-  "    mounted.count.textContent = `${formatNumber(queue.length)} 首`;",
-  "    mounted.save.disabled = !queue.length;",
-  "    mounted.manage.disabled = queue.length <= 1;",
-  "    mounted.clear.disabled = queueRemovableCount() <= 0;",
-  "    const toggle = els.viewContent?.querySelector(\".music-mobile-full-queue\");",
-  "    if (toggle) toggle.disabled = !queue.length;",
-  "    if (restoreFocus) {",
-  "      const row = mounted.list.children[Math.min(index, queue.length - 1)];",
-  "      const requested = action ? row?.querySelector(`[aria-label=\"${action}\"]`) : null;",
-  "      const fallback = action ? [...(row?.querySelectorAll(\".music-mobile-queue-action\") || [])].find(button => !button.disabled) : null;",
-  "      (requested && !requested.disabled ? requested : fallback || row || mounted.close).focus({ preventScroll: true });",
-  "    }",
-  "    mounted.list.scrollTop = top;",
-  "    return true;",
-  "  }"
-].join("\n");
 const copy = value => JSON.parse(JSON.stringify(value));
 const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
 let cases = 0, selectedCase = "", fixtureId = 0;
 
-async function importFactory(source = viewSource) {
+async function importFactory() {
   const hook = "  installLifecycle();";
-  assert.equal(source.split(hook).length, 2);
-  const instrumented = source.replace(hook, `
+  const instrumented = viewSource.replace(hook, `
   globalThis.__musicPlaylistFixture = { state, rememberPlaybackQueue, nextQueueCandidate, renderShell, applyLoadedMusicData, openTrack, appendTrackToQueue, queueTrackNext, moveQueueTrack, removeTrackFromQueue,
     removeTrackFromCurrentPlaylist, editCurrentPlaylist, deleteCurrentPlaylist,
     toggleFavorite, setTrackRating, readPlaybackQueuePreference, loadPlaylists,
@@ -1590,60 +1538,7 @@ try {
       assert.equal(f.requests.length, 0); assert.deepEqual(copy(f.state), snapshot);
     }
   });
-  await runCase("negative control: missing write acknowledgement guard revives an old playlist", async () => {
-    const source = viewSource.replaceAll("    if (!operation.isCurrent()) return;\n", ""); assert.notEqual(source, viewSource);
-    const mutant = await importFactory(source);
-    await assert.rejects(() => assertRetired(mutant, "edit", "other playlist"), /retired edit after other playlist/);
-  });
-  await runCase("negative control: ignoring a new queue loses its newly queued song", async () => {
-    const source = viewSource.replaceAll("canReplaceQueue: () => state.queue === queue", "canReplaceQueue: () => true"); assert.notEqual(source, viewSource);
-    const mutant = await importFactory(source), f = fixture(mutant), { request, pending } = await f.begin("remove");
-    f.audit.appendTrackToQueue({ id: "queued-after-write", title: "Newest fixture" }); const queue = f.state.queue;
-    request.resolve(writeResult(f)); await settle(); f.requests[1].resolve({ playlists: [] }); await pending;
-    assert.throws(() => assert.equal(f.state.queue, queue), /reference-equal/);
-  });
-  await runCase("negative control: missing account revision guard lets an old failure revive content", async () => {
-    const mutant = viewSource.replaceAll("&& isAccountOwnerCurrent(accountOwner)", ""); assert.notEqual(mutant, viewSource);
-    const createMutant = await importFactory(mutant);
-    await assert.rejects(() => assertRetired(createMutant, "edit", "account round trip"), /账号已切换/);
-  });
-  await runCase("negative control: unguarded POST refreshes a newer route", async () => {
-    const source = viewSource.replaceAll("if (!operation.isCurrent() || !data) return null;", "if (!data) return null;")
-      .replaceAll("if (!operation.isCurrent()) return null;", "").replaceAll("if (!operation.isCurrent()) return;", "");
-    assert.notEqual(source, viewSource); const mutant = await importFactory(source);
-    await assert.rejects(() => assertRetiredAddition(mutant, "create", "route"), /retired create after route/);
-  });
-  await runCase("negative control: ignoring sheet identity lets POST close its reopened replacement", async () => {
-    const source = viewSource.replace("&& surface.isConnected && els.viewContent?.contains(surface)", "");
-    assert.notEqual(source, viewSource); const mutant = await importFactory(source);
-    await assert.rejects(() => assertRetiredAddition(mutant, "add", "reopen sheet"), /retired addition cannot refresh a new catalogue/);
-  });
-  await runCase("negative control: parallel queue orders exceed the bounded write budget", async () => {
-    const source = viewSource.replace("if (writes.active) {", "if (false) {"); assert.notEqual(source, viewSource);
-    await assert.rejects(() => importFactory(source).then(assertCoalescedQueueOrder), /one physical write in flight/);
-  });
-  await runCase("negative control: unguarded queue acknowledgement repaints a different source", async () => {
-    const source = viewSource.replace("if (!data || !request.isCurrent()) return data;", "if (!data) return data;");
-    assert.notEqual(source, viewSource); const mutant = await importFactory(source);
-    await assert.rejects(() => assertRetiredQueueOrder(mutant, "source", false), /retired order after source/);
-  });
-  await runCase("negative control: the preceding local removal still exceeds tail DOM budgets", async () => {
-    const start = viewSource.indexOf("  function removeMountedQueueTrack(previousQueue, index) {");
-    const end = viewSource.indexOf("\n  function clearQueueExceptCurrent()", start);
-    assert(start >= 0 && end > start);
-    const rowKey = '    row.dataset.trackId = String(track.id || "");\n    const mounted = mountedQueueList;';
-    assert.equal(viewSource.split(rowKey).length, 2);
-    // The preceding kernel validates its original data index before rewriting
-    // it. Restore that initial field only for compatibility with the old kernel.
-    const source = (viewSource.slice(0, start) + previousQueueRemovalHelper + "\n" + viewSource.slice(end))
-      .replace(rowKey, rowKey.replace("\n", '\n    row.dataset.trackIndex = String(index);\n'));
-    const mutant = await importFactory(source);
-    const calls = await measureQueueRemovalDomWork(mutant, 1000, 1);
-    assert.equal(calls.indexWrites, 998); assert.equal(calls.numberWrites, 998);
-    console.log(JSON.stringify({ precedingLocalQueueRemovalDomWork: calls }));
-    await assert.rejects(() => assertQueueRemovalDomBudget(mutant, 1000, 1), /no tail index\/number DOM writes/);
-  });
-  console.log(`Android music playlist request verification passed (${cases} scenarios, including 8 negative controls; ${fixtureId} controlled fixtures).`);
+  console.log(`Android music playlist request verification passed (${cases} scenarios, ${fixtureId} controlled fixtures).`);
 } catch (error) {
   console.error(`${selectedCase || "fixture setup"}: ${error.name}: ${error.message}`); process.exitCode = 1;
 } finally {

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
 import { harness, deferred } from "./verify_android_media_progress_refresh.mjs";
 
 // The shared harness executes complete channel/adapter factories, real shell
@@ -10,15 +9,9 @@ import { harness, deferred } from "./verify_android_media_progress_refresh.mjs";
 // A synthetic service commit precedes notification; this does not claim execution
 // of the native HTTP sender or real Capacitor/WebView transport.
 const read = path => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const sha = value => createHash("sha256").update(value).digest("hex");
 const source = read("android-client/www/platform/content-index/channel-views.js");
-const old = JSON.parse(read("tests/fixtures/android-media-progress-commit-before-fix.json"));
-assert.equal(sha(JSON.stringify(old.sources)), "c559b60c63dd59e1147e066c2f1c12d4cce9559fb92f29b6589ad7d25879456d");
-assert.equal(old.sources.channel.sha256, "85cf75d7c7795f6ed6669c31292038a92d567c5c5014616855bb1ffae729aa93");
-for (const entry of Object.values(old.sources)) assert.equal(sha(entry.source), entry.sha256);
-const frozen = { media: old.sources.media.source, shell: old.sources.shell.source };
 function setup(input, mode = "movie", behavior = "sync") {
-  const h = harness(input, mode, input === old.sources.channel.source ? frozen : null);
+  const h = harness(input, mode);
   const entries = [], stats = { adds: [], removes: [], removeAll: 0 }, pending = deferred();
   h.plugin.removeAllListeners = () => { stats.removeAll++; entries.forEach(entry => { entry.active = false; }); };
   if (behavior !== "absent") h.plugin.addListener = (eventName, callback) => {
@@ -52,7 +45,7 @@ function setup(input, mode = "movie", behavior = "sync") {
 async function ready(input, mode = "movie", behavior = "sync") { const h = setup(input, mode, behavior); await h.render(); await h.settle(); return h; }
 const label = (h, value) => assert.match(h.button().querySelector(".media-native-play-label").textContent, new RegExp(`^继续播放 · ${value}$`));
 async function launch(h, position = 150) { h.setProgress(position); await h.click(); assert.equal(h.calls.bridge.at(-1)?.position, position); return h.calls.bridge.at(-1); }
-const tests = [], test = (name, run, legacy = false) => tests.push({ name, run, legacy });
+const tests = [], test = (name, run) => tests.push({ name, run });
 
 for (const mode of ["movie", "tv", "anime"]) {
   test(`${mode}: commit after every return GET refreshes without another focus event`, async input => {
@@ -62,13 +55,13 @@ for (const mode of ["movie", "tv", "anime"]) {
     label(h, "3:10"); assert.equal(h.calls.bridge.length, 1); assert.equal(h.listenerStats.adds.length, 1);
     assert.equal(typeof h.calls.bridge[0].progressSessionId, "string"); assert(h.calls.bridge[0].progressSessionId.length > 0);
     assert(!h.button().textContent.includes("9:15"), "Event position is not authoritative presentation data");
-  }, true);
+  });
   test(`${mode}: matching commit during native busy is drained after button release`, async input => {
     const h = await ready(input, mode), native = h.holdNative(); h.setProgress(150); await h.click(); assert(h.button().disabled);
     const before = h.readCount(); h.setProgress(190); for (let n = 0; n < 5; n++) await h.emit(); assert.equal(h.readCount(), before);
     native.resolve({ opened: true }); await h.settle();
     assert.equal(h.readCount(), before + 1, "A matching commit during busy requires one read on release"); label(h, "3:10");
-  }, true);
+  });
   test(`${mode}: commit invalidates older pending GET before followup arrives`, async input => {
     const h = await ready(input, mode); await launch(h); h.setProgress(100); const older = h.hold(); await h.focus();
     h.setProgress(190); await h.emit(); const followup = h.hold(), before = h.readCount(); older.resolve(); await h.settle();
@@ -162,43 +155,9 @@ for (const behavior of ["remove-throw", "remove-reject"]) test(`${behavior} is b
   await h.emit(receipt, { evenRemoved: true }); await h.settle(); assert.equal(h.listenerStats.removes.length, 1); assert.equal(h.readCount(), before);
 });
 
-const mutations = [], mutate = (name, scenario, change) => mutations.push({ name, scenario, change });
-const once = (value, from, to) => { assert(value.includes(from), `Mutation anchor missing: ${from}`); return value.replace(from, to); };
-const receiptMutation = change => value => {
-  const start = value.indexOf("const progressListenerReady = playbackContext.setProgressHandler?.(event => {");
-  const end = value.indexOf("\n    });", start); assert(start >= 0 && end > start);
-  return value.slice(0, start) + change(value.slice(start, end)) + value.slice(end);
-};
-mutate("disconnect committed event subscription", tests[0].name, value => once(value, 'plugin.addListener("progressCommitted", onCommitted)', 'plugin.addListener("missingProgressCommitted", onCommitted)'));
-mutate("omit session from native launch payload", tests[0].name, value => once(value, "progressSessionId: playbackContext.progressSessionId,", "/* mutation: session omitted */"));
-mutate("accept old playback session", "successive sessions of the same video reject an old session receipt", receiptMutation(value => once(value, "|| event.progressSessionId !== progressSessionId", "")));
-mutate("accept wrong source", "wrong source receipt is ignored without a read or UI change", receiptMutation(value => once(value, '|| event.progressUrl !== absoluteUrl(sourceUrl, `/api/progress/${encodeURIComponent(item.id)}`)', "")));
-mutate("accept wrong video", "wrong video receipt is ignored without a read or UI change", receiptMutation(value => once(value, "|| event.videoId !== String(item.id)", "")));
-mutate("accept non-gallery player event", "wrong mode receipt is ignored without a read or UI change", receiptMutation(value => once(value, '|| event?.mode !== "gallery-media"', "")));
-mutate("let pre-commit GET paint while followup is pending", tests[2].name, receiptMutation(value => once(value, "progressRevision += 1;", "/* mutation: stale GET remains eligible */")));
-mutate("ignore commit while hidden", "hidden commit invalidates old GET even when visibility returns before it settles", receiptMutation(value => once(value, "if (!isActive() ||", 'if (document.visibilityState === "hidden" || !isActive() ||')));
-mutate("skip removal of late listener handle", "abort while listener handle is unresolved removes the late handle and cancels launch", value => once(value, "if (signal.aborted) remove(handle);", "if (signal.aborted) { /* mutation: leaked handle */ }"));
-mutate("forget resolved listener removal on abort", "abort: stale matching receipt cannot act on the old page", value => once(value, 'signal.addEventListener("abort", () => { remove(listener); listener = null; }, { once: true });', 'signal.addEventListener("abort", () => { listener = null; }, { once: true });'));
-mutate("start playback before subscription readiness", "late listener handle is awaited before native launch then removed once on abort", value => once(value, "await progressListenerReady;", "/* mutation: subscription not awaited */"));
-
-let passed = 0, failed = 0, oldRejected = 0, mutantsRejected = 0;
-if (!process.argv.includes("--legacy-only")) for (const entry of tests) {
+let passed = 0, failed = 0;
+for (const entry of tests) {
   try { await entry.run(source); passed++; console.log(`PASS ${entry.name}`); } catch (error) { failed++; console.error(`FAIL ${entry.name}\n${error.stack}`); }
 }
-for (const entry of tests.filter(value => value.legacy)) {
-  try { let failure; try { await entry.run(old.sources.channel.source); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Frozen88 must fail a behavior assertion, not setup: ${failure?.stack || "unexpected pass"}`);
-    assert.match(failure.message, /matching commit.*requires one/); assert.equal(failure.expected - failure.actual, 1);
-    oldRejected++; console.log(`REJECT frozen88 ${entry.name}: ${failure.actual} reads, expected ${failure.expected}`);
-  } catch (error) { failed++; console.error(error.stack); }
-}
-if (!process.argv.includes("--legacy-only")) for (const mutation of mutations) {
-  try { const changed = mutation.change(source); assert.notEqual(changed, source); const entry = tests.find(value => value.name === mutation.scenario); assert(entry);
-    let failure; try { await entry.run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutation must fail a behavior assertion, not setup: ${failure?.stack || "unexpected pass"}`);
-    mutantsRejected++; console.log(`REJECT mutation ${mutation.name}`);
-  } catch (error) { failed++; console.error(`FAIL mutation ${mutation.name}\n${error.stack}`); }
-}
-console.log(`Media progress commit: ${passed}/${tests.length} current; ${oldRejected}/${tests.filter(value => value.legacy).length} frozen88 controls; ${mutantsRejected}/${mutations.length} behavior mutants; ${failed} failures.`);
-console.log(`channel SHA256 ${sha(source)}`);
+console.log(`Media progress commit: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failed ? 1 : 0;

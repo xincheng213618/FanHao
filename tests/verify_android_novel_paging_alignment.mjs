@@ -9,23 +9,11 @@ import { chromium } from 'playwright-core';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const assets = path.join(root, 'android-client/www');
 let source = fs.readFileSync(path.join(assets, 'modules/novels/novel-views.js'), 'utf8').replace(/\r\n/g, '\n');
-const legacy = process.argv.includes('--legacy-alignment');
-const unguarded = process.argv.includes('--unguarded-paging-owner');
-const ownershipOnly = process.argv.includes('--ownership-only') || unguarded;
+const ownershipOnly = process.argv.includes('--ownership-only');
 const shortOnly = process.argv.includes('--short-only');
 const alignmentOnly = process.argv.includes('--alignment-only');
 const selectedWidth = Number(process.argv.find(arg => arg.startsWith('--width='))?.split('=')[1]);
 if (selectedWidth) assert([320, 400, 768].includes(selectedWidth));
-if (legacy) {
-  const aligned = '      const left = ratio >= 1 ? layout.max : Math.floor((layout.max * ratio + 0.5) / layout.pitch) * layout.pitch;';
-  assert.equal(source.split(aligned).length, 2, 'negative locates only the actual ratio-to-column decision');
-  source = source.replace(aligned, '      const left = layout.max * ratio;');
-}
-if (unguarded) {
-  const gate = '  function installReaderPaging(content) {\n    const ownAction = createReaderActionOwner();';
-  assert.equal(source.split(gate).length, 2, 'negative changes only paging control ownership');
-  source = source.replace(gate, '  function installReaderPaging(content) {\n    const ownAction = action => action;');
-}
 const install = '  installReaderProgress();';
 assert.equal(source.split(install).length, 2);
 source = source.replace(install, `
@@ -107,7 +95,7 @@ try {
         if (requested === 0) assert(actual.visible.some(p => p.i === 0), 'chapter opening remains visible');
         if (requested === 1) assert(actual.visible.some(p => p.i === 999), 'chapter ending remains visible');
         pass(`${width}px ${local ? 'local' : 'remote'} ${requested * 100}% restores whole containing column, actual progress and identities`);
-        if (artifactDir && requested === .42 && width === 400 && !local) await page.screenshot({ path: path.join(artifactDir, legacy ? 'paging-before.png' : 'paging-aligned.png') });
+        if (artifactDir && requested === .42 && width === 400 && !local) await page.screenshot({ path: path.join(artifactDir, 'paging-aligned.png') });
         assert.equal(before.pitch, actual.pitch);
       }
       if (!ownershipOnly && !alignmentOnly) { await verifyControls(page, local); await verifyReflow(page, local); }
@@ -148,7 +136,6 @@ async function newReader({ width = 400, local = false, text = textFor(1000), mod
   await page.locator('.novel-reader-content p').first().waitFor({ state: 'attached' });
   // Check the first completed restore before any delayed gesture alignment.
   await frames(page);
-  if (artifactDir && legacy) await page.screenshot({ path: path.join(artifactDir, 'paging-before.png') });
   if (mode === 'page') expectContaining(await geometry(page), .42);
   await settled(page); assert.deepEqual(page.errors, []);
   return page;

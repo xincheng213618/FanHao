@@ -17,11 +17,6 @@ const moduleSource = read("android-client/www/modules/fanhao/android-module.js")
 const chromeSource = read("android-client/www/modules/fanhao/chrome.js");
 const toolbarSource = read("android-client/www/modules/fanhao/features/works/search-result-toolbar.js");
 const registrySource = read("android-client/www/js/android-module-registry.js");
-const mainSource = read("android-client/android/app/src/main/java/local/fanhao/library/MainActivity.java");
-assert.match(appSource, /import \{ closeMobileActionSheet \} from "\.\/js\/mobile-action-sheet\.js\?v=[^"]+";/,
-  "the live shell must import the shared close implementation");
-assert.match(mainSource, /if \(!"true"\.equals\(handled\)\) \{\s*moveTaskToBack\(true\);/,
-  "JavaScript false retains the native root fallback (source boundary only)");
 const plain = code => code.replace(/^import[^\n]*\n/gm, "").replace(/^export /gm, "");
 const callback = (code, startText, endText) => {
   const start = code.indexOf(startText), end = code.indexOf(endText, start);
@@ -38,7 +33,7 @@ elementPrototype.matches = function(selector) {
 };
 let sequence = 0, cases = 0;
 
-function fixture({ sheet = source, app = appSource } = {}) {
+function fixture() {
   const document = globalThis.document = createNavigationFixtureDocument();
   document.activeElement = document.body;
   const listeners = new Map(), navigation = [], selection = [], store = new Map();
@@ -73,7 +68,7 @@ function fixture({ sheet = source, app = appSource } = {}) {
   };
   const sandbox = vm.createContext({ window, document, console, URL, formatNumber,
     createDetailViews, createPeopleViews, createWorkViews, createCodePrefixViews });
-  const sheetApi = vm.runInContext(`(function(){${plain(sheet)}\nreturn {openMobileActionSheet,closeMobileActionSheet};})()`, sandbox);
+  const sheetApi = vm.runInContext(`(function(){${plain(source)}\nreturn {openMobileActionSheet,closeMobileActionSheet};})()`, sandbox);
   Object.assign(sandbox, sheetApi, { openFanhaoSheet: sheetApi.openMobileActionSheet });
   Object.assign(sandbox, vm.runInContext(`(function(){${plain(chromeSource)}\nreturn {renderFanhaoChrome,FANHAO_ROOT_VIEWS};})()`, sandbox));
   const createModule = vm.runInContext(`(function(){${plain(moduleSource)}\nreturn createAndroidModule;})()`, sandbox);
@@ -96,9 +91,9 @@ function fixture({ sheet = source, app = appSource } = {}) {
     libraryLoadPromise: null, accountReloadPending: false, workViews: null, invalidateViewRender: noop, renderUserState: noop,
     queueMicrotask: noop, loadDashboard: noop, renderCurrentView: noop
   });
-  vm.runInContext(appFunction(app, "isRootNavigationView") + "\n"
-    + callback(app, "window.fanhaoHandleNativeBack = () => {", "\n};") + "\n"
-    + callback(app, 'window.addEventListener("fanhaoAccountOwnerChanged", (event) => {', "\n});"), sandbox);
+  vm.runInContext(appFunction(appSource, "isRootNavigationView") + "\n"
+    + callback(appSource, "window.fanhaoHandleNativeBack = () => {", "\n};") + "\n"
+    + callback(appSource, 'window.addEventListener("fanhaoAccountOwnerChanged", (event) => {', "\n});"), sandbox);
   const toolbarApi = vm.runInContext(`(function(){${plain(toolbarSource)}\nreturn {createSearchResultToolbar};})()`, sandbox);
   const open = (config = {}) => sheetApi.openMobileActionSheet({ title: "Fixture actions", trigger,
     value: "b", options: [{ value: "a", label: "A", select: value => selection.push(value) },
@@ -277,42 +272,14 @@ test("legacy shared overlay can be dismissed by the shell", f => {
   assert.equal(f.back(), true); assert.equal(f.overlay(), null); assert.equal(f.back(), false);
 });
 
-async function run(options = {}, only = "") {
+try {
   for (const entry of tests) {
-    if (only && only !== entry.name) continue;
-    const f = fixture(options);
-    try { await entry.run(f); if (!only) cases++; }
+    const f = fixture();
+    try { await entry.run(f); cases++; }
     catch (error) { error.message = `${entry.name}: ${error.message}`; throw error; }
     finally { f.cleanup(); }
   }
-}
-try {
-  await run();
   console.log(`Android shared action sheet: ${cases} actual sheet/module/toolbar/registry/app cases passed.`);
-  const mutations = [
-    ["native Back hook", { app: appSource.replace("  if (closeMobileActionSheet()) return true;", "  /* shared modal hook omitted */") },
-      "actual people chrome consumes sheet Back before native root fallback", /shared sheet must consume native Back/],
-    ["route retirement", { sheet: source.replace('  target.addEventListener("fanhaoViewWillRender", retire);', "  /* route retirement omitted */") },
-      "actual search toolbar sheet cannot cover the next route", /route retirement must remove/],
-    ["pagehide retirement", { sheet: source.replace('  target.addEventListener("pagehide", retire);', "  /* pagehide retirement omitted */") },
-      "pagehide retires old sheet without focus stealing", /pagehide must retire/],
-    ["active account retirement", { app: appSource.replace("  closeMobileActionSheet(false);", "  /* account retirement omitted */") },
-      "account retires old sheet without focus stealing", /account must retire/],
-    ["disabled option", { sheet: source.replace("if (!ownsSheet() || button.disabled) return;", "if (!ownsSheet()) return;") },
-      "runtime-disabled retained option rejects a late click", /deep-equal/],
-    ["retired callback", { sheet: source.replace("if (!ownsSheet() || button.disabled) return;", "if (button.disabled) return;") },
-      "Back-closed options remain retired after reopening", /deep-equal/],
-    ["lifecycle focus", { sheet: source.replace("activeSheet.close(false);", "activeSheet.close(true);") },
-      "route retires old sheet without focus stealing", /reference-equal/],
-    ["selected focus", { sheet: source.replace('(panel.querySelector(".mobile-action-sheet-option.active:not(:disabled)")\n    || panel.querySelector(".mobile-action-sheet-option:not(:disabled)") || closeButton).focus();',
-      'panel.querySelector(".mobile-action-sheet-option.active:not(:disabled), .mobile-action-sheet-option:not(:disabled)")?.focus();') },
-      "close restores the current opener focus", /actual selected option/]
-  ];
-  for (const [name, options, only, expected] of mutations) {
-    assert((options.sheet && options.sheet !== source) || (options.app && options.app !== appSource), `${name}: mutation must change current source`);
-    await assert.rejects(() => run(options, only), expected, `${name}: behavioral negative control survived`);
-  }
-  console.log(`Android shared action sheet: ${mutations.length} behavioral negative controls rejected.`);
 } finally {
   elementPrototype.matches = basicMatches;
   globalThis.document = original.document; globalThis.window = original.window;

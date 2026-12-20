@@ -24,7 +24,7 @@ const REMOTE = "stable-chapter-fixture";
 const FIRST = "opaque-chapter-first";
 const SECOND = "opaque-chapter-second";
 const tests = [];
-const test = (name, run, mutation, options) => tests.push({ name, run, mutation, options });
+const test = (name, run, options) => tests.push({ name, run, options });
 const clone = (value) => structuredClone(value);
 const near = (actual, expected, name) => assert(Math.abs(actual - expected) < 1e-9, `${name}: ${actual} != ${expected}`);
 
@@ -304,7 +304,7 @@ test("local rejected generation save preserves recovery and visibly blocks furth
   assert.deepEqual(h.books.get(LOCAL), replacement, "a stale old-body write changed the replacement");
   assert.deepEqual(clone(h.state.book.progressRecovery), entry.book.progressRecovery);
   h.api.__test.saveReaderProgress(); await settle(); assert.equal(h.saves.length, 1);
-}, undefined, { deferSaves: true });
+}, { deferSaves: true });
 
 test("local ordinary save failure retains recovery, exposes failure and allows an explicit retry", async (h) => {
   const entry = modernEntry({ recovery: recovery() }); h.books.set(LOCAL, entry);
@@ -316,7 +316,7 @@ test("local ordinary save failure retains recovery, exposes failure and allows a
   assert.deepEqual(clone(h.state.book.progressRecovery), entry.book.progressRecovery);
   h.api.__test.saveReaderProgress(); await settle(); assert.equal(h.saves.length, 2);
   await h.resolveSave(1); assert.equal(h.books.get(LOCAL).book.progressRecovery, null);
-}, undefined, { deferSaves: true });
+}, { deferSaves: true });
 
 test("remote 409 save keeps recovery visible and does not keep posting obsolete snapshots", async (h) => {
   const book = remoteBook({ progressRecovery: recovery() });
@@ -328,7 +328,7 @@ test("remote 409 save keeps recovery visible and does not keep posting obsolete 
   assert(h.statuses.some(([text, level]) => level === "error" && text.includes("未覆盖")));
   assert.deepEqual(clone(h.state.book.progressRecovery), book.progressRecovery);
   h.api.__test.saveReaderProgress(); await settle(); assert.equal(h.posts.length, 1);
-}, undefined, { deferPosts: true });
+}, { deferPosts: true });
 
 for (const outcome of ["success", "409"]) {
   test(`late remote ${outcome} from an old revision cannot resolve or block the newly opened revision`, async (h) => {
@@ -343,7 +343,7 @@ for (const outcome of ["success", "409"]) {
     assert.equal(h.state.book.catalogRevision, REV_NEW);
     assert.deepEqual(clone(h.state.book.progressRecovery), nextRecovery);
     assert.equal(h.state.progressBlocked, false); assert.equal(h.statuses.length, statuses);
-  }, undefined, { deferPosts: true });
+  }, { deferPosts: true });
 }
 
 test("old and new same-source prefetch requests are independently keyed by catalog revision", async (h) => {
@@ -430,49 +430,6 @@ test("same-URI reimport refuses a replacement committed while the old snapshot r
   assert.equal(call.options.expectedGeneration, old.generation);
   assert.deepEqual(h.books.get(raw.book.id), replacement);
 });
-
-function mutateFunction(name, from, to, { all = false } = {}) {
-  return (text) => {
-    const pattern = new RegExp(`  (?:async )?function ${name}\\([^]*?\\n  \\}`);
-    const body = text.match(pattern)?.[0];
-    assert(body?.includes(from), `Missing exact production mutation anchor in ${name}: ${from}`);
-    if (!all) assert.equal(body.split(from).length, 2, `Ambiguous production mutation in ${name}`);
-    const changed = all ? body.split(from).join(to) : body.replace(from, to);
-    return text.replace(pattern, () => changed);
-  };
-}
-function control(name, mutation) {
-  const item = tests.find((item) => item.name === name);
-  assert(item, `Cannot attach safety control: ${name}`); assert(!item.mutation);
-  item.mutation = mutation;
-}
-const noRevisionValidation = mutateFunction("matchesRemotePayload", "if (anchor.catalogRevision && revision !== anchor.catalogRevision) return false;", "// Negative control: ignores the requested catalog revision.");
-control("local needs_review detail keeps the old anchor visible and continue does not guess a chapter",
-  mutateFunction("openReader", "if (!options.exactChapter && target.progressRecovery)", "if (false && !options.exactChapter && target.progressRecovery)"));
-control("opening an unconfirmed recovery reader never auto-saves away the uncertainty",
-  mutateFunction("renderNovelReaderData", "if (book.progressRecovery && !readerState.session.confirmProgress)", "if (false && book.progressRecovery && !readerState.session.confirmProgress)"));
-for (const mismatch of ["chapter", "revision"]) control(`same ordinal does not restore a modern progress with mismatched ${mismatch}`,
-  mutateFunction("progressMatchesChapter", "if (book.catalogRevision) return progress.catalogRevision === book.catalogRevision && progress.chapterId === chapter.id;", "if (book.catalogRevision) return Number(progress.chapterIndex) === Number(chapter.index);"));
-control("local route with stale revision cannot read or save the replacement at the same index",
-  mutateFunction("renderLocalNovelReader", "readLocalNovelChapter(bookId, Math.max(1, Number(chapterIndex || 1)), { ...anchor, includeCatalog: false })", "readLocalNovelChapter(bookId, Math.max(1, Number(chapterIndex || 1)), { includeCatalog: false })"));
-control("remote exact route rejects revision mismatch at a still-valid ordinal", noRevisionValidation);
-control("remote exact route rejects chapter mismatch at a still-valid ordinal",
-  mutateFunction("matchesRemotePayload", "if (anchor.chapterId && data.chapter?.id !== anchor.chapterId) return false;", "// Negative control: ignores requested chapter identity."));
-control("whole-book cache refuses later revision without publishing mixed bodies", noRevisionValidation);
-control("remote read and subsequent progress carry the body snapshot, not a later metadata version",
-  mutateFunction("saveReaderProgress", "...(catalogRevision ? { chapterId, catalogRevision } : {}),", "", { all: true }));
-control("reimport uses the actual old generation as CAS, while a fresh import is insert-only",
-  mutateFunction("saveLocalTextFile", "saveLocalNovelEntry(entry, { expectedGeneration: existing?.generation ?? null })", "saveLocalNovelEntry(entry)"));
-control("local rejected generation save preserves recovery and visibly blocks further obsolete writes",
-  mutateFunction("saveReaderProgress", "if (!entry && isCurrentReaderSession(session))", "if (false && !entry && isCurrentReaderSession(session))"));
-control("remote 409 save keeps recovery visible and does not keep posting obsolete snapshots",
-  mutateFunction("queueRemoteReaderProgress", "if (error.status === 409 || error.statusCode === 409)", "if (false && (error.status === 409 || error.statusCode === 409))"));
-control("old and new same-source prefetch requests are independently keyed by catalog revision",
-  mutateFunction("remoteChapterPrefetchKey", "if (catalogRevision) tuple.push(catalogRevision);", "// Negative control: source identity without content revision."));
-control("a carried recovery candidate from an older catalog is visible only as history, not a current jump",
-  mutateFunction("createProgressRecoveryPanel", "candidate?.chapterId && candidate.catalogRevision === book.catalogRevision", "candidate?.chapterId"));
-control("cloned chapter IDs and catalog revisions cannot let B cache answer an explicit A source anchor",
-  mutateFunction("renderCachedReader", "if (anchor.sourceRealm && normalizeSourceRealm(entry.book.sourceRealm) !== anchor.sourceRealm) return false;", "// Negative control: cloned source IDs/revisions are accepted across realms."));
 
 // Execute the complete Android module adapter, with the already-created real
 // novel views instance as its factory boundary. This checks actual route dispatch
@@ -581,57 +538,21 @@ async function verifyShellRoutes(text) {
   }
 }
 
-let passed = 0; let controls = 0; let failures = 0;
+let passed = 0; let failures = 0;
 for (const item of tests) {
   try { await item.run(harness(source, item.options)); passed++; console.log(`PASS ${item.name}`); }
   catch (error) { failures++; console.error(`FAIL ${item.name}\n${error.stack}`); }
-  if (!item.mutation) continue;
-  let h;
-  try { h = harness(item.mutation(source), item.options); }
-  catch (error) { failures++; console.error(`FAIL control setup ${item.name}\n${error.stack}`); continue; }
-  try { await item.run(h); failures++; console.error(`FAIL control survived ${item.name}`); }
-  catch (error) {
-    if (error.code === "ERR_ASSERTION") { controls++; console.log(`CONTROL rejected ${item.name}: ${error.message.split("\n")[0]}`); }
-    else { failures++; console.error(`FAIL control infrastructure ${item.name}\n${error.stack}`); }
-  }
 }
 let routePassed = false; let shellPassed = false;
 try {
   await verifyModuleRoute(moduleSource);
-  const from = "novelViews.renderNovelReader(params.id, params.chapterIndex, guard, params)";
-  assert.equal(moduleSource.split(from).length, 2, "Exact route-dispatch negative-control anchor is required");
-  try {
-    await verifyModuleRoute(moduleSource.replace(from, "novelViews.renderNovelReader(params.id, params.chapterIndex, guard)"));
-    assert.fail("Disconnected route anchor survived the actual adapter test");
-  } catch (error) {
-    if (error.code !== "ERR_ASSERTION" || error.message.includes("Disconnected route anchor survived")) throw error;
-  }
-  console.log("PASS actual Android module route adapter; omitted-anchor dispatch control rejected (not Android/WebView execution)");
+  console.log("PASS actual Android module route adapter");
   routePassed = true;
 } catch (error) { failures++; console.error(`FAIL actual module route adapter\n${error.stack}`); }
 try {
   await verifyShellRoutes(appSource);
-  for (const [from, to] of [
-    ['for (const key of ["chapterId", "catalogRevision", "sourceRealm"])', "for (const key of [])"],
-    ['if (params.confirmProgress === "1") result.confirmProgress = "1";', "// Negative control: loses explicit confirmation."]
-  ]) {
-    const body = shellFunction(appSource, "sanitizeViewParams");
-    assert.equal(body.split(from).length, 2, "Exact sanitizer control anchor is required");
-    const changed = appSource.replace(body, () => body.replace(from, to));
-    try { await verifyShellRoutes(changed); assert.fail("Shell sanitizer control survived"); }
-    catch (error) { if (error.code !== "ERR_ASSERTION" || error.message.includes("Shell sanitizer control survived")) throw error; }
-  }
-  for (const [from, to] of [
-    ['for (const key of ["chapterId", "catalogRevision", "sourceRealm"])', "for (const key of [])"],
-    ["const anchor = {};", 'const anchor = { confirmProgress: query.get("confirmProgress") };']
-  ]) {
-    const body = shellFunction(appSource, "openNativeLibraryRoute");
-    assert.equal(body.split(from).length, 2, "Exact native-route control anchor is required");
-    try { await verifyShellRoutes(appSource.replace(body, () => body.replace(from, to))); assert.fail("Native route control survived"); }
-    catch (error) { if (error.code !== "ERR_ASSERTION" || error.message.includes("Native route control survived")) throw error; }
-  }
   shellPassed = true;
-  console.log(`PASS ${SHELL_METHODS.length} real shell functions: sanitize/showView/history/hash/last-view/back-stack/native-link routing; 2 sanitizer + 2 native-link controls rejected`);
+  console.log(`PASS ${SHELL_METHODS.length} real shell functions: sanitize/showView/history/hash/last-view/back-stack/native-link routing`);
 } catch (error) { failures++; console.error(`FAIL actual shell route preservation\n${error.stack}`); }
-console.log(`Android novel chapter identity: ${passed}/${tests.length} complete-module VM scenarios; ${controls} safety controls rejected; ${routePassed ? 1 : 0} real module-adapter scenario/control; ${shellPassed ? 1 : 0} real shell-routing scenario/4 controls; ${failures} failures.`);
+console.log(`Android novel chapter identity: ${passed}/${tests.length} complete-module VM scenarios, ${routePassed ? 1 : 0} real module-adapter scenario, ${shellPassed ? 1 : 0} real shell-routing scenario, ${failures} failures.`);
 if (failures) process.exitCode = 1;

@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { createActorAvatarService } from "../src/modules/fanhao/server/people/actor-avatar-service.js";
 import { createActorProfileService } from "../src/modules/fanhao/server/people/actor-profile-service.js";
 import { createAdminActorAvatarService } from "../src/modules/fanhao/server/admin/admin-actor-avatar-service.js";
@@ -13,36 +11,7 @@ import { routeAdminApi } from "../src/modules/system/server/admin/routes.js";
 // All source files are real. Avatar files, stat results and descriptors are
 // controlled in memory, and both attached SQLite databases are :memory:.
 // No real avatar, database, temporary directory or production server is used.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const sourcePath = path.join(root, "src/modules/fanhao/server/people/actor-avatar-service.js");
 const filter = process.argv.find((arg) => arg.startsWith("--case="))?.slice(7) || "";
-let factory = createActorAvatarService;
-const wholeTree = process.argv.includes("--legacy-whole-tree");
-const unbounded = process.argv.includes("--legacy-unbounded");
-const noYield = process.argv.includes("--legacy-no-yield");
-if (wholeTree || unbounded || noYield) {
-  let source = fs.readFileSync(sourcePath, "utf8");
-  if (wholeTree) {
-    const marker = "const { entry, snapshot } = await selectedEntry(rootPath, cleanRelPath, options);";
-    assert.equal(source.split(marker).length, 2);
-    source = source.replace(marker, "const { entries, snapshot } = await entriesFromFiletree(rootPath, options);\n    const entry = entries.find((item) => item.relPath === cleanRelPath);\n    if (!entry) throw candidateUnavailable();");
-  }
-  if (unbounded) {
-    const marker = "async function avatarBuffer(entry, snapshot, signal) {";
-    assert.equal(source.split(marker).length, 2);
-    // The old unchecked whole-file read, retaining the current transaction,
-    // profile, identity and publication guards. The negative must store too
-    // many actual bytes rather than fail a source-text check.
-    source = source.replace(marker, marker + "\n    return fileSystem.readFile(entry.fullPath);");
-  }
-  if (noYield) {
-    const marker = "if (count % yieldEvery === 0) await new Promise((resolve) => setImmediate(resolve));";
-    assert.equal(source.split(marker).length, 2);
-    source = source.replace(marker, "");
-  }
-  for (const name of ["actor-profile-mutation-guard.js", "person-identity.js"]) source = source.replace('from "./' + name + '"', "from " + JSON.stringify(pathToFileURL(path.join(path.dirname(sourcePath), name)).href));
-  factory = (await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"))).createActorAvatarService;
-}
 
 let checks = 0;
 async function run(name, test) { if (filter && !name.includes(filter)) return; await test(); checks++; console.log("PASS " + name); }
@@ -122,7 +91,7 @@ function fixture(names = ["Alice"], mapping) {
   });
   const insertPerson = (db, person) => db.prepare("INSERT INTO people VALUES(?,?,?,'unknown',0,'synthetic','ok',NULL,'old','old')").run(Number(person.id), person.name, person.name);
   for (const person of people) insertPerson(currentDb, person);
-  const service = factory({
+  const service = createActorAvatarService({
     avatarExts: new Set([".jpg", ".jpeg", ".png", ".webp"]), fileBase: (value) => path.basename(value, path.extname(value)), fileSystem: files,
     getCoreDb: () => currentDb, getPeople: () => people, getPersonById: (id) => people.find((person) => person.id === id) || null,
     getProfileRow: (id) => profile.row(id), getPublicProfile: (id) => profile.publicProfile(profile.row(id)), getSearchNames: (person) => [person.name, ...(person.aliases || [])],

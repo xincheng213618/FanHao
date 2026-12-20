@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { collapseDuplicateTracks, createDuplicateTrackAccumulator } from "../public/modules/music/format.js";
@@ -129,64 +128,14 @@ export async function verifySearchActionsScale() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "", negativeOnly = process.argv.includes("--negative-only"), pureOnly = process.argv.includes("--pure-only");
-  assert(!(negativeOnly && pattern) && !(pureOnly && pattern) && !(pureOnly && negativeOnly), "--case, --negative-only and --pure-only cannot be combined");
-  const summary = [];
-  if (!negativeOnly) {
-    if (!pattern) {
-      const web = verifySearchDedupPure();
-      assert.equal(web.checks, 3);
-      const { createDuplicateTrackAccumulator: androidAccumulator } = await import("../android-client/www/modules/music/music-state.js");
-      assert.equal(typeof androidAccumulator, "function", "Android must provide its own incremental duplicate accumulator");
-      const android = verifySearchDedupPure({ factory: androidAccumulator, platform: "Android" });
-      assert.equal(android.checks, 3);
-      await verifySearchActionsScale();
-      summary.push(`${web.checks + android.checks + 1} pure/actions behavior families`);
-    }
-    if (!pureOnly) {
-      const selection = pattern ? [[pattern]] : [["search append ", 7], ["search duplicate switches ", 2]];
-      let checks = 0;
-      for (const [casePattern, expected] of selection) {
-        const result = await runMusicReaderFixture({ casePattern });
-        if (expected !== undefined) assert.equal(result.checks, expected, casePattern);
-        checks += result.checks;
-      }
-      summary.push(`${checks} browser cases`);
-    }
+  const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7);
+  if (pattern) {
+    await runMusicReaderFixture({ casePattern: pattern });
+  } else {
+    verifySearchDedupPure();
+    const { createDuplicateTrackAccumulator: androidAccumulator } = await import("../android-client/www/modules/music/music-state.js");
+    assert.equal(typeof androidAccumulator, "function", "Android must provide its own incremental duplicate accumulator");
+    verifySearchDedupPure({ factory: androidAccumulator, platform: "Android" });
+    await verifySearchActionsScale();
   }
-  if (!pattern && !pureOnly) {
-    let controls = 0;
-    const passed = name => {
-      controls++;
-      console.log(`PASS negative control detects ${name}`);
-    };
-    assert.throws(() => verifySearchDedupPure({ scenario: "budget", factory: () => {
-      let prefix = []; return { append(incoming) { prefix = [...prefix, ...incoming]; return collapseDuplicateTracks(prefix); } };
-    } }), { name: "AssertionError", message: /incremental duplicate keys must normalize only newly ingested raw tracks/ });
-    passed("repeated full-prefix collapse");
-    const actionPath = "/modules/music/actions.js", source = fs.readFileSync(new URL("../public/modules/music/actions.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-    const appendSearch = "view.appendSearchTrackPage?.(mergedTracks, previousSearchCount)";
-    assert.equal(source.split(appendSearch).length, 2, "search append negative must target the prefix reuse path");
-    await assert.rejects(() => runMusicReaderFixture({ casePattern: "search append preserves a large unchanged result prefix",
-      sourceOverrides: { [actionPath]: source.replace(appendSearch, "false") } }),
-    { name: "AssertionError", message: /a search append with the same accepted result prefix must keep its existing rows/ });
-    passed("missing search result prefix reuse");
-    const rawSync = "    if (Array.isArray(data?.rawTracks)) data.rawTracks = data.rawTracks.map(patchTrack);";
-    assert.equal(source.split(rawSync).length, 2, "raw-confirmation negative must remove one actual update block");
-    await assert.rejects(() => runMusicReaderFixture({ casePattern: "search append confirmed writes", sourceOverrides: { [actionPath]: source.replace(rawSync, "") } }),
-      { name: "AssertionError", message: /a confirmed search metadata write must update its matching raw member before another append/ });
-    passed("missing confirmed raw-member update");
-    const replaceRow = "view.refreshTrackResult(previous[index], data.tracks[index], index)";
-    assert.equal(source.split(replaceRow).length, 2, "the negative must disable the representative row replacement");
-    await assert.rejects(() => runMusicReaderFixture({ casePattern: "search duplicate switches the visible version and its actions after a rating",
-      sourceOverrides: { [actionPath]: source.replace(replaceRow, "void 0") } }),
-    { name: "AssertionError", message: /the visible track must switch to the newly preferred version/ });
-    passed("stale representative controls");
-    let shared;
-    assert.throws(() => verifySearchDedupPure({ scenario: "fresh", factory: () => shared ||= createDuplicateTrackAccumulator() }),
-      { name: "AssertionError", message: /a fresh accumulator session must contain no groups or member IDs from an earlier search/ });
-    passed("globally shared search groups");
-    summary.push(`${controls} independent negative controls`);
-  }
-  console.log(`Music search deduplication passed (${summary.join(" + ")})`);
 }

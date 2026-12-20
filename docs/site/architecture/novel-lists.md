@@ -6,7 +6,6 @@ verified_at: 2026-12-13
 sources:
   - public/modules/novels/bookmarks.js
   - public/modules/novels/bookmark-shelf.js
-  - tests/verify_novel_bookmarks.mjs
   - tests/verify_novel_reader_requests.mjs
   - android-client/www/modules/novels/novel-views.js
   - android-client/www/js/local-novels.js
@@ -18,7 +17,6 @@ sources:
   - tests/verify_novel_recent_reading.mjs
   - tests/verify_novel_summary_cache.mjs
   - tests/verify_novel_empty_pages.mjs
-  - tests/verify_novel_catalog.mjs
   - package.json
 ---
 
@@ -95,9 +93,8 @@ npm run verify:android-novel-ui
 npm run verify:android-novel-catalog-filter
 $env:FANHAO_NOVEL_VERIFY_SYNTHETIC_ONLY = '1'
 node tests/verify_novel_storage.mjs
-npm run verify:novel-bookmarks-browser
+npm run verify:novel-reader-browser
 npm run verify:novel-summary-cache
-npm run verify:novel-catalog
 ~~~
 
 返回[列表、搜索与统计](./list-queries.md)。

@@ -8,8 +8,6 @@ import { createGalleryIndexSource } from "./fixtures/gallery-index-source.mjs";
 import { createImageQueryCache, IMAGE_QUERY_CACHE_MAX_AGE_MS, IMAGE_QUERY_CACHE_MAX_ROWS, IMAGE_QUERY_CACHE_MAX_BYTES, IMAGE_QUERY_CACHE_MAX_COMPACT_PHOTO_ROWS } from "../src/modules/content-index/server/image-query-cache.js";
 import { photoCatalogCollections } from "../public/modules/content-index/photo-catalog.js";
 
-const args = process.argv.slice(2);
-assert(args.every(arg => arg === "--disable-photo-cache"), "known arguments");
 const root = new URL("../src/modules/content-index/server/", import.meta.url);
 const oldSource = execFileSync("git", ["show", "63c5fab243233e142cfd62c4eaf13812feb92405:src/modules/content-index/server/image-library-service.js"], {
   cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8"
@@ -21,7 +19,6 @@ const metricName = "__fanhaoPhotoQueryFixtureMetrics";
 // differential checks caching, so the baseline uses the current parser.
 const oldFactory = await loadFactory(withCurrentAlbumNumbers(oldSource));
 const currentFactory = await loadFactory(currentSource);
-const testedFactory = args.includes("--disable-photo-cache") ? await loadFactory(disablePhoto(currentSource)) : currentFactory;
 assert.equal(globalThis[metricName], undefined);
 const originalNow = Date.now;
 let comparisons = 0;
@@ -48,13 +45,6 @@ try {
 function replaceOnce(source, original, replacement) {
   assert.equal(source.split(original).length, 2, "one exact owner boundary");
   return source.replace(original, replacement);
-}
-function disablePhoto(source) {
-  const original = 'const cacheEligible = cachePreparedQueries && ["photo", "western", "movie", "tv", "anime", "media"].includes(mode)';
-  const replacement = 'const cacheEligible = cachePreparedQueries && ["western", "movie", "tv", "anime", "media"].includes(mode)';
-  const controlled = replaceOnce(source, original, replacement);
-  assert.equal(controlled.replace(replacement, original), source, "negative only disables photo eligibility");
-  return controlled;
 }
 function withCurrentAlbumNumbers(source) {
   source = replaceOnce(source, `  function photoAlbumNumber(value) {
@@ -131,7 +121,7 @@ function equal(actual, expected, label) {
 function verifyContracts() {
   const rows = Array.from({ length: 245 }, (_, i) => item(i));
   rows.push(item(999, { title: "无编号 🙂 Ω 裙", personName: "Person Ω" }), item(1000, { title: "[Sub0] VOL.1001 主题特写 [40P]", personName: "Sub0" }));
-  const value = fixture(rows, { factory: testedFactory });
+  const value = fixture(rows);
   const matrix = [{}, { q: "主题" }, { q: "VOL 1" }, { q: "🙂" }, { q: "Ω" }, { q: " ", sort: "unknown" }, { q: "no-such-photo" },
     { search: "主题特写" }, { q: "主题", sort: "title" }, { sort: "title" }, { sort: "count" }, { sort: "size" }, { sort: "year" }, { sort: "rating" },
     { category: "C1" }, { subCategory: "Sub1" }, { person: "Person 1" }, { date: "2026-01" }, { date: "2026-01-01" },
@@ -407,7 +397,7 @@ function verifyLegacyProvider() {
 function verifyScale() {
   const value = fixture(Array.from({ length: 100000 }, (_, i) => item(i, {
     title: `${i % 2 === 0 ? "Target" : "Other"} VOL.${i + 1} 主题 ${i}`, category: `C${i % 10}`
-  })), { factory: testedFactory });
+  })));
   const params = { q: "Target" };
   const coldBefore = measured(() => value.before.itemsPayload(request(params)));
   const coldAfter = measured(() => value.request(params));

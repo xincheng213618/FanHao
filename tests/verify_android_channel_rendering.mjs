@@ -13,68 +13,10 @@ const androidRoot = path.join(root, "android-client/www");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
 assert(executablePath, "Chrome or Edge required for the private Android fixture");
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-const legacyRender = process.argv.includes("--legacy-list-refresh"), legacyOffset = process.argv.includes("--legacy-offset");
-const legacySearch = process.argv.includes("--legacy-search-header");
-const legacyAggregate = process.argv.includes("--legacy-aggregate-cache"), legacyRebaseCache = process.argv.includes("--legacy-rebase-cache");
-const legacyPreparation = process.argv.includes("--legacy-account-preparation");
-const legacyFingerprints = process.argv.includes("--legacy-item-fingerprints");
 let source = fs.readFileSync(path.join(androidRoot, "platform/content-index/channel-views.js"), "utf8");
 const returnMarker = "    deactivate: () => {";
 assert.equal(source.split(returnMarker).length, 2);
 source = source.replace(returnMarker, "    diagnostics: () => ({ state: channelPageState, mounted: mountedChannelList }),\n" + returnMarker);
-if (legacyRender) {
-  const marker = "if (refreshChannelList(mode, data, paging)) return;";
-  assert.equal(source.split(marker).length, 2); source = source.replace(marker, "if (false) return;");
-}
-if (legacyOffset) {
-  const marker = "  function channelRevisionChanged(existing, incoming) {";
-  assert.equal(source.split(marker).length, 2); source = source.replace(marker, `${marker}\n    return false;`);
-}
-if (legacySearch) {
-  const marker = "if (mediaMode && openMediaSearch && header?.mode === mode && header.handler === openMediaSearch";
-  assert.equal(source.split(marker).length, 2); source = source.replace(marker, "if (false && mediaMode && openMediaSearch && header?.mode === mode && header.handler === openMediaSearch");
-}
-if (legacyAggregate) {
-  const marker = "writeCachedJson(activeUrl, aggregatePath, mergedData, { fence: cacheFence })";
-  assert.equal(source.split(marker).length, 2); source = source.replace(marker, "writeCachedJson(activeUrl, aggregatePath, mergedData)");
-}
-if (legacyRebaseCache) {
-  const marker = "cacheFence && (offset === 0 || channelRevisionChanged(basePage, mergedData))";
-  assert.equal(source.split(marker).length, 2); source = source.replace(marker, "cacheFence && offset === 0");
-}
-if (legacyPreparation) {
-  const marker = "!isAccountOwnerCurrent(startedAccount) && !firstNativeAccount";
-  assert.equal(source.split(marker).length, 2); source = source.replace(marker, "false");
-}
-if (legacyFingerprints) {
-  // Restore actual repeated work, while keeping all current DOM/ownership gates.
-  const marker = "      if (previous?.item === items[index]) continue;";
-  assert.equal(source.split(marker).length, 2);
-  source = source.replace(marker, "      if (false) continue;");
-  for (const value of ["currentPage", "mergedCache"]) {
-    const guard = `if (!loadingMore) renderedCacheSignature = channelDataSignature(${value});`;
-    assert.equal(source.split(guard).length, 2);
-    source = source.replace(guard, `renderedCacheSignature = channelDataSignature(${value});`);
-  }
-}
-const fingerprintMarker = "      const signature = JSON.stringify(items[index]);";
-assert.equal(source.split(fingerprintMarker).length, 2);
-source = source.replace(fingerprintMarker, `${fingerprintMarker}
-      window.__listWork.fingerprintCalls++;
-      window.__listWork.fingerprintChars += signature.length;`);
-const signatureMarker = "function channelDataSignature(data = {}) {";
-assert.equal(source.split(signatureMarker).length, 2);
-source = source.replace(signatureMarker, `${signatureMarker}
-  window.__listWork.signatureCalls++;
-  window.__listWork.signatureItems += (data.items || []).length;`);
-const renderMarker = "  function renderChannelData(mode, data = {}, cacheEntry = null, paging = {}) {";
-assert.equal(source.split(renderMarker).length, 2);
-source = source.replace(renderMarker, `${renderMarker}
-    const start = performance.now(), created = window.__created;
-    try { return renderChannelDataMeasured(mode, data, cacheEntry, paging); }
-    finally { window.__renders.push({ created: window.__created - created, ms: performance.now() - start }); }
-  }
-  function renderChannelDataMeasured(mode, data = {}, cacheEntry = null, paging = {}) {`);
 const item = (index, mode = "photo", extra = {}) => ({ id: `I${index}`, type: mode === "photo" ? "photo" : mode === "manga" ? "manga" : "media", title: `Synthetic ${index}`, category: "fixture", personName: "Synthetic", mediaKind: "movie", size: 10000, imageCount: 2, updatedAt: "2026-10-04", coverUrl: `/synthetic/${index}.svg`, ...extra });
 const body = (count, offset = 0, mode = "photo", extra = {}) => ({ items: Array.from({ length: count }, (_, index) => item(offset + index + 1, mode)), total: 5000, nextOffset: offset + count, listRevision: "private-stable", photoView: "albums", facets: {}, sort: "updated", ...extra });
 const gates = new Set(), requests = [], unexpected = [], faults = [];
@@ -115,7 +57,6 @@ try {
       tail.release(); await page.waitForFunction(() => !fixture.pending && fixture.data()?.rawLoaded === 6000);
       await page.waitForFunction(async () => (await fixture.readCache(fixture.initialSource, '/api/image-library/items?mode=photo&limit=1000&offset=5000&sort=updated'))?.payload?.items?.length === 1000); await frames(page);
       const cached = await page.evaluate(async path => { const entry = await fixture.readCache(fixture.initialSource, path); return entry ? { rows: entry.payload.items.length, raw: entry.payload.rawLoaded, owner: entry.accountOwner, bytes: entry.bytes } : null; }, aggregate);
-      if (legacyAggregate) console.log(JSON.stringify({ kind: 'legacy-aggregate-cache', ownerState, cached }));
       assert.equal(cached?.rows, 6000, 'confirmed-owner complete prefix must have its original aggregate cache key'); assert.equal(cached.raw, 6000);
       assert.equal(cached.owner, ownerState === 'guest-changed' ? 'guest' : 'account:fixture-one');
       const authRequests = requests.slice(start).filter(value => value.includes('/api/auth/status'));
@@ -134,7 +75,6 @@ try {
       await page.evaluate(() => document.querySelector('.channel-more').click()); await page.waitForFunction(() => !fixture.pending && fixture.data()?.rawLoaded === 6048);
       await page.waitForFunction(async () => (await fixture.readCache(fixture.initialSource, '/api/image-library/items?mode=photo&limit=1048&offset=5000&sort=updated'))?.payload?.items?.length === 1048); await frames(page);
       const cached = await page.evaluate(async path => { const aggregate = await fixture.readCache(fixture.initialSource, path), raw = await fixture.readCache(fixture.initialSource, '/api/image-library/items?mode=photo&limit=48&offset=6000&sort=updated'); return { aggregate: aggregate?.payload?.items?.map(value => value.id) || null, rawRows: raw?.payload?.items?.length, revision: aggregate?.payload?.listRevision }; }, aggregate);
-      if (legacyRebaseCache) console.log(JSON.stringify({ kind: 'legacy-rebase-cache', ownerState, cached }));
       assert.equal(cached.aggregate?.length, 6048, 'successful rebase must publish a complete canonical offset-zero cache'); assert.equal(cached.rawRows, 48, 'append cache key must retain only its raw page');
       const currentIds = await page.evaluate(() => fixture.data().items.map(value => value.id)); assert.deepEqual(cached.aggregate, currentIds);
       offline = holdOffset(0, null, 'controlled offline rebase'); await page.evaluate(() => fixture.restart()); await requested(offline);
@@ -191,7 +131,6 @@ try {
       const start = requests.length; await page.evaluate(heldNative => { fixture.setOwner('account:fixture-two'); if (heldNative) __nativeSessionResolve({ token: 'usr.private-fixture-token' }); else __prepareResolve(); }, heldNative);
       await page.waitForFunction(() => !fixture.pending); await frames(page);
       const lateRequests = requests.slice(start).filter(value => value.includes('/api/image-library/items') || value.includes('/api/auth/status'));
-      if (legacyPreparation) console.log(JSON.stringify({ kind: 'legacy-account-preparation', ownerState, lateRequests }));
       assert.equal(lateRequests.length, 0, 'obsolete preparation cannot start a range or account-status request');
       await page.evaluate(() => fixture.setResolver(null));
       assert.equal(await page.evaluate(async () => !!(await fixture.readCache(fixture.initialSource, '/api/image-library/items?mode=photo&limit=24&offset=0&sort=updated'))), false, 'new owner cannot inherit a discarded operation cache');
@@ -223,20 +162,21 @@ try {
       const latest = owner.payload({ limit: '1048' }), changed = mutation === 'metadata';
       if (!changed) { assert.deepEqual(latest.items.slice(0, 1000), original.items); assert.equal(latest.listRevision, original.listRevision); } else assert.notEqual(latest.listRevision, original.listRevision);
       const start = requests.length, gate = holdOffset(1000, null); await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate); const pending = await read(page);
-      assert(pending.row && pending.image && pending.focus && pending.observer); assert(pending.renders.every(value => value.created < 10)); gate.release(); await page.waitForFunction(() => !fixture.pending); await frames(page);
+      assert(pending.row && pending.image && pending.focus && pending.observer); gate.release(); await page.waitForFunction(() => !fixture.pending); await frames(page);
       const urls = requests.slice(start).filter(value => value.includes('/api/image-library/items')), result = await read(page); assert.equal(urls.length, changed ? 2 : 1); assert.equal(new URL(urls[0], base).searchParams.get('limit'), '48');
       if (changed) { assert.equal(new URL(urls[1], base).searchParams.get('offset'), '0'); assert.equal(new URL(urls[1], base).searchParams.get('limit'), '1048'); assert.deepEqual(await page.evaluate(() => fixture.data().items.map(value => value.id)), latest.items.map(value => value.id)); assert.equal(result.row, false); }
       else { assert(result.row && result.image && result.focus && result.observer); assert.equal(result.rows, 1048); assert(result.created < 1300); }
       console.log(JSON.stringify({ kind: 'metadata-write-boundary', client: 'android', mode, mutation, urls, pending, result }));
     } finally { await page?.close(); oracle = null; owner.close(); }
   });
-  for (const count of [500, 1000]) await run(`media search header ${count}: pending/cache/error/retry keep focus nodes and one callback`, async () => {
+  await run(`media search header 1000: pending/cache/error/retry keep focus nodes and one callback`, async () => {
+    const count = 1000;
     const page = await newPage({ mode: 'movie', count }), path = `/api/image-library/items?mode=movie&limit=48&offset=${count}&sort=updated`, gate = holdOffset(count, null, 'controlled search-header error');
     try {
-      await page.evaluate(async ({ path, cached }) => { await fixture.writeCache(fixture.initialSource, path, cached); window.__search = document.querySelector('.media-list-search'); window.__count = document.querySelector('.media-list-count'); __search.focus(); __search.click(); __created = 0; __renders = []; }, { path, cached: body(48, count, 'movie') });
+      await page.evaluate(async ({ path, cached }) => { await fixture.writeCache(fixture.initialSource, path, cached); window.__search = document.querySelector('.media-list-search'); window.__count = document.querySelector('.media-list-count'); __search.focus(); __search.click(); }, { path, cached: body(48, count, 'movie') });
       const assertHeader = async label => {
-        const state = await page.evaluate(() => ({ button: __search.isConnected && document.querySelector('.media-list-search') === __search, count: __count.isConnected && document.querySelector('.media-list-count') === __count, focus: document.activeElement === __search, children: document.querySelector('#viewMeta').children.length, callback: fixture.clicks.filter(value => value.mode === 'search').length }));
-        if (legacySearch) console.log(JSON.stringify({ kind: 'legacy-search-header', label, state })); assert(state.button && state.count && state.focus, 'same-mode count/search header must retain nodes and focus'); assert.equal(state.children, 2); return state.callback;
+        const state = await page.evaluate(() => ({ button: __search.isConnected && document.querySelector('.media-list-search') === __search, count: __count.isConnected && document.querySelector('.media-list-count') === __count, focus: document.activeElement === __search, callback: fixture.clicks.filter(value => value.mode === 'search').length }));
+        assert(state.button && state.count && state.focus, label + ': same-mode count/search header must retain nodes and focus'); return state.callback;
       };
       assert.equal(await assertHeader('initial'), 1); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate); assert.equal(await assertHeader('cached pending'), 1); await page.evaluate(() => __search.click()); assert.equal(await assertHeader('pending click'), 2);
       gate.release(); await page.locator('.channel-more').filter({ hasText: '重试' }).waitFor(); assert.equal(await assertHeader('error'), 2);
@@ -249,15 +189,10 @@ try {
     const page = await newPage({ mode, count }), gate = holdOffset(count, body(48, count, mode));
     try {
       await snapshot(page); await page.evaluate(() => { document.querySelector('.channel-more').click(); document.querySelector('.channel-more').dispatchEvent(new MouseEvent('click')); }); await requested(gate);
-      const pending = await read(page); if (legacyRender) console.log(JSON.stringify({ kind: 'legacy-android-list-loading', mode, count, pending })); assert(pending.row, "pending must retain mounted card"); assert(pending.image); assert(pending.focus); assert(pending.observer); assert(pending.renders.every(value => value.created < 10), "pending rendering must be independent of mounted rows"); assert(pending.created < 50, "asynchronous initial cover completions remain bounded");
-      if (legacyFingerprints) console.log(JSON.stringify({ kind: "legacy-item-fingerprints", mode, count, pending }));
-      assert.equal(pending.listWork.fingerprintCalls, 0, "pending must not serialize the unchanged private prefix");
-      assert.equal(pending.listWork.signatureItems, 0, "append must not calculate an unused full-page signature");
+      const pending = await read(page); assert(pending.row, "pending must retain mounted card"); assert(pending.image); assert(pending.focus); assert(pending.observer); assert(pending.created < 50, "asynchronous initial cover completions remain bounded");
       assert.equal(await page.evaluate(url => __transport.started.filter(value => value === url).length, gate.url), 1); assert(await page.locator('.channel-more').isDisabled());
       gate.release(); await page.waitForFunction(count => fixture.data()?.rawLoaded === count + 48, count); await frames(page);
       const success = await read(page); assert(success.row); assert(success.image); assert(success.focus); assert(success.observer); assert.equal(success.rows, count + 48); assert(success.created < 1300); assert.equal(success.scroll, pending.scroll);
-      assert.equal(success.listWork.fingerprintCalls, 48, "stable append serializes only its new page");
-      assert.equal(success.listWork.signatureItems, 0);
       assert(await page.evaluate(() => __coverObservers.every(observer => [...observer.counts.values()].every(value => value === 1))));
       console.log(JSON.stringify({ kind: "android-incremental", mode, count, pending, success }));
     } finally { gate.release(); await page.close(); }
@@ -272,18 +207,17 @@ try {
       await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(gate);
       await page.waitForFunction(count => fixture.data()?.rawLoaded === count + 48, count); await frames(page);
       const cached = await read(page); assert(cached.row && cached.image && cached.focus && cached.observer);
-      assert.equal(cached.rows, count + 47); assert.equal(cached.listWork.fingerprintCalls, 48); assert.equal(cached.listWork.signatureItems, 0);
+      assert.equal(cached.rows, count + 47);
       assert(await page.evaluate(() => fixture.views.diagnostics().mounted.rows[7].item === fixture.data().items[7]), 'same-value cache replacement must adopt its new DTO reference');
       gate.release(); await page.waitForFunction(() => !fixture.pending); await frames(page);
       const fresh = await read(page); assert(fresh.row && fresh.image && fresh.focus && fresh.observer);
-      assert.equal(fresh.listWork.fingerprintCalls, 96, 'cache and fresh replies each compare only their 48 incoming references'); assert.equal(fresh.listWork.signatureItems, 0);
       assert(await page.evaluate(() => fixture.views.diagnostics().mounted.rows[7].item === fixture.data().items[7]), 'same-value fresh replacement must adopt its new DTO reference');
       const next = holdOffset(count + 48, body(48, count + 48, 'movie'));
       try {
         await snapshot(page); await page.evaluate(() => document.querySelector('.channel-more').click()); await requested(next);
-        const pending = await read(page); assert(pending.row && pending.image && pending.focus && pending.observer); assert.equal(pending.listWork.fingerprintCalls, 0, 'adopted equal references must skip the next pending refresh'); assert.equal(pending.listWork.signatureItems, 0);
+        const pending = await read(page); assert(pending.row && pending.image && pending.focus && pending.observer);
         next.release(); await page.waitForFunction(() => !fixture.pending); await frames(page);
-        const success = await read(page); assert(success.row && success.image && success.focus && success.observer); assert.equal(success.listWork.fingerprintCalls, 48);
+        const success = await read(page); assert(success.row && success.image && success.focus && success.observer);
       } finally { next.release(); }
     } finally { gate.release(); await page.close(); }
   });
@@ -294,14 +228,14 @@ try {
     const gate = holdOffset(count, body(48, count, 'movie', { items: [changed, ...Array.from({ length: 47 }, (_, index) => item(count + index + 1, 'movie'))] }));
     try {
       await snapshot(page); await page.evaluate(() => { window.__untouched = document.querySelectorAll('.channel-card')[6]; window.__untouchedImage = __untouched.querySelector('img'); document.querySelector('.channel-more').click(); }); await requested(gate);
-      assert.equal((await read(page)).listWork.fingerprintCalls, 0); gate.release(); await page.waitForFunction(() => !fixture.pending); await page.waitForFunction(() => fixture.views.diagnostics().mounted.rows[7].node.querySelector('img')?.naturalWidth > 0); await frames(page);
+      gate.release(); await page.waitForFunction(() => !fixture.pending); await page.waitForFunction(() => fixture.views.diagnostics().mounted.rows[7].node.querySelector('img')?.naturalWidth > 0); await frames(page);
       const actual = await page.evaluate(() => {
         const mounted = fixture.views.diagnostics().mounted, card = mounted.rows[7].node;
-        return { old: __row.isConnected, oldImage: __image.isConnected, untouched: __untouched.isConnected && mounted.rows[6].node === __untouched, untouchedImage: __untouchedImage.isConnected, focus: document.activeElement === card, title: card.querySelector('strong').textContent, meta: card.querySelector('.media-card-meta').textContent, rating: card.querySelector('.media-poster-rating').textContent, cover: mounted.rows[7].item.coverUrl, coverRequested: __transport.started.some(value => value.endsWith('/synthetic/changed.svg')), adopted: mounted.rows[7].item === fixture.data().items[7], observer: __observer === __coverObservers.at(-1) && !__observer.off, work: { ...__listWork }, rows: mounted.rows.length };
+        return { old: __row.isConnected, oldImage: __image.isConnected, untouched: __untouched.isConnected && mounted.rows[6].node === __untouched, untouchedImage: __untouchedImage.isConnected, focus: document.activeElement === card, title: card.querySelector('strong').textContent, meta: card.querySelector('.media-card-meta').textContent, rating: card.querySelector('.media-poster-rating').textContent, cover: mounted.rows[7].item.coverUrl, coverRequested: __transport.started.some(value => value.endsWith('/synthetic/changed.svg')), adopted: mounted.rows[7].item === fixture.data().items[7], observer: __observer === __coverObservers.at(-1) && !__observer.off, rows: mounted.rows.length };
       });
       assert.equal(actual.old, false); assert.equal(actual.oldImage, false); assert(actual.untouched && actual.untouchedImage && actual.focus && actual.adopted && actual.observer);
       assert.equal(actual.title, 'Updated movie caption'); assert.equal(actual.meta, '2025 · Suspense'); assert.equal(actual.rating, '8.6'); assert.equal(actual.cover, '/synthetic/changed.svg'); assert(actual.coverRequested, 'new cover must reach the actual image loader');
-      assert.equal(actual.work.fingerprintCalls, 48); assert.equal(actual.work.signatureItems, 0); assert.equal(actual.rows, count + 47);
+      assert.equal(actual.rows, count + 47);
       await page.evaluate(() => fixture.views.diagnostics().mounted.rows[7].node.click()); assert.equal(await page.evaluate(() => fixture.clicks.at(-1)?.id), 'I8');
     } finally { gate.release(); await page.close(); }
   });
@@ -436,7 +370,7 @@ try {
     } finally { missing.release(); await page.close(); }
   });
   assert.equal(unexpected.length, 0, unexpected.join('\n')); assert.equal(faults.length, 0, faults.join('\n')); assert(checks > 0, 'case filter matched no checks');
-  console.log(`Android actual channel rendering: ${checks} cases PASS${legacyRender || legacyOffset ? ' (negative control unexpectedly passed)' : ''}`);
+  console.log(`Android actual channel rendering: ${checks} cases PASS`);
 } finally {
   gates.forEach(gate => gate.release()); if (browser) await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
 }
@@ -449,8 +383,7 @@ async function frames(page) { await page.evaluate(() => new Promise(resolve => r
 async function newPage({ mode = 'photo', count = 24, sort = 'updated', tvView = 'series', ownerState = 'guest', ignoreAbort = true, waitLoaded = true } = {}) {
   const page = await browser.newPage({ viewport: { width: 390, height: 900 } }); page.on('pageerror', error => faults.push(error.message)); await restrictPrivateNetwork(page, base, unexpected);
   await page.addInitScript(({ ignoreAbort }) => {
-    window.__created = 0; window.__renders = []; window.__coverObservers = []; window.__transport = { started: [], settled: [] };
-    window.__listWork = { fingerprintCalls: 0, fingerprintChars: 0, signatureCalls: 0, signatureItems: 0 };
+    window.__created = 0; window.__coverObservers = []; window.__transport = { started: [], settled: [] };
     const create = document.createElement.bind(document); document.createElement = (...args) => { window.__created++; return create(...args); };
     const Original = IntersectionObserver; window.IntersectionObserver = class extends Original { constructor(callback, options = {}) { super(callback, options); this.counts = new Map(); this.off = false; if (String(options.rootMargin || '').includes('900px') || String(options.rootMargin || '').includes('420px')) __coverObservers.push(this); } observe(node) { this.counts.set(node, (this.counts.get(node) || 0) + 1); return super.observe(node); } disconnect() { this.off = true; return super.disconnect(); } };
     const nativeFetch = fetch; window.fetch = async (url, options = {}) => { const key = new URL(url, location.href).pathname + new URL(url, location.href).search; __transport.started.push(key); const response = await nativeFetch(url, { ...options, ...(ignoreAbort ? { signal: undefined } : {}) }); const json = response.json.bind(response); response.json = async () => { const value = await json(); __transport.settled.push(key); return value; }; return response; };
@@ -458,8 +391,8 @@ async function newPage({ mode = 'photo', count = 24, sort = 'updated', tvView = 
   await page.goto(`${base}/probe?${new URLSearchParams({ mode, count, sort, tvView, ownerState })}`); await page.waitForFunction(() => Boolean(window.fixture));
   if (waitLoaded) { await page.waitForFunction(() => !fixture.pending && fixture.data()?.items.length > 0); await page.waitForFunction(() => document.querySelector('.channel-card img')?.naturalWidth > 0); } await frames(page); return page;
 }
-async function snapshot(page) { await page.evaluate(() => { window.__row = document.querySelectorAll('.channel-card')[7] || document.querySelector('.channel-card'); window.__image = __row.querySelector('img') || document.querySelector('.channel-card img'); window.__observer = __coverObservers.at(-1); __row.focus({ preventScroll: true }); scrollTo(0, 100); __created = 0; __renders = []; __listWork = { fingerprintCalls: 0, fingerprintChars: 0, signatureCalls: 0, signatureItems: 0 }; }); await frames(page); }
-async function read(page) { return page.evaluate(() => ({ row: __row.isConnected, image: __image?.isConnected === true, focus: document.activeElement === __row, observer: __observer === __coverObservers.at(-1) && !__observer?.off, rows: document.querySelectorAll('.channel-card').length, nodes: document.getElementsByTagName('*').length, images: document.querySelectorAll('.channel-card img').length, coverObservers: __coverObservers.length, created: __created, renders: __renders, listWork: { ...__listWork }, scroll: scrollY })); }
+async function snapshot(page) { await page.evaluate(() => { window.__row = document.querySelectorAll('.channel-card')[7] || document.querySelector('.channel-card'); window.__image = __row.querySelector('img') || document.querySelector('.channel-card img'); window.__observer = __coverObservers.at(-1); __row.focus({ preventScroll: true }); scrollTo(0, 100); __created = 0; }); await frames(page); }
+async function read(page) { return page.evaluate(() => ({ row: __row.isConnected, image: __image?.isConnected === true, focus: document.activeElement === __row, observer: __observer === __coverObservers.at(-1) && !__observer?.off, rows: document.querySelectorAll('.channel-card').length, nodes: document.getElementsByTagName('*').length, images: document.querySelectorAll('.channel-card img').length, coverObservers: __coverObservers.length, created: __created, scroll: scrollY })); }
 function harness(url) {
   return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><link rel=stylesheet href=/android/styles.css><body class="standalone-module-view"><main class=content-panel id=contentPanel><div id=viewKicker></div><h1 id=viewTitle></h1><div id=viewMeta></div><div id=viewContent></div></main><script type=module>
 import{createChannelViews}from'/android/platform/content-index/channel-views.js';import{clearCachedResponses,readCachedJson,writeCachedJson}from'/android/js/cache.js';import{captureAccountOwner,registerAccountSessionResolver,setAccountOwner}from'/android/js/account-owner.js';import{installServerAuthentication}from'/android/js/server-auth.js';

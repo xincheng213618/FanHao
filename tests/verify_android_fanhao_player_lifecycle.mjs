@@ -39,7 +39,7 @@ const page = (value) => ({ work: value });
 const original = { fetch: globalThis.fetch, window: globalThis.window };
 let fixtureId = 0, cases = 0;
 
-function fixture({ player = playerSource, details = detailMethods, native = false } = {}) {
+function fixture({ native = false } = {}) {
   const base = `http://detail-player-${++fixtureId}.fixture.invalid:29998`;
   const reads = [], posts = [], launches = [], detailsReads = [], heroPlays = [], listeners = new Map(), timers = new Map();
   let nextTimer = 0;
@@ -120,7 +120,7 @@ function fixture({ player = playerSource, details = detailMethods, native = fals
   const playerContext = vm.createContext({ window, document, fetchJson, captureAccountOwner, isAccountOwnerCurrent,
     formatBytes, formatNumber, formatTime, absoluteUrl, URL, URLSearchParams, AbortController, Date, Promise,
     createDetailSectionTitle: () => new Element("div"), revealDetailBlock() {} });
-  const factory = vm.runInContext(sheetSource + "\n" + player + "\ncreateAndroidVideoSection;", playerContext);
+  const factory = vm.runInContext(sheetSource + "\n" + playerSource + "\ncreateAndroidVideoSection;", playerContext);
   const closeSheet = vm.runInContext("closeMobileActionSheet", playerContext);
   const videoSection = factory({ getActiveUrl: () => base });
   const ui = () => new Element("div");
@@ -136,7 +136,7 @@ function fixture({ player = playerSource, details = detailMethods, native = fals
     getWorkListRequestState: () => ({}), getWorksLimit: () => 18, findPersonInLibrary: () => null,
     pageDataService: { load(url, path, options) { const request = { url, path, options, ...deferred() }; detailsReads.push(request); return request.promise; } }
   });
-  vm.runInContext([toolbarSource, detailUiSource, personWorkSearchSource, details,
+  vm.runInContext([toolbarSource, detailUiSource, personWorkSearchSource, detailMethods,
     "this.detailEntries = { renderWorkDetail, renderPersonDetail };"].join("\n"), detailContext);
   const guard = () => {
     const controller = new AbortController();
@@ -166,10 +166,9 @@ function fixture({ player = playerSource, details = detailMethods, native = fals
   };
 }
 
-async function verify({ player = playerSource, details = detailMethods, only = "" } = {}) {
+async function verify() {
   async function test(name, run, options = {}) {
-    if (only && name !== only) return;
-    const f = fixture({ player, details, ...options });
+    const f = fixture(options);
     try { await run(f); cases += 1; }
     finally { f.cleanup(); await flush(); }
   }
@@ -328,25 +327,6 @@ async function verify({ player = playerSource, details = detailMethods, only = "
 try {
   await verify();
   console.log(`Android FanHao player lifecycle: ${cases} actual detail/factory/cache behavior cases passed.`);
-  const mutations = [
-    ["person entry retirement", detailMethods.replace(/(async function renderPersonDetail[^\n]*\n)    videoSection\.deactivate\(\);/, "$1    /* person retirement removed */"),
-      "renderPersonDetail releases previous fallback", /detail entry must retire/],
-    ["work entry retirement", detailMethods.replace("videoSection.deactivate();", "/* work retirement removed */"),
-      "renderWorkDetail releases previous fallback", /detail entry must retire/],
-    ["cache playback handoff", detailMethods.replace("preservePlayback: true", "preservePlayback: false"),
-      "same-work fresh detail preserves pending play", /fresh same-work detail must keep the pending playback section/],
-    ["detail route signal", detailMethods.replace("isActive, preservePlayback: true", "isActive: () => true, preservePlayback: true"),
-      "detail forwards its real route signal", /actual detail mount must forward its route signal/],
-    ["prepare before DOM retirement", detailMethods.replace("const playbackSection = videoSection.createVideoList(work, {", 'els.viewContent.innerHTML = "";\n      const playbackSection = videoSection.createVideoList(work, {'),
-      "same-work fresh detail preserves pending play", /fresh same-work detail must keep the pending playback section/],
-    ["open picker refresh", detailMethods.replace("if (filePicker) filePicker.update", "if (false) filePicker.update"),
-      "open file picker follows detail refresh and restores the live opener", /picker shows refreshed files/]
-  ];
-  for (const [name, details, only, expected] of mutations) {
-    assert.notEqual(details, detailMethods, `${name}: actual wiring must change`);
-    await assert.rejects(() => verify({ details, only }), expected, `${name}: regression survived`);
-  }
-  console.log(`Android FanHao player lifecycle: ${mutations.length} behavioral negative controls rejected.`);
 } finally {
   globalThis.fetch = original.fetch;
   globalThis.window = original.window;

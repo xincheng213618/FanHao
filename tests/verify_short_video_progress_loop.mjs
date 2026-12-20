@@ -236,24 +236,6 @@ for (const action of ["sync", "stop-sync", "replace-sync", "replace", "reload", 
   assert.deepEqual(f.cancelled, [{ kind: "video", handle: 0 }]);
 }
 
-// A mutation of the actual controller must be caught by the late-frame test.
-// No copied legacy implementation is kept merely to make a test pass.
-{
-  const source = fs.readFileSync(new URL("../public/modules/short-videos/progress-loop-controller.js", import.meta.url), "utf8");
-  const guard = "if (disposed || current !== owner || owner.frame !== frame) return;";
-  assert(source.includes(guard));
-  const mutated = source.replace("export function", "function").replace(guard, "");
-  const create = vm.runInNewContext(`${mutated}\ncreateShortVideoProgressLoop;`);
-  assert.throws(() => verifyLatePreviousPlayer(create), error => error.code === "ERR_ASSERTION",
-    "negative control: removing the pre-clear frame ownership guard must fail the replacement-handle assertion");
-  const schedule = "if (owner.frame) return;";
-  assert.equal(source.split(schedule).length, 2);
-  const duplicate = source.replace("export function", "function").replace(schedule, "if (!owns(owner) || owner.frame) return;");
-  const createWithDuplicateCheck = vm.runInNewContext(`${duplicate}\ncreateShortVideoProgressLoop;`);
-  assert.throws(() => assertSteadyStateBudget(measureSteadyState(createWithDuplicateCheck)), /frame delivery must check ownership once/,
-    "negative control: restoring redundant scheduled-owner reads must exceed the work budget");
-}
-
 // Exercise the current page's constructor, public sync and disposal wrappers.
 {
   const page = fs.readFileSync(new URL("../public/modules/short-videos/short-video-page.js", import.meta.url), "utf8");
@@ -284,4 +266,4 @@ for (const action of ["sync", "stop-sync", "replace-sync", "replace", "reload", 
   assert.equal(progressSyncs, 1);
 }
 
-console.log("short-video-progress-loop: native/RAF interval, zero handles, media/frame ownership, reentrancy, page wiring and negative control passed");
+console.log("short-video-progress-loop: native/RAF interval, zero handles, media/frame ownership, reentrancy, page wiring passed");

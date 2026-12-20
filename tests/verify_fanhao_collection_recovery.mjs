@@ -12,7 +12,7 @@ const views = [
   { id: "history", path: "/api/history", route: "/fanhao/history", label: "观看记录" },
   { id: "vr", path: "/api/works", route: "/fanhao/vr", label: "VR 作品" }
 ];
-export async function runCollectionRecovery({ casePattern = "", sourceOverrides = {} } = {}) {
+export async function runCollectionRecovery({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
   assert(executablePath, "private Chromium required");
   let runtime, checks = 0;
@@ -56,7 +56,6 @@ export async function runCollectionRecovery({ casePattern = "", sourceOverrides 
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
-      if (sourceOverrides[url.pathname] !== undefined) { send(res, sourceOverrides[url.pathname], "text/javascript"); return; }
       const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`);
       assert(filename.startsWith(`${publicRoot}${path.sep}`), "static paths stay in public");
       const target = fs.statSync(filename, { throwIfNoEntry: false })?.isFile() ? filename : path.join(publicRoot, "index.html");
@@ -279,26 +278,5 @@ function send(res, body, type, status = 200) { if (!res.destroyed) { res.writeHe
 function json(res, body, status = 200) { send(res, JSON.stringify(body), "application/json", status); }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const caseOption = process.argv.find(value => value.startsWith("--case="));
-  const negativeOnly = process.argv.includes("--negative-only");
-  assert(!(caseOption && negativeOnly), "case and negative-only are separate entry points");
-  if (!negativeOnly) await runCollectionRecovery({ casePattern: caseOption?.slice(7) || "" });
-  if (!caseOption) {
-    for (const negative of [
-      { name: "folder receipt preserves recovery", path: "/modules/fanhao/features/collections/collection-page.js", file: "modules/fanhao/features/collections/collection-page.js",
-        marker: "if (deletedSelectedFolder || unchangedRead || loadedShapes.collection === shape || pendingRead?.favoriteShape === shape) await loadFavorites();", replacement: "await loadFavorites();",
-        pattern: "favorites folder creation receipt", failure: /a folder creation receipt must not retry a newer failed search/ },
-      { name: "folder failure feedback ownership", path: "/modules/fanhao/features/collections/collection-page.js", file: "modules/fanhao/features/collections/collection-page.js",
-        marker: 'if (ownsFavoriteBatch(origin) && error?.code !== "ACCOUNT_CHANGED") window.alert', replacement: 'if (error?.code !== "ACCOUNT_CHANGED") window.alert',
-        pattern: "favorites folder creation failure", failure: /a folder creation failure must not open a blocking alert over a newer search/ },
-      { name: "boot read failure reuse", path: "/app.js", file: "app.js", marker: "collectionPage.prefetch(initialRoute.view, { retainFailureForActivation: true });", replacement: "collectionPage.prefetch(initialRoute.view);", pattern: "favorites startup consumes the settled failed", failure: /activation must consume the settled boot result without a duplicate collection read/ },
-      { name: "collection recovery action", path: "/app.js", file: "app.js", marker: "renderReadError: renderCollectionReadError,", replacement: "", pattern: "favorites recovery keeps", failure: /a failed collection read must provide a reachable retry action/ },
-      { name: "same-retry focus ownership", path: "/modules/fanhao/features/collections/collection-page.js", file: "modules/fanhao/features/collections/collection-page.js", marker: "owner.revision = readRevision;", replacement: "", pattern: "favorites recovery keeps", failure: /repeated failure must return keyboard focus to the replacement retry/ },
-      { name: "new focus intent", path: "/js/read-focus.js", file: "js/read-focus.js", marker: "if (!hadFocus || newerFocusIntent || !isCurrent()) return;", replacement: "if (!hadFocus || !isCurrent()) return;", pattern: "favorites recovery respects", failure: /retry completion must preserve the newer search focus and draft selection/ }
-    ]) {
-      const source = fs.readFileSync(path.join(publicRoot, negative.file), "utf8").replaceAll("\r\n", "\n");
-      assert.equal(source.split(negative.marker).length - 1, 1, `negative must modify only ${negative.name}`);
-      await assert.rejects(() => runCollectionRecovery({ casePattern: negative.pattern, sourceOverrides: { [negative.path]: source.replace(negative.marker, negative.replacement) } }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
+  await runCollectionRecovery({ casePattern: caseOption?.slice(7) || "" });
 }

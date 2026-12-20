@@ -16,7 +16,7 @@ const nativeRoot = path.join(root, "android-client/android/app/src/main/java/loc
 const original = fs.readFileSync(path.join(root, "tests/verify_native_short_video_playback.mjs"), "utf8").replace(/\r\n/g, "\n");
 const start = original.indexOf("const doubles = {"), end = original.indexOf("  for (const [relative, source] of Object.entries(doubles))");
 assert(start >= 0 && end > start);
-const environment = vm.createContext({ fs, path, assert, root, nativeRoot, advisories: { check() {} } });
+const environment = vm.createContext({ fs, path, assert, root, nativeRoot });
 vm.runInContext(`${original.slice(start, end).replace("try {\n  const sources = [];", "const sources = [];")}\nglobalThis.fixture = doubles;`, environment);
 const doubles = environment.fixture;
 const activity = fs.readFileSync(path.join(nativeRoot, "NativeShortVideoActivity.java"), "utf8").replace(/\r\n/g, "\n");

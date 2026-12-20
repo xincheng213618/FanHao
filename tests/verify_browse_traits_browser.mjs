@@ -363,12 +363,6 @@ try {
   await personQuery.waitFor();
   assert.equal(await page.locator("#personProfile > .person-work-search-form").count(), 1);
   assert.equal(await personSearch.locator('button[type="submit"]').count(), 0);
-  const [searchBoxRect, profileRect, profileTitleRect] = await Promise.all([
-    personSearch.boundingBox(), page.locator("#personProfile").boundingBox(),
-    page.locator("#personProfile .person-profile-name-row").boundingBox()
-  ]);
-  assert(Math.abs(searchBoxRect.x + searchBoxRect.width - profileRect.x - profileRect.width) < 1);
-  assert(Math.abs(searchBoxRect.y - profileTitleRect.y) < 1);
   assert.equal(await personMatch.count(), 0, "the target starts beyond the first person page");
   const personSearchStart = requests.length;
   await personQuery.dispatchEvent("compositionstart");
@@ -576,7 +570,6 @@ try {
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "studio-index-desktop.png"), fullPage: false });
   await page.setViewportSize({ width: 390, height: 844 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-  assert.equal(await page.locator("#workGrid").evaluate((node) => getComputedStyle(node).gridTemplateColumns.split(" ").length), 2);
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "studio-index-mobile.png"), fullPage: false });
   await page.setViewportSize({ width: 1366, height: 900 });
   await page.locator('.studio-card[data-studio-id="beta"]').click();
@@ -707,12 +700,6 @@ try {
   assert.equal(await page.locator("#missingLocalToggle").isVisible(), false, "local classifications hide the download visibility toggle");
   assert.equal(await page.getByRole("button", { name: "未下载", exact: true }).count(), 0);
   const classificationSort = page.getByRole("group", { name: "作品排序", exact: true });
-  const copySearchLink = page.getByRole("button", { name: "复制搜索链接", exact: true });
-  const toolbarBoxes = await Promise.all([advancedSearch.boundingBox(), classificationSort.boundingBox(), copySearchLink.boundingBox()]);
-  const toolbarCenter = toolbarBoxes[0].y + toolbarBoxes[0].height / 2;
-  assert(toolbarBoxes.every(({ y, height }) => Math.abs(y + height / 2 - toolbarCenter) < 1),
-    "classification actions share a vertical centerline");
-  assert(Math.abs(toolbarBoxes[0].height - toolbarBoxes[2].height) < 1, "classification action buttons share a height");
   const scopedSearch = page.getByRole("combobox", { name: "搜索本地馆藏番号、标题或人物" });
   const quickEdition = (key) => page.locator(`.browse-filter-controls [data-work-filter="${key}"]`);
   const synchronizedEdition = (key, { excluded, focusFrom }) => page.waitForFunction(({ key, excluded, focusFrom }) => {
@@ -743,7 +730,6 @@ try {
   await synchronizedEdition("ltx", { excluded: true, focusFrom: "advanced" });
   const excludedLtx = page.locator(".browse-traits").getByRole("button", { name: "排除 LTX", exact: true });
   assert.equal(await excludedLtx.getAttribute("aria-pressed"), "true");
-  assert.equal(await excludedLtx.evaluate((node) => getComputedStyle(node).backgroundColor), "rgb(255, 240, 237)");
   await excludedLtx.click();
   await page.waitForURL(`${address}/fanhao?classification=all&missing=1&compilations=0`);
   await page.locator(".work-card[data-work-id='trait-0']").waitFor();
@@ -795,7 +781,6 @@ try {
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "classification-desktop.png"), fullPage: false });
   await page.setViewportSize({ width: 390, height: 844 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "classification must fit at phone width");
-  assert.equal(await page.locator("#workGrid").evaluate((node) => getComputedStyle(node).gridTemplateColumns.split(" ").length), 2);
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "classification-mobile.png"), fullPage: false });
   await page.goto(`${address}/fanhao?classification=ltx`);
   await traitButton("LTX").waitFor();

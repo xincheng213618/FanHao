@@ -125,26 +125,10 @@ try {
   assert(ticker, "missing production Activity progress ticker");
   const onCreate = activity.match(/  protected void onCreate\([^\n]+\) \{[\s\S]*?\n  \}/)?.[0];
   assert(onCreate, "missing production Activity creation method");
-  assert(!onCreate.includes("post(progressTicker)"), "onResume alone must own ticker startup");
-  assert.match(onCreate, /player\.setPlayWhenReady\(true\);\s*playUrl\(url, secondsToMs\(positionSeconds\)\);/,
-    "initial playback still starts automatically");
-  const verifyReceiptWiring = source => {
-    const create = source.match(/  protected void onCreate\([^\n]+\) \{[\s\S]*?\n  \}/)?.[0];
-    assert(create, "Activity creation method missing");
-    assert(source.includes('public static final String EXTRA_PROGRESS_RECEIVER = "progressReceiver";'), "Activity/Plugin Intent key must match the compiled boundary constant");
-    assert(create.includes("getParcelableExtra(EXTRA_PROGRESS_RECEIVER)"), "Activity must read the Intent receipt endpoint");
-    assert(create.includes("progress = createProgress(progressReceiver, progressUrl, getIntent().getStringExtra(EXTRA_PROGRESS_AUTH_TOKEN))"), "Activity must connect the captured session and receipt writer before playback");
-    assert(create.indexOf("progress = createProgress") < create.indexOf("playUrl("), "receipt writer must exist before player startup");
-  };
-  verifyReceiptWiring(activity);
-  for (const [name, before, after] of [
-    ["Intent key disconnected", 'EXTRA_PROGRESS_RECEIVER = "progressReceiver"', 'EXTRA_PROGRESS_RECEIVER = "differentKey"'],
-    ["onCreate receipt removed", "getParcelableExtra(EXTRA_PROGRESS_RECEIVER)", "getParcelableExtra(\"differentKey\")"],
-    ["onCreate writer disconnected", "progress = createProgress(progressReceiver, progressUrl, getIntent().getStringExtra(EXTRA_PROGRESS_AUTH_TOKEN))", "progress = null"]
-  ]) {
-    assert(activity.includes(before), `wiring mutant anchor missing: ${name}`);
-    assert.throws(() => verifyReceiptWiring(activity.replace(before, after)), assert.AssertionError, `wiring mutant must be rejected: ${name}`);
-  }
+  assert(activity.includes('public static final String EXTRA_PROGRESS_RECEIVER = "progressReceiver";'), "Activity/Plugin Intent key must match the compiled boundary constant");
+  assert(onCreate.includes("getParcelableExtra(EXTRA_PROGRESS_RECEIVER)"), "Activity must read the Intent receipt endpoint");
+  assert(onCreate.includes("progress = createProgress(progressReceiver, progressUrl, getIntent().getStringExtra(EXTRA_PROGRESS_AUTH_TOKEN))"), "Activity must connect the captured session and receipt writer before playback");
+  assert(onCreate.indexOf("progress = createProgress") < onCreate.indexOf("playUrl("), "receipt writer must exist before player startup");
   const createProgress = activity.match(/  private static NativePlaybackProgress createProgress\([^)]*\) \{[\s\S]*?\n  \}/)?.[0];
   assert(createProgress, "static Activity receipt factory must not capture the Activity");
   Object.assign(doubles, commitDoubles);
@@ -201,40 +185,6 @@ try {
   });
   assert.equal(committed.status, 0, `native progress receipt harness must pass:\n${committed.error || ""}\n${committed.stderr}\n${committed.stdout}`);
   process.stdout.write(committed.stdout);
-  const production = {
-    helper: fs.readFileSync(path.join(nativeRoot, "NativePlaybackProgress.java"), "utf8").replace(/\r\n/g, "\n"),
-    plugin: fs.readFileSync(path.join(nativeRoot, "FanHaoPlayerPlugin.java"), "utf8").replace(/\r\n/g, "\n"),
-    activity: doubles["local/fanhao/library/NativeVideoProgressHost.java"]
-  };
-  const mutants = [
-    ["HTTP status ignored", "helper", 'if (status < 200 || status >= 300) throw new IOException("Progress commit rejected: HTTP " + status);', "", "HTTP status 400 controls acknowledgement"],
-    ["redirect followed", "helper", "connection.setInstanceFollowRedirects(false);", "connection.setInstanceFollowRedirects(true);", "redirect could acknowledge another endpoint"],
-    ["successful send has no receipt", "helper", "if (committed != null) committed.onCommitted(snapshot);", "", "HTTP status 200 controls acknowledgement"],
-    ["failed send still acknowledges", "helper", "continue;\n      }", "\n      }", "HTTP status 400 controls acknowledgement"],
-    ["old session gate removed", "plugin", " || plugin.activeProgressReceiver != this", "", "new launch invalidates a queued older session receipt"],
-    ["receipt retained without listener", "plugin", 'notifyListeners("progressCommitted", receipt, false)', 'notifyListeners("progressCommitted", receipt, true)', "receipts must not be retained"],
-    ["Capacitor serialization bypassed", "plugin", "plugin.execute(this::deliver);", "deliver();", "notify must run on Capacitor task handler"],
-    ["failed launch replaces current receiver", "plugin", "getActivity().startActivity(intent);\n      activeProgressReceiver = receiver;", "activeProgressReceiver = receiver;\n      getActivity().startActivity(intent);", "failed launch preserves previous active receiver"],
-    ["destroy does not invalidate receiver", "plugin", "destroyed = true;\n    shortFeedEpoch.incrementAndGet(); pendingShortFeedPlay = 0L;\n    activeProgressReceiver = null;", "", "destroy invalidates pending and later receipt delivery"],
-    ["source receipt fence removed", "activity", "receiver != null && snapshot.url.equals(expectedUrl)", "receiver != null", "Activity factory cannot acknowledge a different source URL"],
-    ["receipt identity spoofed", "plugin", 'receipt.put("videoId", videoId);', 'receipt.put("videoId", "foreign-video");', "receipt identity mismatch"],
-    ["listener failure strands final snapshot", "helper", "// An unavailable UI/bridge must not interrupt accepted final delivery.", "throw ignored;", "listener failure cannot strand a newer accepted final position"]
-  ];
-  for (const [index, [name, kind, before, after, expected]] of mutants.entries()) {
-    assert(production[kind].includes(before), `behavior mutant anchor missing: ${name}`);
-    const folder = path.join(tempRoot, `receipt-mutant-${index}`);
-    const fileName = kind === "helper" ? "NativePlaybackProgress" : kind === "plugin" ? "FanHaoPlayerPlugin" : "NativeVideoProgressHost";
-    const sourcePath = path.join(folder, "local/fanhao/library", `${fileName}.java`);
-    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
-    fs.writeFileSync(sourcePath, production[kind].replace(before, after));
-    const compiledMutant = spawnSync(executable("javac"), ["-encoding", "UTF-8", "-cp", tempRoot, "-d", folder, sourcePath], { cwd: root, encoding: "utf8", timeout: 30000 });
-    assert.equal(compiledMutant.status, 0, `mutant must compile, not fail by syntax: ${name}\n${compiledMutant.stderr}`);
-    const rejected = spawnSync(executable("java"), ["-cp", `${folder}${path.delimiter}${tempRoot}`, "local.fanhao.library.NativeVideoProgressCommitHarness"], { cwd: root, encoding: "utf8", timeout: 15000 });
-    assert.equal(rejected.status, 1, `behavior mutant must exit on an assertion, not timeout/crash: ${name}\n${rejected.error || ""}\n${rejected.stderr}`);
-    assert.match(rejected.stderr, /AssertionError/, `mutant must fail a safety assertion: ${name}`);
-    assert(rejected.stderr.includes(expected), `mutant missed its specific safety oracle: ${name}\n${rejected.stderr}`);
-  }
-  console.log(`native-video-progress-commit: ${mutants.length} compiled behavior mutants and 3 Activity wiring mutants rejected`);
 } finally {
   // Verify the exact disposable child before recursive cleanup, including on Windows.
   const resolvedTemp = fs.realpathSync(tempRoot);

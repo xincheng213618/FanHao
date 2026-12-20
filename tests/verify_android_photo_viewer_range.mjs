@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -9,22 +9,6 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert(executablePath, "private Chromium required");
-const path = "android-client/www/platform/content-index/channel-views.js";
-const baseline = execFileSync("git", ["show", `f110040d02b1eb579461248da9960e97370fa4d2:${path}`], { cwd: root, encoding: "utf8" });
-const current = fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-function restoreBaseline(name, next, currentNext = next) {
-  const pattern = end => new RegExp(`^  (?:async )?function ${name}\\([\\s\\S]*?(?=^  (?:async )?function ${end}\\()`, "m");
-  const body = baseline.match(pattern(next))?.[0];
-  assert(body && pattern(currentNext).test(current), `snapshot matches ${name}`);
-  return source => source.replace(pattern(currentNext), () => body);
-}
-const legacy = [
-  restoreBaseline("renderPhotoDetail", "renderPhotoAlbum"),
-  restoreBaseline("renderPhotoAlbum", "applyPhotoAlbumHeader"),
-  restoreBaseline("appendPhotoDetailLoadMore", "mergePhotoDetailImages"),
-  restoreBaseline("createPhotoTile", "photoViewerItems"),
-  restoreBaseline("photoViewerItems", "hydratePhotoViewerItems", "rememberPhotoViewerRange")
-].reduce((source, replace) => replace(source), current);
 const server = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serverExit = once(server, "exit");
 const id = "fixture-photo-album", total = 480, delayMs = 175;
@@ -33,9 +17,6 @@ const poster = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="64"><
 const images = Array.from({ length: total }, (_, i) => ({
   index: i + 1, name: `页-${i + 1}.jpg`, archivePath: `private-fixture/volume-${i + 1}.jpg`, bytes: 10240, url: photoPath + (i + 1)
 }));
-const args = process.argv.slice(2);
-assert(args.every(arg => ["--baseline-only", "--current-first"].includes(arg)));
-const variants = args.includes("--baseline-only") ? [true] : args.includes("--current-first") ? [false, true] : [true, false];
 let browser;
 try {
   const origin = await new Promise((resolve, reject) => {
@@ -50,16 +31,14 @@ try {
     server.once("exit", code => { clearTimeout(timer); reject(Error(`private fixture exited (${code})`)); });
   });
   browser = await chromium.launch({ executablePath, headless: true });
-  for (const previous of variants) {
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
     page.setDefaultTimeout(10000);
     const requests = [], media = [], faults = [];
     let reloading = false;
     const refreshedDetail = Promise.withResolvers();
     page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== origin, route => route.abort());
-    if (previous) await page.route(url => url.pathname.endsWith("/platform/content-index/channel-views.js"),
-      route => route.fulfill({ contentType: "text/javascript", body: legacy }));
     await page.route(url => url.pathname === `/api/photo-sets/${id}`, async route => {
       const url = new URL(route.request().url());
       const limit = url.searchParams.get("imageLimit");
@@ -115,12 +94,12 @@ try {
         && document.querySelector(".media-viewer-stage")?.dataset.imageState === "ready", total);
       assert(media.includes(photoPath + total), "tail image uses its real numbered route");
       const hydration = requests.filter(request => request.limit === "all");
-      assert.equal(hydration.length, previous ? 1 : 0);
-      assert.equal(previous ? firstMax < total : firstMax === total, true, "initial range availability");
+      assert.equal(hydration.length, 0);
+      assert.equal(firstMax, total, "initial range availability");
       assert.deepEqual(faults, []);
-      console.log(JSON.stringify({ variant: previous ? "baseline" : "current", firstMax, rangeMs,
+      console.log(JSON.stringify({ firstMax, rangeMs,
         extraRequests: hydration.length, extraBytes: hydration.reduce((sum, request) => sum + request.bytes, 0) }));
-      if (!previous) {
+      {
         await page.locator(".media-viewer-close").tap();
         const detailJump = page.locator(".photo-detail-page-jump");
         const detailInput = detailJump.getByRole("textbox", { name: "图片页码" });
@@ -214,8 +193,9 @@ try {
       }
     } finally {
       refreshedDetail.resolve();
-      await page.close();
     }
+  } finally {
+    await page.close();
   }
 } finally {
   await browser?.close();

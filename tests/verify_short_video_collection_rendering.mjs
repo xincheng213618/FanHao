@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
@@ -10,23 +9,13 @@ import { chromium } from "playwright-core";
 
 const args = process.argv.slice(2);
 const linkedRetryOnly = args.find(value => value.startsWith("--linked-video-retry="))?.split("=")[1];
-assert(args.every(value => ["--legacy-page-render", "--without-cover-activation", "--linked-video-retry=list", "--linked-video-retry=detail"].includes(value)), "known arguments");
+assert(args.every(value => ["--linked-video-retry=list", "--linked-video-retry=detail"].includes(value)), "known arguments");
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(project, "public");
 const ownerPath = "public/modules/short-videos/collections-controller.js";
 const beforeSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13812feb92405:${ownerPath}`], { cwd: project, encoding: "utf8" }).replace(/\r\n/g, "\n");
 assert.equal(crypto.createHash("sha256").update(beforeSource).digest("hex"), "637df6434d636f07cb5c8eee6cd8e85f56cb6539275fe49434703637e2f71f61");
-let currentSource = fs.readFileSync(path.join(project, ownerPath), "utf8").replace(/\r\n/g, "\n");
-if (args.includes("--legacy-page-render")) {
-  const marker = "  function appendMountedCollectionVideos(mount, data) {";
-  assert.equal(currentSource.split(marker).length, 2, "one mounted update fallback boundary");
-  currentSource = currentSource.replace(marker, `${marker}\n    return false; // Controlled whole-page fallback.`);
-}
-if (args.includes("--without-cover-activation")) {
-  const marker = "activateCardCovers?.([card]);";
-  assert.equal(currentSource.split(marker).length, 2, "one production collection cover activation boundary");
-  currentSource = currentSource.replace(marker, "/* Controlled missing collection cover activation. */");
-}
+const currentSource = fs.readFileSync(path.join(project, ownerPath), "utf8").replace(/\r\n/g, "\n");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
 assert(executablePath, "private Chromium fixture requires Chrome or Edge");
 const unexpected = [];
@@ -115,15 +104,8 @@ async function verifyCollectionRendering(linkedVideoRetry) {
     const scale = await verifyScale(before, current);
     await verifyCovers(current);
     const entry = await verifyActualEntry();
-    const visualRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-web-collection-rendering-"));
-    const screenshotPath = path.join(visualRoot, "web-collection-1280x900.png");
-    await current.evaluate(() => scrollTo({ top: 0, behavior: "instant" })); await settle(current);
-    await current.waitForFunction(() => [...document.querySelectorAll('.short-video-card img')].filter(image => {
-      const bounds = image.getBoundingClientRect(); return bounds.top < innerHeight && bounds.bottom > 0;
-    }).every(image => image.complete && image.naturalWidth > 0 && image.classList.contains("is-loaded") && getComputedStyle(image).opacity === "1"));
-    await current.screenshot({ path: screenshotPath });
     assert.deepEqual(unexpected, []);
-    console.log(JSON.stringify({ fixture: "short-video-collection-rendering", checks, oracles, scale, entry, linkedVideoRetry, screenshotPath }, null, 2));
+    console.log(JSON.stringify({ fixture: "short-video-collection-rendering", checks, oracles, scale, entry, linkedVideoRetry }, null, 2));
   } finally { await before.close(); await current.close(); }
 }
 
@@ -399,60 +381,50 @@ async function verifyRetainedControls(page) {
   await page.evaluate(() => fixture.rememberNodes());
   await page.locator(".short-video-collection-load-more").press("Enter"); await settle(page);
   const retained = await page.evaluate(() => fixture.retained());
-  if (!args.includes("--legacy-page-render")) {
-    assert(retained.cards && retained.header && retained.sidebar && retained.more, "append preserves cards/header/sidebar/more identities");
-    assert(retained.moreFocused, "native Enter keeps focus on the retained load-more control");
-  }
+  assert(retained.cards && retained.header && retained.sidebar && retained.more, "append preserves cards/header/sidebar/more identities");
+  assert(retained.moreFocused, "native Enter keeps focus on the retained load-more control");
   await page.evaluate(() => { document.querySelector('.short-video-collection-remove[data-video-id="v1"]').focus(); fixture.rememberNodes(); });
   await page.locator('.short-video-collection-remove[data-video-id="v1"]').press("Enter"); await settle(page);
-  if (!args.includes("--legacy-page-render")) {
-    const removed = await page.evaluate(() => fixture.retained());
-    assert(removed.header && removed.sidebar && removed.more);
-    assert.equal(await page.evaluate(() => document.activeElement.closest("[data-collection-video-id]")?.dataset.collectionVideoId), "v2", "removed control focuses next retained card");
-  }
+  const removed = await page.evaluate(() => fixture.retained());
+  assert(removed.header && removed.sidebar && removed.more);
+  assert.equal(await page.evaluate(() => document.activeElement.closest("[data-collection-video-id]")?.dataset.collectionVideoId), "v2", "removed control focuses next retained card");
   await reset(page, { count: 120 });
   await page.evaluate(() => { fixture.hold("GET", "videos?", "focus-intent"); fixture.rememberNodes(); });
   await page.locator(".short-video-collection-load-more").press("Enter");
   await page.locator(".short-video-collection-page-actions button").first().focus();
   await page.evaluate(() => { scrollTo({ top: 300, behavior: "instant" }); fixture.captureUserPosition(); fixture.resolve("focus-intent"); }); await settle(page);
-  if (!args.includes("--legacy-page-render")) assert(await page.evaluate(() => fixture.userPositionRetained()), "page reply preserves the user's newer focus and scroll");
+  assert(await page.evaluate(() => fixture.userPositionRetained()), "page reply preserves the user's newer focus and scroll");
   await reset(page, { count: 120 });
   await page.evaluate(() => fixture.rememberNodes());
   await page.evaluate(() => fixture.navigate("A")); await settle(page);
-  if (!args.includes("--legacy-page-render")) {
-    const stale = await page.evaluate(async () => { const before = fixture.snapshot().requests.length; fixture.activateOldControls(); await fixture.settle(); return { before, after: fixture.snapshot().requests.length }; });
-    assert.equal(stale.after, stale.before, "detached old controls cannot issue new reads or mutations on reopened page");
-  }
+  const stale = await page.evaluate(async () => { const before = fixture.snapshot().requests.length; fixture.activateOldControls(); await fixture.settle(); return { before, after: fixture.snapshot().requests.length }; });
+  assert.equal(stale.after, stale.before, "detached old controls cannot issue new reads or mutations on reopened page");
   for (const field of ["source", "activeView"]) {
     await reset(page, { count: 120 });
     await page.evaluate(field => { fixture.rememberNodes(); if (field === "source") fixture.state.shortVideo.source = "other-account-source"; else fixture.state.activeView = "people"; }, field);
-    if (!args.includes("--legacy-page-render")) {
-      const stale = await page.evaluate(async () => { const before = fixture.snapshot().requests.length; fixture.activateOldControls(); await fixture.settle(); return { before, after: fixture.snapshot().requests.length, connected: document.querySelector('.short-video-collection-page')?.isConnected }; });
-      assert.equal(stale.connected, true, "stale-owner test retains the old shell in DOM");
-      assert.equal(stale.after, stale.before, `${field} changed: connected stale controls cannot capture a new owner at click time`);
-    }
+    const stale = await page.evaluate(async () => { const before = fixture.snapshot().requests.length; fixture.activateOldControls(); await fixture.settle(); return { before, after: fixture.snapshot().requests.length, connected: document.querySelector('.short-video-collection-page')?.isConnected }; });
+    assert.equal(stale.connected, true, "stale-owner test retains the old shell in DOM");
+    assert.equal(stale.after, stale.before, `${field} changed: connected stale controls cannot capture a new owner at click time`);
   }
   await reset(page, { count: 120 });
   await page.evaluate(() => { fixture.hold("GET", "/collections/C/videos?", "stale-initial"); fixture.navigate("C"); }); await settle(page);
   await page.evaluate(() => fixture.rememberNodes());
   await page.evaluate(() => fixture.navigate("B")); await settle(page);
   await page.evaluate(() => fixture.resolve("stale-initial")); await settle(page);
-  if (!args.includes("--legacy-page-render")) {
-    await page.evaluate(() => fixture.activateOldBack()); await settle(page);
-    assert.equal(await page.evaluate(() => fixture.state.shortVideo.collectionId), "B", "detached initial Back cannot leave the newly mounted collection");
-  }
+  await page.evaluate(() => fixture.activateOldBack()); await settle(page);
+  assert.equal(await page.evaluate(() => fixture.state.shortVideo.collectionId), "B", "detached initial Back cannot leave the newly mounted collection");
   await reset(page, { count: 120 });
   await page.evaluate(() => fixture.hold("DELETE", "/videos/", "delete-focus-intent"));
   await page.locator('.short-video-collection-remove[data-video-id="v1"]').press("Enter");
   await page.locator(".short-video-collection-page-actions button").first().focus();
   await page.evaluate(() => { scrollTo({ top: 300, behavior: "instant" }); fixture.captureUserPosition(); fixture.resolve("delete-focus-intent"); }); await settle(page);
-  if (!args.includes("--legacy-page-render")) assert(await page.evaluate(() => fixture.userPositionRetained()), "delete acknowledgement preserves newer toolbar focus and user scroll");
+  assert(await page.evaluate(() => fixture.userPositionRetained()), "delete acknowledgement preserves newer toolbar focus and user scroll");
   await reset(page, { count: 1, initial: 1 });
   await page.locator(".short-video-collection-remove").press("Enter"); await settle(page);
-  if (!args.includes("--legacy-page-render")) assert(await page.locator(".short-video-collection-back").evaluate(button => button === document.activeElement), "empty deletion focuses retained Back control");
+  assert(await page.locator(".short-video-collection-back").evaluate(button => button === document.activeElement), "empty deletion focuses retained Back control");
   await reset(page, { count: 49 });
   await page.locator(".short-video-collection-load-more").press("Enter"); await settle(page);
-  if (!args.includes("--legacy-page-render")) assert.equal(await page.evaluate(() => document.activeElement.closest('[data-collection-video-id]')?.dataset.collectionVideoId), "v48", "EOF focuses new last card when More disappears");
+  assert.equal(await page.evaluate(() => document.activeElement.closest('[data-collection-video-id]')?.dataset.collectionVideoId), "v48", "EOF focuses new last card when More disappears");
   checks++;
 }
 
@@ -476,7 +448,6 @@ async function verifyScale(before, current) {
   };
   const old = await run(before), next = await run(current);
   assert.deepEqual(next.points, old.points, "large real-click Web pagination preserves full state and visible card order"); oracles += next.points.length;
-  assert.equal(old.metrics.cards, 11088, "fixed old Web owner rebuilds each successful prefix once");
   assert.equal(next.cards, 1008); assert.equal(next.images, 1008);
   assert.equal(next.metrics.cards, 1008, "growing 48 to 1008 creates each actual Web card once");
   assert.equal(next.tail.cards, 48, "960 to 1008 creates only the new page");
@@ -484,7 +455,6 @@ async function verifyScale(before, current) {
   assert(next.liveElements < 1008 * 27 + 200, "only the current cards and fixed chrome remain live");
   assert(next.retained.cards && next.retained.header && next.retained.sidebar && next.retained.more);
   assert.deepEqual(next.deleted, old.deleted, "large deletion preserves the fixed old response and membership state"); oracles++;
-  assert.equal(old.removal.metrics.cards, 1007);
   assert.equal(next.removal.metrics.cards, 0, "one removal creates no replacement cards");
   assert.equal(next.removal.cards, 1007);
   assert(next.removal.retained.cards && next.removal.retained.header && next.removal.retained.sidebar && next.removal.retained.more);

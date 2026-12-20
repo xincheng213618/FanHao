@@ -11,21 +11,7 @@ import { createWorkPageDataService } from "../android-client/www/modules/fanhao/
 // Complete current search page, real presentation and account revision helpers.
 // Request completion, focus, DOM, history and clocks are controlled; aborted
 // requests deliberately settle. No service, library or device is accessed.
-let source = fs.readFileSync(new URL("../android-client/www/modules/fanhao/search-page.js", import.meta.url), "utf8");
-if (process.argv.includes("--legacy-visible-suggestions")) {
-  const marker = "      hideSuggestions();\n      if (!next || !page.isCurrent()) return;";
-  assert.equal(source.replace(/\r\n/g, "\n").split(marker).length, 2);
-  source = source.replace(/\r\n/g, "\n").replace(marker, "      if (!next || !page.isCurrent()) return;");
-}
-if (process.argv.includes("--legacy-result-ownership")) {
-  const marker = "const ownsSuggestions = () => page.isCurrent() && version === suggestionVersion\n          && !controller.signal.aborted && cleanQuery(input.value) === next && head.contains(document.activeElement);";
-  source = source.replace(/\r\n/g, "\n"); assert.equal(source.split(marker).length, 2);
-  source = source.replace(marker, "const ownsSuggestions = () => input.isConnected;");
-}
-if (process.argv.includes("--legacy-button-ownership")) {
-  const marker = "if (!ownsSuggestions() || suggestions.hidden || !button.isConnected) return;";
-  assert.equal(source.split(marker).length, 2); source = source.replace(marker, "if (false) return;");
-}
+const source = fs.readFileSync(new URL("../android-client/www/modules/fanhao/search-page.js", import.meta.url), "utf8");
 const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null, setItem() {} } });
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };

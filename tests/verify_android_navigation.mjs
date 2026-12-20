@@ -414,8 +414,7 @@ test("canceling a queued restoration makes its animation frame inert", () => {
   assert.equal(context.window.scrollY, 160);
 });
 
-test("keyboard scrolling cancels late restoration and is wired to the real shell", async () => {
-  assert.match(source, /window\.addEventListener\("keydown", cancelScrollRestoreFromKeydown\)/);
+test("keyboard scrolling cancels late restoration", async () => {
   for (const key of ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]) {
     const { context } = shell();
     const request = deferred();

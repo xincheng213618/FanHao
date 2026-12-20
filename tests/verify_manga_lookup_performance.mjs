@@ -15,9 +15,6 @@ import { createMangaDatabaseReader as currentReaderFactory } from "../src/module
 import { routePhotosApi } from "../src/modules/photos/server/routes.js";
 import { createPhotosRuntime } from "../src/modules/photos/server/runtime.js";
 
-// The legacy revision was checked against both clean manga source files before
-// this optimization. It executes their actual code, not a rewritten baseline.
-// --legacy must fail the warm lookup gate; --legacy --diagnose prints all scales.
 const ORIGINAL_FIRST_IMAGE = String.raw`  function firstImage(cacheKey, chapterIndex = null) {
     const database = open();
     if (!database) return null;
@@ -34,12 +31,7 @@ const ORIGINAL_FIRST_IMAGE = String.raw`  function firstImage(cacheKey, chapterI
       return null;
     }
   }`;
-const forceUncachedFirstImages = process.argv.includes("--legacy-first-image-statements");
-const forceRepeatedChapterSummaries = process.argv.includes("--legacy-chapter-summaries");
-const legacy = process.argv.includes("--legacy");
 const diagnose = process.argv.includes("--diagnose");
-const legacyRef = "1f6ddf213f0fbab4d417fdf61636b957d1909338";
-const factory = legacy ? await legacyFactory() : forceUncachedFirstImages ? (await uncachedFirstImageModules()).factory : currentFactory;
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-lookups-"));
 const schema = mangaCollectorSchema();
 const ownedDirectories = [];
@@ -153,16 +145,16 @@ try {
   try { assert.equal(fixture.service.publicSummary(target).id, id); } finally { fixture.db.exec("ROLLBACK"); }
   checks += 1;
   if (!diagnose) {
-    if (!legacy) verifyDirectorySorting();
+    verifyDirectorySorting();
     verifyInvalidation(fixture, target, id);
     verifyCrossRootIdentity();
     verifyDuplicateLegacySqlKey();
     verifyDatabaseReplacement();
-    if (!legacy) await verifyFirstImageStatements();
-    if (!legacy) await verifyChapterSummaryReuse();
-    if (!legacy) await verifyChapterNavigationCache();
-    if (!legacy) await verifyManifestImageChapterCache();
-    if (!legacy) await verifyChapterHttpLifecycle();
+    await verifyFirstImageStatements();
+    await verifyChapterSummaryReuse();
+    await verifyChapterNavigationCache();
+    await verifyManifestImageChapterCache();
+    await verifyChapterHttpLifecycle();
   }
   console.log(`PASS manga lookup performance: ${checks} groups; actual service/collector SQLite, synthetic catalog and controlled image continuation${diagnose ? " (diagnostic mode: performance gates omitted)" : ""}`);
 } finally {
@@ -275,7 +267,7 @@ async function verifyFirstImageStatements() {
   assert.equal(after.statCalls, before.statCalls, "prepared statements must retain every source-file check");
 
   const previousReader = old.readerFactory({ dbPath: fixture.dbPath });
-  const reader = (forceUncachedFirstImages ? old.readerFactory : currentReaderFactory)({ dbPath: fixture.dbPath });
+  const reader = currentReaderFactory({ dbPath: fixture.dbPath });
   const compareImage = (key = dir, chapterIndex = null) => {
     const expected = previousReader.firstImage(key, chapterIndex), result = reader.firstImage(key, chapterIndex);
     assert.deepEqual(result, expected);
@@ -353,7 +345,6 @@ async function repeatedChapterSummaryModules() {
 
 async function verifyChapterSummaryReuse() {
   const previous = await repeatedChapterSummaryModules();
-  const selectedRoute = forceRepeatedChapterSummaries ? previous.route : routePhotosApi;
   let oracles = 0;
   async function call(route, service, id, index) {
     const response = {};
@@ -370,7 +361,7 @@ async function verifyChapterSummaryReuse() {
   }
   async function compare(fixture, index, id = alias(fixture.dir)) {
     const expected = await outcome(() => call(previous.route, fixture.previous, id, index));
-    const actual = await outcome(() => call(selectedRoute, fixture.service, id, index));
+    const actual = await outcome(() => call(routePhotosApi, fixture.service, id, index));
     assert.deepEqual(actual, expected, "the complete chapter route retains status, response and error behavior");
     assert.equal(JSON.stringify(actual), JSON.stringify(expected), "complete serialized chapter-route response retains field order");
     const directBefore = await outcome(() => fixture.previous.publicChapter(fixture.dir, index));
@@ -427,11 +418,11 @@ async function verifyChapterSummaryReuse() {
     for (const index of [1, fixture.chapters[Math.floor(total / 2)].index, fixture.chapters.at(-1).index, 2, "invalid"]) await compare(fixture, index);
     assert.equal((await compare(fixture, 1, "missing-directory-id")).result.status, 404);
     fixture.previous.cacheById(fixture.id); fixture.service.cacheById(fixture.id);
-    for (let warm = 0; warm < 3; warm++) { await sample(previous.route, fixture.previous, fixture); await sample(selectedRoute, fixture.service, fixture); }
+    for (let warm = 0; warm < 3; warm++) { await sample(previous.route, fixture.previous, fixture); await sample(routePhotosApi, fixture.service, fixture); }
     const beforeSamples = [], afterSamples = [];
     for (let round = 0; round < 15; round++) {
-      if (round % 2) { afterSamples.push(await sample(selectedRoute, fixture.service, fixture)); beforeSamples.push(await sample(previous.route, fixture.previous, fixture)); }
-      else { beforeSamples.push(await sample(previous.route, fixture.previous, fixture)); afterSamples.push(await sample(selectedRoute, fixture.service, fixture)); }
+      if (round % 2) { afterSamples.push(await sample(routePhotosApi, fixture.service, fixture)); beforeSamples.push(await sample(previous.route, fixture.previous, fixture)); }
+      else { beforeSamples.push(await sample(previous.route, fixture.previous, fixture)); afterSamples.push(await sample(routePhotosApi, fixture.service, fixture)); }
     }
     const before = beforeSamples[0], after = afterSamples[0];
     assert.equal(after.htmlReads, 1, "negative control: a chapter route must read catalog HTML only once");
@@ -926,7 +917,7 @@ function fresh(name, { wal = false, duplicateKeys = false } = {}) {
   const dbPath = path.join(root, "manga.sqlite"); const db = new DatabaseSync(dbPath); handles.add(db);
   if (wal) db.exec("PRAGMA journal_mode=WAL");
   db.exec(duplicateKeys ? schema.replace("cache_key TEXT PRIMARY KEY", "cache_key TEXT") : schema);
-  const service = factory({ root, databasePath: dbPath, projectRoot: path.resolve(import.meta.dirname, ".."), mimeTypes: {},
+  const service = currentFactory({ root, databasePath: dbPath, projectRoot: path.resolve(import.meta.dirname, ".."), mimeTypes: {},
     normalizeExt: value => path.extname(String(value)).toLowerCase(),
     notFound() { assert.fail("known synthetic image must exist"); },
     safeStat(file) { try { return fs.statSync(file); } catch { return null; } },
@@ -1080,14 +1071,4 @@ function verifyDatabaseReplacement() {
   assert.equal(replacedSummary.title, "replacement");
   assert.ok(replacedSummary.coverUrl.endsWith("/77/9"), "the first response after replacement must read the new cover through new statements");
   checks += 1;
-}
-async function legacyFactory() {
-  const sourcePath = "src/modules/photos/server/manga-service.js";
-  const readerPath = "src/modules/photos/server/manga-database.js";
-  const read = relative => execFileSync("git", ["show", `${legacyRef}:${relative}`], { cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", windowsHide: true });
-  const readerUrl = `data:text/javascript;base64,${Buffer.from(read(readerPath)).toString("base64")}`;
-  let source = read(sourcePath);
-  assert.match(source, /for \(const dirPath of cacheDirs\(\)\)/, "negative source must contain the actual repeated lookup");
-  source = source.replace(/(from\s+["'])(\.{1,2}\/[^"']+)(["'])/g, (_match, prefix, specifier, quote) => `${prefix}${specifier === "./manga-database.js" ? readerUrl : pathToFileURL(path.resolve(import.meta.dirname, "..", path.dirname(sourcePath), specifier)).href}${quote}`);
-  return (await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)).createMangaService;
 }

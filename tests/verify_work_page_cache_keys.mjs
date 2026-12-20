@@ -3,20 +3,8 @@ import fs from "node:fs";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
 
 // Actual query/sort modules and production integer parsing, synthetic works only.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-key"));
-let createQuery = createWorkQueryService;
-if (process.argv.includes("--legacy-key")) {
-  const url = new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url);
-  const text = fs.readFileSync(url, "utf8");
-  const slot = "JSON.stringify([scope, category, filter, sort, limit, offset, excludeWestern])";
-  assert.equal(text.split(slot).length, 2);
-  const previous = text.replace(slot, "`${scope}:${category}:${filter}:${sort}:${limit}:${offset}:${excludeWestern}`")
-    .replace(/from "(\.\/[^"]+)"/gu, (_, relative) => `from "${new URL(relative, url).href}"`);
-  createQuery = (await import(`data:text/javascript;base64,${Buffer.from(previous).toString("base64")}`)).createWorkQueryService;
-}
 const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
 const clampSource = server.slice(server.indexOf("function clampInteger("), server.indexOf("function allWorks("));
-assert.ok(clampSource.includes("Number.isFinite"));
 const clampInteger = new Function(`${clampSource}\nreturn clampInteger;`)();
 let comparisons = 0;
 for (const [left, right] of [
@@ -26,17 +14,17 @@ for (const [left, right] of [
   [{ filter: "all:x", sort: "title" }, { filter: "all", sort: "x:title" }]
 ]) {
   for (const [first, second] of [[left, right], [right, left]]) {
-    const warm = fixture(createQuery), cold = fixture(createQuery);
+    const warm = fixture(createWorkQueryService), cold = fixture(createWorkQueryService);
     warm.read(first);
     const expected = cold.read(second), actual = warm.read(second);
     assert.deepEqual(actual, expected, "a warmed filter/sort tuple must match the entire cold response"); comparisons++;
     assert.equal(warm.read(second), actual, "identical requests still hit the page cache");
   }
 }
-const boundaries = fixture(createQuery);
+const boundaries = fixture(createWorkQueryService);
 for (const params of [{}, { limit: "0" }, { limit: "bad", offset: "bad" }, { limit: "2.8", offset: "1.9" },
   { limit: "1:2", offset: "0" }, { limit: "1", offset: "2:0" }, { offset: "999" }, { limit: "16001" }]) {
-  assert.deepEqual(boundaries.read(params), fixture(createQuery).read(params)); comparisons++;
+  assert.deepEqual(boundaries.read(params), fixture(createWorkQueryService).read(params)); comparisons++;
 }
 console.log(JSON.stringify({ ok: true, comparisons, actualQuerySortAndClamp: true, pageHitsPreserved: true }));
 

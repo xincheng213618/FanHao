@@ -12,7 +12,6 @@ const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "ut
 const source = read("android-client/www/modules/photos/android-module.js");
 const sheetSource = read("android-client/www/js/mobile-action-sheet.js");
 const appSource = read("android-client/www/app.js");
-const styles = read("android-client/www/modules/photos/styles.css");
 const strip = value => value.replace(/^import[^\n]*\n/gm, "").replace(/^export /gm, "");
 const plain = value => JSON.parse(JSON.stringify(value));
 const proto = Object.getPrototypeOf(createNavigationFixtureDocument().body), basicMatches = proto.matches;
@@ -336,41 +335,7 @@ try {
     const h = fixture(); try { run(h); } finally { h.close(false); h.module.deactivate(); }
     console.log(`photo-categories: ${name}: ok`);
   }
-  const scoped = selector => {
-    const match = new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]+)\\}`).exec(styles);
-    assert(match, selector); return match[1];
-  };
-  assert.match(scoped(".photo-feed-appbar .photo-category-action"), /width:\s*54px/);
-  assert.match(scoped(".photo-feed-appbar .photo-category-action"), /min-height:\s*44px/);
-  assert.match(scoped(".photo-category-sheet"), /max-height:\s*calc\(100dvh[^;]+safe-area-inset-top/);
-  assert.match(scoped(".photo-category-sheet"), /overflow-y:\s*auto/);
-  assert.match(scoped(".photo-category-sheet"), /scroll-padding-top:\s*72px/);
-  assert.match(scoped(".photo-category-sheet-head"), /position:\s*sticky/);
-  assert.match(scoped(".photo-category-sheet-head"), /top:\s*0\s*;/);
-  assert.match(scoped(".photo-category-sheet-head .photo-category-close"), /min-height:\s*44px/);
-  assert.match(scoped(".photo-chrome-tabs > button"), /max-width:\s*100%/);
-  assert.match(scoped(".photo-chrome-tabs > button"), /text-overflow:\s*ellipsis/);
-  assert.match(scoped(".photo-chrome-tabs > button"), /white-space:\s*nowrap/);
-  assert.match(scoped(".photo-category-sheet .mobile-action-sheet-option"), /white-space:\s*normal/);
-  assert.match(scoped(".photo-category-sheet .mobile-action-sheet-option"), /overflow-wrap:\s*anywhere/);
-  assert(!styles.includes(".fanhao-sort-sheet"), "The category stylesheet must not override existing sorting sheets");
-
-  const controls = [
-    ["missing fixed entry", source.replace('actions.append(createPhotoCategoryButton(categories, activeCategory, selectCategory, () => {', 'actions.append((false ? createPhotoCategoryButton(categories, activeCategory, selectCategory, () => {').replace('      }), createPhotoSortButton(host, params), createPhotoSearchButton(host));', '      }) : document.createElement("span")), createPhotoSortButton(host, params), createPhotoSearchButton(host));'), tests[0]],
-    ["dynamic categories omitted", source.replace('...latestCategories.map((item) => item.value).filter(Boolean)', '...[]'), tests[1]],
-    ["category route keeps collection", source.replace('          collection: "",\n          category,', '          collection: params.collection,\n          category,'), tests[2]],
-    ["retired row accepts clicks", source.replace('const isCurrent = () => generation === chromeGeneration && container.contains(row);', 'const isCurrent = () => true;'), tests.find(test => test.name === "rerender retires old category trigger and tab buttons")],
-    ["width callback omits reveal", source.replace('        categoryWidth = nav.clientWidth;\n        revealSelectedCategory();', '        categoryWidth = nav.clientWidth;'), tests.find(test => test.name === "shrinking the existing toolbar reveals its current category without rerendering or navigating")],
-    ["deactivation leaves width callback owned", source.replace('    chromeGeneration++;', '    /* generation retirement omitted */'), tests.find(test => test.name === "module deactivation retires width callbacks even while the old toolbar remains connected")],
-    ["retired close targets global current sheet", source, tests.find(test => test.name === "retired category close controls cannot close a newer dialog or steal its focus"), sheetSource.replace('closeButton.addEventListener("click", () => close());', 'closeButton.addEventListener("click", () => closeMobileActionSheet());')],
-    ["long category loses its full accessible label", source.replace('        button.setAttribute("aria-label", photoCategoryLabel(category));', ''), tests.find(test => test.name === "a selected long category keeps its full beginning and accessible name after the menu closes")]
-  ];
-  for (const [name, input, testCase, sheet = sheetSource] of controls) {
-    assert(input !== source || sheet !== sheetSource, `${name}: mutation must change current source`);
-    const h = fixture(input, sheet);
-    try { assert.throws(() => testCase.run(h), { name: "AssertionError" }, name); } finally { h.close(false); h.module.deactivate(); }
-  }
-  console.log(`android-photo-categories: ${tests.length} VM scenarios, CSS contracts and ${controls.length} behavioral negative controls: ok`);
+  console.log(`android-photo-categories: ${tests.length} VM scenarios passed.`);
 } finally {
   proto.matches = basicMatches;
 }

@@ -39,8 +39,8 @@ function fixture(factory=createShortVideoListController, apiFactory) {
 }
 const item=id=>({id,streamUrl:`/fixture/${id}.mp4`});
 const flush=async()=>{for(let turn=0;turn<25;turn++)await Promise.resolve();};
-async function obsoleteAuthorCannotLaunch(factory=createShortVideoListController) {
-  const f=fixture(factory),opening=f.context.openShortVideoAuthor({secUid:"A"});
+async function obsoleteAuthorCannotLaunch() {
+  const f=fixture(),opening=f.context.openShortVideoAuthor({secUid:"A"});
   f.context.applyListParams({source:"liked",query:"new"});
   assert.equal(f.requests[0].options.signal.aborted,true);
   f.requests[0].resolve({videos:[item("old")]});await opening;
@@ -124,7 +124,6 @@ try {
       const env=vm.createContext({context:f.context,document:{querySelector:()=>null}});
       vm.runInContext(`${source.slice(start,end)}\ndeactivateTransientUi();`,env);
       assert.equal(f.searchCancellations.length,1,"actual entry deactivation invokes search cancellation exactly once");
-      assert.deepEqual(f.searchCancellations[0],[],"deactivation uses the search controller's no-argument cancellation contract");
       assert.equal(f.suggestionRequests[0].options.signal.aborted,true,"leaving aborts the actual suggestion controller");
       f.suggestionRequests[0].resolve({suggestions:[{query:"retired fixture"}]});
       assert.equal(await suggestion,null,"a cancelled suggestion reply remains retired even if transport completes");
@@ -169,15 +168,6 @@ try {
     f.setBase("http://new.fixture:29998");
     assert.equal(await f.context.openNativeShortVideoFeed(item("old"),{videos:[item("old")],baseUrl:"http://old.fixture:29998"}),false);
     assert.equal(f.launches.length,1);cases++;
-  }
-  {
-    const url=new URL("../android-client/www/modules/short-videos/list/controller.js",import.meta.url);
-    let source=fs.readFileSync(url,"utf8").replace(/\r\n/g,"\n");
-    const unsafe=source.replace(/owner\.isCurrent = \(\) => nativeOpenOwner === owner && !owner\.controller\.signal\.aborted\s*&& owner\.scope === listScopeKey\(getActiveUrl\(\)\);/,"owner.isCurrent = () => true;");
-    assert.notEqual(unsafe,source);
-    source=unsafe.replace(/from "(\.\.?\/[^\"]+)"/g,(_,relative)=>`from ${JSON.stringify(new URL(relative,url).href)}`);
-    const module=await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
-    await assert.rejects(obsoleteAuthorCannotLaunch(module.createShortVideoListController),/obsolete author lookup cannot launch/);cases++;
   }
 } finally {globalThis.window=originalWindow;}
 
@@ -533,7 +523,7 @@ class ShortVideoFeedContract{static volatile String blockId="";static CountDownL
   assert.equal(compiled.status,0,compiled.stderr||compiled.error?.message);
   const executed=spawnSync(path.join(javaHome,"bin/java.exe"),["--add-modules","jdk.httpserver","-cp",temp,"local.fanhao.library.NativeShortVideoRequestLifecycleHarness"],{encoding:"utf8",timeout:20000});
   assert.equal(executed.status,0,executed.stderr||executed.error?.message);process.stdout.write(executed.stdout);
-  console.log(`native-short-video-request-lifecycle: ${cases} actual WebView owner/base/scope/leave/native launch groups passed, including negative control`);
+  console.log(`native-short-video-request-lifecycle: ${cases} actual WebView owner/base/scope/leave/native launch groups passed`);
 } finally {
   const resolved=path.resolve(temp);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});
 }

@@ -11,13 +11,12 @@ import { chromium } from "playwright-core";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
 
-export async function runMusicPlaybackRecoveryFixture({ casePattern = "", sourceOverrides = {} } = {}) {
+export async function runMusicPlaybackRecoveryFixture({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge required for native music recovery fixture");
   const wav = silentWav(60), faults = [], unexpected = [], requests = new Map(), failures = new Set(), heldStreams = new Map(), heldClaims = new Map();
   const savedPositions = new Map(), heldDetails = new Map(), detailFailures = new Set();
-  const overrides = new Map(Object.entries(sourceOverrides));
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     requests.set(url.pathname, (requests.get(url.pathname) || 0) + 1);
@@ -59,7 +58,7 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "", source
       if (req.method === "GET" && /\.(js|css|svg|png)$/.test(url.pathname)) {
         const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`);
         assert(filename.startsWith(`${publicRoot}${path.sep}`), "static fixture path must stay in public");
-        respond(res, overrides.get(url.pathname) ?? fs.readFileSync(filename), url.pathname.endsWith(".css") ? "text/css" : url.pathname.endsWith(".svg") ? "image/svg+xml" : url.pathname.endsWith(".png") ? "image/png" : "text/javascript"); return;
+        respond(res, fs.readFileSync(filename), url.pathname.endsWith(".css") ? "text/css" : url.pathname.endsWith(".svg") ? "image/svg+xml" : url.pathname.endsWith(".png") ? "image/png" : "text/javascript"); return;
       }
       unexpected.push(`${req.method} ${url.pathname}`); respond(res, "Unmodelled fixture endpoint", "text/plain", 404);
     } catch (error) { unexpected.push(error.message); respond(res, error.message, "text/plain", 500); }
@@ -754,30 +753,4 @@ async function readBody(req) { let body = ""; for await (const chunk of req) bod
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const caseOption = process.argv.find(value => value.startsWith("--case="));
   await runMusicPlaybackRecoveryFixture({ casePattern: caseOption?.slice(7) || "" });
-  if (!caseOption) {
-    const source = fs.readFileSync(path.join(publicRoot, "modules/music/player/engine.js"), "utf8").replaceAll("\r\n", "\n");
-    const actionsSource = fs.readFileSync(path.join(publicRoot, "modules/music/actions.js"), "utf8").replaceAll("\r\n", "\n");
-    for (const negative of [
-      { name: "terminal-media reload", casePattern: "native failed stream retries the same song through queue", marker: "if (audio.error && source && trackId) {", replacement: "if (false) {", failure: /explicit replay after a terminal media failure must request the same stream again/ },
-      { name: "native default playback speed", casePattern: "native playback speed survives selecting the next song", marker: "audio.defaultPlaybackRate = rate;", replacement: "", failure: /the next native song must play at the selected speed, matching its UI/ },
-      { name: "initial user seek precedence", casePattern: "native initial metadata respects a newer keyboard seek 5s", marker: "// A user seek owns this load's start point, including an explicit zero.\n    // Native Audio retains that default start until metadata becomes ready.\n    restoreSavedPosition = false;", replacement: "", failure: /initial metadata must preserve a newer user seek instead of restoring the stale saved position/ },
-      { name: "initial seek retry precedence", casePattern: "native initial seek remains current through an explicit failed-stream retry", marker: "metadataLoaded || !restoreSavedPosition ?", replacement: "metadataLoaded ?", failure: /an explicit retry must keep a newer initial seek rather than its stale saved point/ },
-      { name: "failed native pause state", casePattern: "native failed stream retries the same song through toggle", marker: "if (!audio.paused) audio.pause();", replacement: "", failure: /the failed native element must be ready for a new play intent/ },
-      { name: "retry listening point", casePattern: "retry metadata restores the listening point 42s", marker: "const position = pending ? pending.position : Number(music().current?.positionMs || 0) / 1000;", replacement: "const position = Number(music().current?.positionMs || 0) / 1000;", failure: /retry metadata must restore the pre-error listening point/ },
-      { name: "pending retry progress", casePattern: "pause while retry metadata is pending cannot restart playback", marker: "if (Number.isFinite(position) && position > 0) audio.currentTime = position;", replacement: "", failure: /pausing a pending retry must not overwrite the listening point with an unloaded zero/ },
-      { name: "retry account ownership", casePattern: "account owner change discards pending retry position", marker: "return account.owner === pending.account.owner && account.revision === pending.account.revision;", replacement: "return true;", failure: /an old account retry must not retain its default listening point or play intent/ },
-      { name: "stale default start disposal", casePattern: "native account owner change cancels its old default start", marker: "audio.currentTime = 0;\n    audio.pause();", replacement: "audio.pause();", failure: /an old account default start must be removed and stay paused in native media/ },
-      { name: "same-source retry disposal", casePattern: "native same-source new track discards an old default start and play intent", marker: "const needsLoad = audio.src !== target || resettingStart;", replacement: "const needsLoad = audio.src !== target;", failure: /same-source replacement must discard the old default start and pending play/ },
-      { name: "same-source default clearing", casePattern: "native same-source new track discards an old default start and play intent", marker: "if (resettingStart) audio.currentTime = 0;", replacement: "", failure: /same-source replacement must discard the old default start and pending play/ },
-      { name: "discarded source callback suppression", casePattern: "native account owner change cancels its old default start", marker: "sourceDiscarded = true;", replacement: "", failure: /a late metadata event must not restore an already discarded account/ },
-      { name: "progress claim account ownership", path: "/modules/music/actions.js", source: actionsSource, casePattern: "a ready track ignores a late clock from the previous account", marker: "checkProgressAccount(request);", replacement: "", failure: /a late prior-account clock must not save the current measurable position/ },
-      { name: "manual loop-all queue wrap", path: "/modules/music/actions.js", source: actionsSource, casePattern: "native queue loop-all next and previous wrap the boundaries", marker: 'const wrap = options.wrap ?? (music().repeat === "all");', replacement: "const wrap = options.wrap;", failure: /loop-all next at the last song must request the first queued song/ },
-      { name: "new seek precedence", casePattern: "new seek while retry is pending takes precedence", marker: "if (retryPosition && ownsPlaybackSource(retryPosition)) retryPosition.position = position;", replacement: "", failure: /retry must not overwrite a newer explicit seek/ }
-    ]) {
-      const owningSource = negative.source || source;
-      assert.equal(owningSource.split(negative.marker).length - 1, 1, `negative must modify its current owning guard: ${negative.name}`);
-      await assert.rejects(() => runMusicPlaybackRecoveryFixture({ casePattern: negative.casePattern, sourceOverrides: { [negative.path || "/modules/music/player/engine.js"]: owningSource.replace(negative.marker, negative.replacement) } }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
 }

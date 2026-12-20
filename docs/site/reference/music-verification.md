@@ -28,9 +28,7 @@ sources:
   - tests/verify_music_search_deduplication.mjs
   - public/modules/music/views/components.js
   - public/modules/music/styles/player.css
-  - tests/verify_music_queue_search.mjs
   - tests/verify_music_playback_recovery.mjs
-  - tests/verify_music_queue_context.mjs
   - tests/verify_android_music_back.mjs
   - tests/verify_music_cover_async.mjs
   - tests/verify_music_facet_cache.mjs
@@ -42,7 +40,6 @@ sources:
   - tests/verify_music_empty_pages.mjs
   - tests/verify_android_music_list_rendering.mjs
   - tests/verify_android_music_fullscreen_rendering.mjs
-  - tests/verify_android_music_queue_rendering.mjs
   - tests/verify_android_music_catalogue_requests.mjs
   - tests/verify_android_music_playback_requests.mjs
   - tests/verify_android_music_transition_requests.mjs
@@ -56,7 +53,6 @@ sources:
   - tests/verify_music_progress_requests.mjs
   - tests/verify_music_report_projection.mjs
   - tests/verify_music_rescan_worker.mjs
-  - tests/verify_music_queue_move_performance.mjs
   - tests/verify_android_music_audio_source.mjs
   - tests/verify_android_music_requests.mjs
   - tests/verify_android_music_search_filters.mjs
@@ -84,8 +80,6 @@ sources:
 | --- | --- |
 | `npm run verify:music-requests` | 检查列表、单曲、旁栏与恢复请求的归属。覆盖歌单编辑、扫描和清空历史与导航交错，同曲连续收藏和评分，以及不同账号或歌曲互不阻塞。切换筛选时分别验证[首屏重读](../architecture/music-playlists.md#筛选结果仍在加载时)、成员增减、排序、重读上限与手动重试。 |
 | `npm run verify:music-reader-browser` | 在实际音乐页检查部分队列、旧详情与精简回执，跨标签页重排或清空后的恢复，以及错误歌曲回执。混合队列回到原歌单后仍只在本地移动，当前音频位置和焦点不被重置。 |
-| `npm run verify:music-queue-move-browser` | 完整队列中相邻移动应复用原行。核对首尾按钮、滚动、焦点、后续播放与删除目标，并覆盖分页未完和回滚。 |
-| `npm run verify:music-queue-search-browser` | 本地查找覆盖整个已加载队列，验证分批追加、键盘定位、操作对象和输入保留。 |
 | `npm run verify:music-search-dedup-browser` | 用独立的全量函数对照增量去重和会话归属。收藏、评分确认后立即检查[展示版本](../architecture/music-search.md#web-搜索如何选择歌曲版本)、行内操作与播放队列，再检查后续追加。 |
 
 Web 请求测试用受控 API、状态和存储验证并发。每个歌单最多保留一个在途请求和一个最新待办，最多八个活跃歌单。容量用尽、切换账号或保存失败时应释放正确的操作。回滚保留当前成员与已更新的对象。没有确认顺序的新成员保持末次调整前的局部位置。
@@ -145,7 +139,6 @@ Android 切换歌曲时，用 `node tests/verify_android_music_playback_requests
 | `npm run verify:android-music` | 音频 Blob 生命周期、翻页、后台歌单、详情与播放 Promise 乱序、首屏恢复、自动衔接和新选歌。检查收藏与评分的来源、账号、字段顺序及已接受写入与离页、连续操作、迟到读取和恢复记录的交错。 |
 | `npm run verify:android-music-back` | 弹层、全屏、搜索到根目录的分层返回，保留播放和目录上下文。迷你播放器、队列入口、设置、评分、焦点往返、手势取消与旧控件失效，覆盖关闭、重开、切歌和停用。 |
 | `npm run verify:android-music-history` 和 `npm run verify:android-music-playlists` | 清空历史、创建、编辑、删除歌单、保存队列和增删歌曲。验证连续排序合并、回滚、容量释放、跨列表归属，以及关闭重开、导航和选歌抢先完成。失败允许重试，旧回执不得改写新页面。 |
-| `npm run verify:android-music-rendering` | 私有 Chromium 使用实际音乐页和 CSS。检查增量翻页、重试、取消、去重、播放标记、屏幕外布局、滚动、焦点、封面懒加载、长标题、44px 操作、匹配与版本标记、键盘激活、中文组合输入和请求乱序。 |
-| `npm run verify:android-music-queue` | 300 和 1000 首队列的相邻移动与单曲移出。核对播放器、焦点、滚动、首尾按钮和计数，覆盖空态、预览、回执、回滚与失效控件。 |
+| `npm run verify:android-music-rendering` | 私有 Chromium 使用实际音乐页和 CSS。检查增量翻页、重试、取消、去重、播放标记、滚动、焦点、封面懒加载、匹配与版本标记、键盘激活、中文组合输入和请求乱序。 |
 
-全屏检查随返回和渲染入口运行，验证迷你播放器入口、设置与评分、Tab 和 Escape、深列表位置及后台歌曲节点零重建。队列检查也随渲染入口运行，比较整页重绘和局部重编号对 DOM 创建、修改与读取次数的影响，并用实际布局文字核对 01、99、100、1000 的 CSS 序号。受控浏览器无法代替真机播放、TalkBack 或 Android 输入法兼容性验收。
+队列与列表共用一次浏览器和临时服务启动。单独核对队列时使用队列入口即可。全屏检查验证迷你播放器入口、设置、评分、键盘焦点和深列表位置。真机播放、TalkBack 和 Android 输入法兼容性需要另行验收。

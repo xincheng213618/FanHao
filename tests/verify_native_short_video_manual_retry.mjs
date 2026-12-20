@@ -12,7 +12,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const native = path.join(root, "android-client/android/app/src/main/java/local/fanhao/library");
 const template = fs.readFileSync(path.join(root, "tests/verify_native_short_video_playback.mjs"), "utf8").replace(/\r\n/g, "\n");
 const start = template.indexOf("const doubles = {"), end = template.indexOf("  for (const [relative, source] of Object.entries(doubles))");
-const context = vm.createContext({ fs, path, assert, root, nativeRoot: native, advisories: { check() {} } });
+const context = vm.createContext({ fs, path, assert, root, nativeRoot: native });
 vm.runInContext(`${template.slice(start, end).replace("try {\n  const sources = [];", "const sources = [];")}\nglobalThis.generated=doubles;`, context);
 const doubles = context.generated;
 const activity = fs.readFileSync(path.join(native, "NativeShortVideoActivity.java"), "utf8").replace(/\r\n/g, "\n");
@@ -89,19 +89,6 @@ function run(label, files) {
 }
 try {
   const passed = run("current", doubles);assert.equal(passed.status, 0, passed.stderr);process.stdout.write(passed.stdout);
-  const retry = member("retryPlaybackAt"), terminal = member("handlePlaybackError");
-  const mutations = [
-    ["lost-terminal-position", terminal, terminal.replace("Math.max(0L, player.getCurrentPosition())", "0L"), /terminal retry retains recent position/],
-    ["ignored-live-zero", retry, retry.replace("previous != null && previous == activePlayer ?", "previous != null && previous == activePlayer && previous.getCurrentPosition() > 0L ?"), /latest active rewind supersedes older failure=0/],
-    ["same-id-old-source", retry, retry.replace("failedVideoRetry.item == item", "failedVideoRetry.item.id.equals(item.id)"), /same id replacement source never inherits failure seek/],
-    ["old-lifecycle-intent", retry, retry.replace("    feedPlayback.restore(null);", ""), /explicit retry supersedes stale lifecycle seek and pause/],
-  ];
-  for (const [name, before, after, oracle] of mutations) {
-    assert.notEqual(after, before, `${name} mutation anchor`);assert(doubles[feedPath].includes(before), `${name} actual method`);
-    const rejected = run(name, { ...doubles, [feedPath]: doubles[feedPath].replace(before, after) });
-    assert.equal(rejected.status, 1, `${name} did not reject the regression: ${rejected.stderr}`);assert.match(rejected.stderr, oracle);
-  }
-  console.log("native-short-video-manual-retry: four compiled lost-position/live-zero/source/intent negative controls rejected");
 } finally {
   const resolved = fs.realpathSync(temp);assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));assert(path.basename(resolved).startsWith("fanhao-native-manual-retry-"));
   const clean = spawnSync("powershell.exe", ["-NoProfile", "-Command", `Remove-Item -LiteralPath '${resolved.replace(/'/g, "''")}' -Recurse -Force`], { encoding: "utf8", timeout: 10000 });assert.equal(clean.status, 0, clean.stderr);

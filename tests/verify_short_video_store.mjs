@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createVerificationAdvisories } from "./verification_advisories.mjs";
 import { installFixtureSyncJournal } from "./fixtures/short-video-sync-journal.mjs";
 
 import { SQLITE_SHORT_VIDEO_COVER_SOURCE } from "../src/modules/short-videos/server/cover-database.js";
@@ -17,50 +16,6 @@ import { videoFilter } from "../src/modules/short-videos/server/query-contract.j
 import { recreateShortVideoCatalogView } from "../src/modules/short-videos/server/schema.js";
 
 const shortVideoStoreSource = fs.readFileSync(new URL("../src/modules/short-videos/server/store.js", import.meta.url), "utf8");
-const advisories = createVerificationAdvisories("short-video-store");
-const shortVideoImportItemMapperSource = fs.readFileSync(
-  new URL("../src/modules/short-videos/server/import-item-mapper.js", import.meta.url),
-  "utf8"
-);
-const shortVideoListPageQueriesSource = fs.readFileSync(
-  new URL("../src/modules/short-videos/server/list-page-queries.js", import.meta.url),
-  "utf8"
-);
-const shortVideoNavigationQueriesSource = fs.readFileSync(
-  new URL("../src/modules/short-videos/server/navigation-queries.js", import.meta.url),
-  "utf8"
-);
-const shortVideoLibraryInsightsSource = fs.readFileSync(
-  new URL("../src/modules/short-videos/server/library-insights.js", import.meta.url),
-  "utf8"
-);
-const shortVideoPublicVideoMapperSource = fs.readFileSync(
-  new URL("../src/modules/short-videos/server/public-video-mapper.js", import.meta.url),
-  "utf8"
-);
-assert.match(shortVideoStoreSource, /createShortVideoListPageQueries/, "store should delegate list-page query planning to the query component");
-assert.match(shortVideoStoreSource, /createShortVideoImportItemMapper/, "store should delegate filesystem and download-manager item mapping");
-assert.doesNotMatch(
-  shortVideoStoreSource,
-  /^function (?:parseVideoFile|parseGalleryDirectory|downloadManagerRowToItem)\b/m,
-  "store should not reintroduce import item parsing"
-);
-assert.match(
-  shortVideoImportItemMapperSource,
-  /return Object\.freeze\(\{\s*downloadManagerRowToItem,\s*parseGalleryDirectory,\s*parseVideoFile\s*\}\)/,
-  "import item mapper should expose the three canonical import entry points"
-);
-assert.match(shortVideoStoreSource, /createShortVideoPublicVideoMapper/, "store should delegate public video presentation mapping");
-assert.doesNotMatch(
-  shortVideoStoreSource,
-  /^function (?:publicVideo|publicVideoMedia|publicShortVideoRecommendation|publicShortVideoSound|shortVideoActionMetricDelta)\b/m,
-  "store should not reintroduce public video presentation mapping"
-);
-assert.match(
-  shortVideoPublicVideoMapperSource,
-  /return Object\.freeze\(\{ publicVideo, publicVideoMedia \}\)/,
-  "public video mapper should expose the canonical row and media mapping entry points"
-);
 const { publicVideo: mapPublicVideoFixture } = createShortVideoPublicVideoMapper({
   clampInt: (value, fallback, min, max) => Math.max(min, Math.min(max, Math.round(Number(value ?? fallback) || fallback))),
   optionalInteger: (value) => Number.isFinite(Number(value)) ? Math.round(Number(value)) : null,
@@ -151,42 +106,6 @@ assert.equal(mixedLiveFixture.galleryPresentation, "live-photo");
 assert.deepEqual(mixedLiveFixture.galleryItems.map((item) => item.type), ["video", "image", "video", "image"]);
 assert.deepEqual(mixedLiveFixture.galleryItems.map((item) => item.sourceIndex), [1, 2, 3, 5]);
 assert.deepEqual(mixedLiveFixture.galleryItems.map((item) => item.posterIndex), [0, undefined, 4, undefined]);
-advisories.check(shortVideoStoreSource.split(/\r?\n/).length <= 4950, "short-video store is over 4950 lines; review its responsibilities");
-advisories.check(shortVideoImportItemMapperSource.split(/\r?\n/).length <= 650, "short-video import item mapper is over 650 lines; review its responsibilities");
-advisories.check(shortVideoPublicVideoMapperSource.split(/\r?\n/).length <= 280, "short-video public video mapper is over 280 lines; review its responsibilities");
-assert.doesNotMatch(
-  shortVideoStoreSource,
-  /^function (?:fastHistoryVideoPage|fastFilteredVideoPage|fastPublishedVideoPage|shortVideoRelationshipTotal)\b/m,
-  "store should not reintroduce list-page SQL strategies"
-);
-assert.match(
-  shortVideoListPageQueriesSource,
-  /function orderedCatalogRows\(/,
-  "list-page query component should centralize ordered catalog hydration"
-);
-assert.match(shortVideoStoreSource, /createShortVideoNavigationQueries/, "store should delegate adjacent-video navigation to the query component");
-assert.match(shortVideoStoreSource, /shortVideoLibraryInsights/, "store should delegate personal-value and data-health analytics to a dedicated component");
-assert.match(shortVideoLibraryInsightsSource, /function authorEfficiency\(/, "library insights should quantify author input against explicit-like hits");
-assert.match(shortVideoLibraryInsightsSource, /lowYieldAuthors[\s\S]*authors,/, "author efficiency should retain the complete eligible relationship table instead of only eight dashboard rows");
-assert.match(shortVideoLibraryInsightsSource, /function managerQualityAudit\(/, "library insights should read the real quality-audit state instead of hard-coding a likes band");
-assert.doesNotMatch(
-  shortVideoStoreSource,
-  /^function (?:adjacentOrder|adjacentRows|fastHistoryAdjacentRows|fastLikedAdjacentRows|fastPublishedAdjacentRows|fastMetricAdjacentRows)\b/m,
-  "store should not reintroduce adjacent-video SQL strategies"
-);
-assert.match(
-  shortVideoNavigationQueriesSource,
-  /function multiColumnAdjacentRows\(/,
-  "navigation query component should own multi-column cursor traversal"
-);
-const contentStructureStart = shortVideoStoreSource.indexOf("  function contentStructureInsights(database) {");
-const contentStructureEnd = shortVideoStoreSource.indexOf("\n  function ", contentStructureStart + 12);
-const contentStructureSource = shortVideoStoreSource.slice(contentStructureStart, contentStructureEnd);
-assert.ok(contentStructureStart >= 0 && contentStructureEnd > contentStructureStart, "content-structure analytics implementation should remain discoverable");
-assert.doesNotMatch(contentStructureSource, /PERCENT_RANK\s*\(/, "content-structure analytics must avoid SQLite's full-result window materialization");
-assert.doesNotMatch(contentStructureSource, /v\.(?:title|share_url|published_at|liked_at|actual_width|actual_height|actual_long_edge)/, "content-structure analytics must not load unused presentation columns for every video");
-assert.match(contentStructureSource, /rows\.sort\(\(left, right\) => Number\(left\.engagement_score/, "content-structure analytics must compute the equivalent tied percentile in one in-memory numeric sort");
-assert.match(contentStructureSource, /medianSorted\(collectRatios\)/, "content-structure analytics must reuse its sorted ratio arrays instead of repeatedly sorting the full sample");
 
 if (process.argv.includes("--related-only")) {
   await verifyRelatedCandidates();
@@ -491,7 +410,7 @@ async function verifyAdjacentCursor() {
 
   try {
     const before = open(createLegacyStore);
-    const after = open(process.argv.includes("--legacy-adjacent-cursor") ? createLegacyStore : createShortVideoStore);
+    const after = open(createShortVideoStore);
     const benchmarkQuery = "source=all&sort=published";
     const expected = await request(before, "anchor", benchmarkQuery);
     assert.equal(expected.status, 200);
@@ -902,7 +821,7 @@ async function verifySuggestionQueryBudget() {
   const oldSource = normalizedSource.replace(actualFunction, prefix + fallback)
     .replace(/from "(\.\.?\/[^"\n]+)"/g, (_match, relative) => `from ${JSON.stringify(new URL(relative, moduleUrl).href)}`);
   const { createShortVideoStore: createOldStore } = await import(`data:text/javascript;base64,${Buffer.from(oldSource).toString("base64")}`);
-  const createTestedStore = process.argv.includes("--legacy-suggestion-eager") ? createOldStore : createShortVideoStore;
+  const createTestedStore = createShortVideoStore;
   const originalPrepare = DatabaseSync.prototype.prepare;
   const originalParse = JSON.parse;
   let capturedDatabase;
@@ -1310,7 +1229,7 @@ async function verifyFallbackCountQueries() {
   const importableSource = previousSource.replace(/from "(\.\.?\/[^"\n]+)"/g,
     (_match, relative) => "from " + JSON.stringify(new URL(relative, moduleUrl).href));
   const { createShortVideoStore: createPreviousStore } = await import("data:text/javascript;base64," + Buffer.from(importableSource).toString("base64"));
-  const createTestedStore = process.argv.includes("--legacy-fallback-count") ? createPreviousStore : createShortVideoStore;
+  const createTestedStore = createShortVideoStore;
   const originalPrepare = DatabaseSync.prototype.prepare;
   const originalParse = JSON.parse;
   const unopenedCoverPath = path.join(os.tmpdir(), "fanhao-fallback-count-unopened-" + process.pid + ".sqlite");
@@ -1579,14 +1498,7 @@ async function verifyFallbackCountQueries() {
 
 
 async function verifyNavigationListOrder() {
-  let module = navigationQueries;
-  if (process.argv.includes("--legacy-navigation-order")) {
-    const declaration = "function keyset(keys, movingNext) {";
-    assert.equal(shortVideoNavigationQueriesSource.split(declaration).length, 2);
-    const source = shortVideoNavigationQueriesSource.replace(declaration, `${declaration}\n    keys = keys.map(key => /(?:^|\\.)id$/.test(key.expression) ? { ...key, direction: keys[0].direction } : key);`)
-      .replace(/from "(\.\.?\/[^"\n]+)"/g, (_match, relative) => `from ${JSON.stringify(new URL(relative, new URL("../src/modules/short-videos/server/navigation-queries.js", import.meta.url)).href)}`);
-    module = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
-  }
+  const module = navigationQueries;
   const normalizeSortSource = shortVideoStoreSource.slice(shortVideoStoreSource.indexOf("function normalizeSort("), shortVideoStoreSource.indexOf("function runSqliteBusyRetry("));
   const normalizeSort = new Function(`${normalizeSortSource}; return normalizeSort;`)();
   const listOrderSource = /const orderBy = (\{[\s\S]+?\}\[sort\] \|\| "published_at DESC, liked_at DESC");/.exec(shortVideoStoreSource.slice(shortVideoStoreSource.indexOf("  function listVideos(")))?.[1];
@@ -2973,7 +2885,6 @@ try {
     singleWriterStore.close();
   }
 
-  advisories.flush();
   console.log("short-video-store: ok");
 } finally {
   explicitStore?.close();

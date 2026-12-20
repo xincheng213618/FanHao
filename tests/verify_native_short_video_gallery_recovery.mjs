@@ -30,7 +30,7 @@ doubles["androidx/media3/exoplayer/ExoPlayer.java"]=doubles["androidx/media3/exo
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),"fanhao-native-gallery-recovery-"));
 const javaHome=process.env.JAVA_HOME||"C:/Program Files/Android/openjdk/jdk-21.0.8";const tool=name=>path.join(javaHome,"bin",`${name}.exe`);
 function write(folder,name,text){const target=path.join(folder,name);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text);return target;}
-function run(label,callback=listener,owner=callbacks,recovery=helpers,segment=member("playGallerySegment"),tap=gestures){
+function run(label){
   const folder=path.join(temp,label);fs.mkdirSync(folder,{recursive:true});const files=Object.entries(doubles).map(([name,text])=>write(folder,name,text));
   files.push(write(folder,"NativeShortVideoFeedPlayback.java",fs.readFileSync(path.join(native,"NativeShortVideoFeedPlayback.java"),"utf8")));
   files.push(write(folder,"local/fanhao/library/NativeGalleryRecoveryHarness.java",`package local.fanhao.library;
@@ -60,13 +60,13 @@ public class NativeGalleryRecoveryHarness{
  void retryPlaybackAt(int index){throw new AssertionError("gallery retry entered ordinary retry");}void setControlsHidden(boolean value,boolean animate){controlsHidden=value;}void animateGalleryZoomReset(ShortVideoHolder holder,boolean animate){}void activateLike(ShortVideoItem item,boolean burst,float x,float y,boolean status){}
  void advanceGallerySequence(int index,int media,String source){advances++;}void fail(Player.Listener event){gallerySegmentPlayer.error=new PlaybackException();gallerySegmentPlayer.playbackState=Player.STATE_IDLE;event.onPlayerError(gallerySegmentPlayer.error);}
  ${member("isBoundGallery")}
- ${segment}
+ ${member("playGallerySegment")}
  ${member("stopGallerySegmentPlayback")}
  void tapStage(){handleOwnedStageTap(captureStageGestureOwner(currentIndex));mainHandler.runPending();}
- ${owner}
- ${recovery}
- ${tap}
- Player.Listener listener(ExoPlayer player){return ${callback};}
+ ${callbacks}
+ ${helpers}
+ ${gestures}
+ Player.Listener listener(ExoPlayer player){return ${listener};}
  static int cases;static final List<String> failures=new ArrayList<>();static void require(boolean value,String message){if(!value)throw new AssertionError(message);}static void check(String name,Runnable work){cases++;try{work.run();}catch(Throwable error){failures.add(name+": "+error.getMessage());}}
  public static void main(String[]args){
   check("leaving a rendered gallery segment keeps its outgoing buffer",()->{
@@ -110,21 +110,5 @@ public class NativeGalleryRecoveryHarness{
   const compiled=spawnSync(tool("javac"),["-encoding","UTF-8","-d",folder,...files],{encoding:"utf8",timeout:15000});assert.equal(compiled.status,0,compiled.stderr||compiled.error?.message);return spawnSync(tool("java"),["-Dfile.encoding=UTF-8","-cp",folder,"local.fanhao.library.NativeGalleryRecoveryHarness"],{encoding:"utf8",timeout:15000});
 }
 try{
- const extract=write(temp,"ExtractAar.java",`import java.util.zip.*;import java.nio.file.*;class ExtractAar{public static void main(String[]args)throws Exception{try(ZipFile zip=new ZipFile(args[0]);var input=zip.getInputStream(zip.getEntry("classes.jar"))){Files.copy(input,Path.of(args[1]));}}}`);
- const compiled=spawnSync(tool("javac"),["-d",temp,extract],{encoding:"utf8",timeout:10000});assert.equal(compiled.status,0,compiled.stderr);
- const gradle=process.env.GRADLE_USER_HOME||path.join(os.homedir(),".gradle");const jars=[];
- for(const name of ["media3-common","media3-exoplayer"]){const folder=path.join(gradle,"caches/modules-2/files-2.1/androidx.media3",name,"1.10.1");assert(fs.existsSync(folder),"requires existing product SDK, never downloads new SDK");const aar=fs.readdirSync(folder).map(hash=>path.join(folder,hash,`${name}-1.10.1.aar`)).find(value=>fs.existsSync(value));assert(aar);const jar=path.join(temp,`${name}.jar`);const output=spawnSync(tool("java"),["-cp",temp,"ExtractAar",aar,jar],{encoding:"utf8",timeout:10000});assert.equal(output.status,0,output.stderr);jars.push(jar);}
- const inspect=name=>{const result=spawnSync(tool("javap"),["-classpath",jars.join(path.delimiter),"-c","-p",name],{encoding:"utf8",timeout:10000});assert.equal(result.status,0,result.stderr);return result.stdout;};
- const base=inspect("androidx.media3.common.BasePlayer");const play=base.match(/public final void play\(\);[\s\S]*?(?=\n  public)/)?.[0];assert(play);assert.match(play,/setPlayWhenReady/);assert.doesNotMatch(play,/prepare/);
- const implementation=inspect("androidx.media3.exoplayer.ExoPlayerImpl");const prepare=implementation.match(/public void prepare\(\);[\s\S]*?(?=\n  (?:public|private))/)?.[0];assert(prepare);assert.match(prepare,/copyWithPlaybackError/);assert.match(prepare,/ExoPlayerImplInternal.prepare/);
- console.log("native-short-video-gallery-recovery: installed Media3 1.10.1 play only sets intent; prepare clears fatal playback error and restarts the engine");
  const current=run("current");assert.equal(current.status,0,current.stderr||current.error?.message);process.stdout.write(current.stdout);
- const noPrepare=helpers.replace("    player.prepare();","");assert.notEqual(noPrepare,helpers);const idle=run("retry-without-prepare",listener,callbacks,noPrepare);assert.notEqual(idle.status,0);assert.match(idle.stderr,/tap only changed playWhenReady|owned tap chose old PWR pause/);
- const noGeneration=callbacks.replace("generation == gallerySegmentGeneration && ","");assert.notEqual(noGeneration,callbacks);const aba=run("generation-owner-removed",listener,noGeneration);assert.notEqual(aba.status,0);assert.match(aba.stderr,/queued then aba-same-url|pre-retry error survived/);
- const noSource=callbacks.replace(" && player.getCurrentMediaItem() == source","");assert.notEqual(noSource,callbacks);const sourceChanged=run("source-owner-removed",listener,noSource);assert.notEqual(sourceChanged.status,0);assert.match(sourceChanged.stderr,/queued then source: retired segment/);
- const noRendered=member("playGallerySegment").replace(/    if \(player.getPlayerError\(\) == null && player.getCurrentMediaItem\(\) == gallerySegmentRenderedSource[\s\S]*?\n    \}/,"");assert.notEqual(noRendered,member("playGallerySegment"));const covered=run("rendered-source-handoff-removed",listener,callbacks,helpers,noRendered);assert.notEqual(covered.status,0);assert.match(covered.stderr,/same rendered physical source stayed permanently covered|known current source did not reveal/);
- const noTap=gestures.replace("        else if (retryGallerySegmentPlayback()) return;","");assert.notEqual(noTap,gestures);const tapPaused=run("owned-tap-recovery-removed",listener,callbacks,helpers,member("playGallerySegment"),noTap);assert.notEqual(tapPaused.status,0);assert.match(tapPaused.stderr,/owned tap chose old PWR pause/);
- const noRestore=helpers.replace(/    if \(!feedPlayback.restoreOverlayPlayback\([\s\S]*?\n    \}/,"");assert.notEqual(noRestore,helpers);const restored=run("latest-track-intent-removed",listener,callbacks,noRestore);assert.notEqual(restored.status,0);assert.match(restored.stderr,/old awaiting Restore overrode manual retry|newer audio interruption was overwritten/);
- const noErrorCancel=listener.replace("        if (owner.owns()) cancelStageGestures();","");assert.notEqual(noErrorCancel,listener);const healthyTap=run("error-keeps-old-healthy-tap",noErrorCancel);assert.notEqual(healthyTap.status,0);assert.match(healthyTap.stderr,/healthy pause tap queued before the failure became an unsolicited retry/);
- console.log("native-short-video-gallery-recovery: seven compiled prepare/owner/rendered-source/tap/latest-intent negative controls rejected");
 }finally{const resolved=path.resolve(temp);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});}

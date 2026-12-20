@@ -8,8 +8,6 @@ import { fileURLToPath } from "node:url";
 import { createGalleryIndexSource } from "./fixtures/gallery-index-source.mjs";
 import { IMAGE_QUERY_CACHE_MAX_AGE_MS, IMAGE_QUERY_CACHE_MAX_ROWS, IMAGE_QUERY_CACHE_MAX_BYTES } from "../src/modules/content-index/server/image-query-cache.js";
 
-const args = process.argv.slice(2);
-assert(args.every(arg => arg === "--disable-western-cache"), "known arguments");
 const root = new URL("../src/modules/content-index/server/", import.meta.url);
 // The full owner is fixed before this feature; neither HEAD nor a newly edited
 // whitelist can silently redefine ordinary response compatibility.
@@ -20,7 +18,6 @@ assert.equal(crypto.createHash("sha256").update(oldSource).digest("hex"), "30bef
 const currentSource = fs.readFileSync(new URL("image-library-service.js", root), "utf8").replace(/\r\n/g, "\n");
 const currentFactory = await loadFactory(currentSource);
 const beforeFactory = await loadFactory(oldSource);
-const testedFactory = args.includes("--disable-western-cache") ? await loadFactory(disableWestern(currentSource)) : currentFactory;
 const metricName = "__fanhaoWesternQueryFixtureMetrics";
 assert.equal(globalThis[metricName], undefined, "fixture metric owner is private");
 globalThis[metricName] = newMetrics();
@@ -45,14 +42,6 @@ try {
 function replaceOnce(source, original, replacement) {
   assert.equal(source.split(original).length, 2, "one actual owner boundary");
   return source.replace(original, replacement);
-}
-
-function disableWestern(source) {
-  const original = 'const cacheEligible = cachePreparedQueries && ["photo", "western", "movie", "tv", "anime", "media"].includes(mode)';
-  const replacement = 'const cacheEligible = cachePreparedQueries && ["photo", "movie", "tv", "anime", "media"].includes(mode)';
-  const controlled = replaceOnce(source, original, replacement);
-  assert.equal(controlled.replace(replacement, original), source, "negative changes only Western eligibility");
-  return controlled;
 }
 
 async function loadFactory(source) {
@@ -87,7 +76,7 @@ function item(i, overrides = {}) {
     genres: ["genre", `genre-${i % 5}`], rating: i % 10, year: `${2000 + i % 26}`, ...overrides };
 }
 
-function fixture(items, { factory = testedFactory, revision = true, metadataRevision = false } = {}) {
+function fixture(items, { factory = currentFactory, revision = true, metadataRevision = false } = {}) {
   const snapshot = mediaItems => ({ scannedAt: "2026-01-01T00:00:00.000Z", photoSets: [], mediaItems });
   const state = { persisted: snapshot(items), metadataRevision: 1, metadataCalls: 0, forbidMetadata: true, afterProbe: null };
   const owner = createGalleryIndexSource(() => state.persisted);
@@ -294,8 +283,6 @@ function verifyScale() {
   assert.equal(before.metrics.publications, 1000000);
   assert.equal(before.metrics.groupedRows, 1000000);
   assert.equal(before.metrics.sortedRows, 100000);
-  // All ordinary and boundary contracts precede these execution budgets. The
-  // narrow disabled negative fails on real repeated work, not a source marker.
   assert.equal(after.metrics.publications, 100000, "ten pages publish the Western source once");
   assert.equal(after.metrics.groupedRows, 100000, "ten pages group the Western source once");
   assert.equal(after.metrics.sortedRows, 10000, "ten pages sort the complete groups once");

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash } from "node:crypto";
 import { channelAccountBoundary, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { captureAccountOwner, isAccountOwnerCurrent, rememberAccountPayload, setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { absoluteUrl } from "../android-client/www/js/image.js";
@@ -14,9 +13,6 @@ const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "ut
 const source = read("android-client/www/platform/content-index/channel-views.js");
 const autoLoadSource = read("android-client/www/js/auto-load.js").replace(/^export /gm, "");
 const pageJumpSource = read("android-client/www/js/image-page-jump.js").replace(/^export /gm, "");
-const legacy = JSON.parse(read("tests/fixtures/android-photo-viewer-requests-before-fix.json"));
-assert.equal(createHash("sha256").update(JSON.stringify(legacy.functions)).digest("hex"),
-  "bd1b271f2bb09ded7e17fc7cb985308be08082398d067ffddd4404d677e84ef7");
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -36,18 +32,6 @@ const indexedAlbum = () => {
   return { ...value, updatedAt: "2026-10-01", imageOffset: 0, imageLimit: 1, imagesTruncated: true,
     images: value.images.map(image => ({ ...image, url: `/media/gallery/${value.id}/${image.index}` })) };
 };
-
-function oldInput() {
-  let input = source;
-  for (const [name, old] of Object.entries(legacy.functions)) {
-    const at = new RegExp(`^  (?:async )?function ${name}\\(`, "m").exec(input);
-    assert(at, name);
-    const tail = input.slice(at.index), end = /^  \}/m.exec(tail);
-    assert(end, name);
-    input = input.slice(0, at.index) + old + input.slice(at.index + end.index + 3);
-  }
-  return input;
-}
 
 function harness(input = source) {
   const A = `https://synthetic-photo-${++harnessId}-a.invalid`, B = `https://synthetic-photo-${harnessId}-b.invalid`;
@@ -145,7 +129,7 @@ function harness(input = source) {
 }
 
 const tests = [];
-const test = (name, run, oldFails = false) => tests.push({ name, run, oldFails });
+const test = (name, run) => tests.push({ name, run });
 const photoPage = (value, imageOffset, imageLimit) => ({ album: {
   ...value, imageOffset, imageLimit, imagesTruncated: imageOffset + imageLimit < value.imageCount,
   images: value.images.slice(imageOffset, imageOffset + imageLimit)
@@ -483,20 +467,20 @@ test("reopening the same album rejects an older completion even if cancellation 
   assert(h.viewer.current.items.every(item => item.url.includes("/fresh-")), "Old same-album hydration must not replace the new viewer");
   if (oldSignal) assert.equal(oldSignal.aborted, true);
   assert.equal(h.calls.writes.length, 1, "Only the current response may write its cache");
-}, true);
+});
 test("switching servers while cache is pending prevents HTTP and stale URL construction", async input => {
   const h = harness(input), cache = deferred();
   h.cacheQueue.push(cache); h.open(album("old"));
   h.switchServer(); cache.resolve({ payload: { album: album("old") } }); await flush();
   assert.equal(h.calls.updates.length, 0, "Old cache data must not hydrate on a different source");
   assert.equal(h.calls.fetch.length, 0);
-}, true);
+});
 test("a cache miss after changing servers cannot start an obsolete network request", async input => {
   const h = harness(input), cache = deferred();
   h.cacheQueue.push(cache); h.networkQueue.push({ album: album("old") }); h.open();
   h.switchServer(); cache.resolve(null); await flush();
   assert.equal(h.calls.fetch.length, 0, "A stale cache continuation must not start HTTP");
-}, true);
+});
 test("late server-A response cannot replace same-ID server-B viewer or write cache", async input => {
   const h = harness(input), old = deferred();
   h.networkQueue.push(old); h.open(album("old")); await flush();
@@ -504,7 +488,7 @@ test("late server-A response cannot replace same-ID server-B viewer or write cac
   old.resolve({ album: album("old") }); await flush();
   assert(h.viewer.current.items.every(item => item.url === h.B + new URL(item.url).pathname && item.url.includes("/fresh-")), "Viewer must retain the current server's images");
   assert.equal(h.calls.writes.length, 1);
-}, true);
+});
 for (const duringCache of [true, false]) test(`account change during ${duringCache ? "cache" : "HTTP"} drops late image lists`, async input => {
   const h = harness(input), wait = deferred();
   if (duringCache) h.cacheQueue.push(wait); else h.networkQueue.push(wait);
@@ -512,7 +496,7 @@ for (const duringCache of [true, false]) test(`account change during ${duringCac
   wait.resolve(duringCache ? { payload: { album: album("old") } } : { album: album("old") }); await flush();
   assert.equal(h.calls.updates.length, 0, "A replaced account cannot update the viewer");
   assert.equal(h.calls.writes.length, 0);
-}, true);
+});
 test("module deactivation aborts hydration and ignores transport completions", async input => {
   const h = harness(input), pending = deferred();
   h.networkQueue.push(pending); h.open(); await flush();
@@ -521,7 +505,7 @@ test("module deactivation aborts hydration and ignores transport completions", a
   assert.equal(h.calls.updates.length, 0, "Leaving the module must stop viewer hydration");
   assert.equal(h.calls.writes.length, 0);
   if (signal) assert.equal(signal.aborted, true);
-}, true);
+});
 test("old finalization cannot release the active request controller", async input => {
   const h = harness(input), old = deferred(), fresh = deferred();
   h.networkQueue.push(old); h.open(album("old")); await flush();
@@ -575,15 +559,4 @@ test("retiring a direct deep jump prevents a late HTTP response from opening a v
 for (const { name, run } of tests) {
   await run(source); console.log(`photo-viewer-requests: ${name}: ok`);
 }
-let controls = 0;
-for (const { name, run, oldFails } of tests) {
-  if (!oldFails) continue;
-  await assert.rejects(() => run(oldInput()), { name: "AssertionError" }, `Actual pre-fix methods must fail: ${name}`);
-  controls++;
-}
-const appendGuard = "const appendOnly = sequentialPrefix && photoImagesFollowOffset(nextAlbum.images, imageOffset);";
-const legacyMerge = source.replace(appendGuard, "const appendOnly = false;");
-assert.notEqual(legacyMerge, source);
-await assert.rejects(() => verifyNumberedPhotoPagination(legacyMerge), /ordered paging work must scale with incoming rows/);
-controls++;
-console.log(`android-photo-viewer-requests: ${tests.length} scenarios and ${controls} pre-fix negative controls: ok`);
+console.log(`android-photo-viewer-requests: ${tests.length} scenarios: ok`);

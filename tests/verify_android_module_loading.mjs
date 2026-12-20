@@ -10,8 +10,6 @@ import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 // Actual complete production loader, native ESM imports and private file URLs.
 // Synthetic modules use top-level await gates, not sleeps or replaced import().
 // This proves overlap and order; it does not measure WebView startup latency.
-const args = process.argv.slice(2);
-assert(args.every(value => value === "--legacy-serial-import"), "known arguments");
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const ownerPath = "android-client/www/js/android-module-registry.js";
 const beforeSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13812feb92405:${ownerPath}`], {
@@ -20,11 +18,6 @@ const beforeSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13
 assert.equal(createHash("sha256").update(beforeSource).digest("hex"),
   "01dc256cbd23901cc40405c2139af629cd804c53e1216a77e77708a6ade5446e", "fixed complete pre-feature owner");
 const currentSource = fs.readFileSync(path.join(repository, ownerPath), "utf8").replaceAll("\r\n", "\n");
-const serialAnchor = "const MODULE_IMPORT_BATCH_SIZE = 7;";
-assert.equal(currentSource.split(serialAnchor).length, 2, "one bounded-import mechanism");
-const serialSource = currentSource.replace(serialAnchor, "const MODULE_IMPORT_BATCH_SIZE = 1;");
-assert.equal(serialSource.replace("const MODULE_IMPORT_BATCH_SIZE = 1;", serialAnchor), currentSource,
-  "negative control only restores serial import/creation batches");
 const temporary = createVerifiedTempDir("fanhao-android-module-loading-");
 const controlKey = "__fanhaoAndroidModuleLoadingFixture";
 assert.equal(globalThis[controlKey], undefined, "private fixture control owner");
@@ -37,8 +30,7 @@ let sequence = 0, comparisons = 0;
 
 try {
   const before = await importOwner(beforeSource, "before");
-  const current = await importOwner(currentSource, "current");
-  const selected = args.includes("--legacy-serial-import") ? await importOwner(serialSource, "selected") : current;
+  const selected = await importOwner(currentSource, "current");
   verifyCatalogs(before, selected);
   await compareScenario(before, selected, "registry", registrySpecs(), async run => {
     const registry = await run.load();
@@ -216,7 +208,7 @@ async function scenario(loader, name, specs, action) {
 
 async function compareScenario(before, selected, name, specs, action) {
   const expected = await scenario(before, name, specs, run => action(run, false));
-  const actual = await scenario(selected, name, specs, run => action(run, !args.includes("--legacy-serial-import")));
+  const actual = await scenario(selected, name, specs, run => action(run, true));
   assert.deepEqual(actual, expected, `${name}: complete observable old registry contract`);
   assert.equal(JSON.stringify(actual), JSON.stringify(expected), `${name}: observable field and callback order`);
   comparisons++;
@@ -320,9 +312,7 @@ async function verifyBlockedRejection(loader) {
   await scenario(loader, "blocked-rejection", [{ id: "first", factoryGate: true }, { id: "early-rejection", topError: "observed while factory awaits" }], async run => {
     const loading = run.load();
     await until(() => run.factories.length === 1, "first asynchronous factory starts");
-    // Serial imports intentionally cannot reach the later module while this
-    // factory is gated; their negative control fails the overlap gate below.
-    if (!args.includes("--legacy-serial-import")) await until(() => run.finished.includes(1), "later rejected module has actually evaluated");
+    await until(() => run.finished.includes(1), "later rejected module has actually evaluated");
     await nextTurn(); await nextTurn();
     assert.equal(run.errors.length, 0, "later import errors wait for the earlier asynchronous factory");
     assert.deepEqual(unhandled, [], "later rejected import is handled while the first factory is blocked");

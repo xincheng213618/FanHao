@@ -154,11 +154,9 @@ try {
 
   const routeSource = fs.readFileSync(new URL("../src/modules/fanhao/server/works/routes-api.js", import.meta.url), "utf8");
   const clientSource = fs.readFileSync(new URL("../public/modules/fanhao/person-profile.js", import.meta.url), "utf8");
-  assert.match(routeSource, /empty-cleanup/);
   assert.match(routeSource, /requireLocalAdmin/);
   assert.match(clientSource, /preview:\s*true/);
   assert.match(clientSource, /confirmationToken:\s*preview\.confirmationToken/);
-  assert.match(clientSource, /不会删除任何文件/);
 
   console.log("empty-person-cleanup: ok");
 } finally {

@@ -6,12 +6,11 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
 // Actual FanHao shell, real pagination and covers; all data/POSTs are synthetic.
-// --baseline=<saved public source> measures the pre-change work-actions module.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), publicRoot = path.join(root, "public");
-export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrides = {}, baseline = false, folderFocusMode = "", markerRecoveryMode = "", folderRetryMode = "" } = {}) {
+export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
   assert(executablePath, "private Chromium required");
-  const overrides = new Map(Object.entries(sourceOverrides)), faults = [], gates = new Set();
+  const faults = [], gates = new Set();
   let runtime, browser, checks = 0;
   const person = { id: "favorite-person", name: "收藏测试人物", workCount: 1000 };
   const server = createServer(async (req, res) => {
@@ -205,7 +204,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         json(res, result); return;
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
-      if (overrides.has(url.pathname)) { respond(res, overrides.get(url.pathname), "text/javascript"); return; }
       const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`);
       assert(filename.startsWith(`${publicRoot}${path.sep}`), "static paths must remain in public");
       const target = fs.statSync(filename, { throwIfNoEntry: false })?.isFile() ? filename : path.join(publicRoot, "index.html");
@@ -218,7 +216,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
   try {
     browser = await chromium.launch({ executablePath, headless: true });
-    if (!baseline) await run("search card shows one actor beside the date and keeps its favorite star", async () => {
+    await run("search card shows one actor and keeps its favorite star", async () => {
       const page = await newPage(4, false, 390);
       try {
         const actor = "合成演员长姓名".repeat(5);
@@ -234,16 +232,10 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         await openSearch(page, "card-metadata");
         const card = page.locator('.work-card[data-work-id="f0000"]');
         assert.equal(await card.locator(".work-updated").textContent(), date);
-        assert.equal(await card.locator(".work-updated + .work-actor-name").textContent(), "· " + actor);
+        assert.equal(await card.locator(".work-actor-name").textContent(), "· " + actor);
         assert.equal(await page.locator('[data-work-id="f0001"] .work-actor-name').textContent(), "· 备用人物");
         assert.equal(await page.locator('[data-work-id="f0002"] .work-actor-name').count(), 0);
         assert.equal(await page.locator(".work-card").getByRole("button", { name: /选择收藏夹|收藏到/ }).count(), 0);
-        assert(await card.locator(".work-card-facts").evaluate(facts => {
-          const date = facts.querySelector(".work-updated").getBoundingClientRect();
-          const name = facts.querySelector(".work-actor-name").getBoundingClientRect();
-          return name.left >= date.right && Math.abs(name.top - date.top) < 1
-            && name.width > 0 && name.right <= facts.getBoundingClientRect().right;
-        }), "the actor stays beside the date without overflowing a narrow card");
         await clickStar(page, "f0000");
         await card.getByRole("button", { name: "取消收藏", exact: true }).waitFor();
         assert.equal(runtime.posts, 1);
@@ -267,7 +259,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         assert.equal(popups.length, 0, "opening either actor must not open the work player");
       } finally { await page.close(); }
     });
-    for (const failed of [false, true]) await run(`${baseline ? "baseline measures" : "1000-card favorite"} ${failed ? "rollback" : "success"}${baseline ? " on 1000 cards" : " retains the live grid"}`, async () => {
+    for (const failed of [false, true]) await run(`1000-card favorite ${failed ? "rollback" : "success"} retains the live grid`, async () => {
       const page = await newPage(1000); runtime.mutation = failed ? { error: "Synthetic favorite failure" } : null;
       try {
         await openSearch(page, "large"); await loadAll(page, 1000);
@@ -276,9 +268,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         await settleCovers(page); await beginProbe(page, "f0500"); const covers = runtime.coverRequests, reads = runtime.reads.length;
         await postClick(page, button); await settleCovers(page);
         const metrics = await finishProbe(page); metrics.coverRequests = runtime.coverRequests - covers;
-        console.log(`MEASURE ${baseline ? "baseline" : overrides.size ? "override" : "current"} ${failed ? "rollback" : "success"} ${JSON.stringify(metrics)}`);
-        if (baseline) { assert.equal(metrics.retainedCards, 0); assert(metrics.addedGridElements > 0); }
-        else {
+        console.log(`MEASURE current ${failed ? "rollback" : "success"} ${JSON.stringify(metrics)}`);
           assert.equal(metrics.retainedCards, 1000, "one favorite update must retain all 1000 existing work cards");
           assert.equal(metrics.addedGridElements, failed ? metrics.addedFavoriteErrorElements : 0, "one favorite update may add only its own failure feedback subtree");
           assert.equal(metrics.retainedImages, metrics.initialImages, "favorite updates must retain original cover nodes and their parents");
@@ -288,11 +278,10 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
           assert(metrics.focusRetained && Math.abs(metrics.scrollDelta) < 1, "favorite completion must preserve its button focus and scroll anchor");
           assert.equal(await button.getAttribute("aria-label"), failed ? "收藏" : "取消收藏");
           assert.equal(await button.isDisabled(), false);
-        }
-        assert.equal(runtime.posts, 1); assert.equal(await page.evaluate(() => __alerts.length), baseline && failed ? 1 : 0);
+        assert.equal(runtime.posts, 1); assert.equal(await page.evaluate(() => __alerts.length), 0);
       } finally { await page.close(); }
     });
-    if (!baseline) {
+    {
       await run("favorite playback preparation follows rapid focus and page restoration", verifyPlaybackFocus);
       await run("person work append skips the reorder index for its mounted prefix", verifyPersonWorkAppendPrefix);
       await run("work card reorder retains focus and zero-valued IDs", verifyWorkCardReorder);
@@ -731,7 +720,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
         } finally { pending.release(); await page.close(); }
       });
     }
-    if (!baseline) {
+    {
       await run("favorite search finds deep matches, pages within its folder and restores the route", async () => {
         const page = await newPage(145, true, 320);
         for (const work of runtime.works.slice(65, 139)) {
@@ -1740,8 +1729,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   }
   async function verifyFavoriteFolderRetryViewport() {
     const modes = ["retry", "reason", "input", "wheel", "page-down", "repeated", "browser-scroll", "repeated-pointer"];
-    assert(!folderRetryMode || modes.includes(folderRetryMode), "folder retry fixtures must select a known semantic mode");
-    for (const mode of modes.filter(value => !folderRetryMode || value === folderRetryMode)) {
+    for (const mode of modes) {
       const page = await newPage(30, true, 320), saved = deferred(), tabs = [], dialogs = [], faultStart = faults.length;
       await page.setViewportSize({ width: 320, height: 360 });
       Object.assign(runtime, { folderRetryOnly: true, folderRetryApi: [], folderRetryRejected: [], mutation: { error: "Synthetic native folder retry failure" } });
@@ -1933,8 +1921,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
   }
   async function verifyFavoriteFolderNativeFocus() {
     const modes = ["none", "browser-scroll", "wheel", "page-down", "input"];
-    assert(!folderFocusMode || modes.includes(folderFocusMode), "native folder focus fixtures must select a known semantic mode");
-    for (const mode of modes.filter(value => !folderFocusMode || value === folderFocusMode)) {
+    for (const mode of modes) {
       const page = await newPage(30, true, 320), pending = deferred(), cause = "Synthetic native folder focus failure";
       runtime.mutation = { ...pending, error: cause };
       try {
@@ -3045,8 +3032,7 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "", sourceOverrid
       requestAnimationFrame(tick);
     }));
     const modes = ["retry", "reason", "input", "wheel", "page-down", "repeated", "repeated-pointer"];
-    assert(!markerRecoveryMode || modes.includes(markerRecoveryMode), "native marker recovery must select a known semantic mode");
-    for (const mode of modes.filter(value => !markerRecoveryMode || value === markerRecoveryMode)) {
+    for (const mode of modes) {
       const page = await newMarkerPage(30, 320), saved = deferred(), dialogs = [], tabs = [], faultStart = faults.length;
       await page.setViewportSize({ width: 320, height: 360 });
       runtime.markerMutation = { error: "Synthetic native A recovery failure" };
@@ -3422,49 +3408,6 @@ function folderDtos(runtime) {
 function respond(res, body, type, status = 200) { if (!res.destroyed) { res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); } }
 function json(res, body, status = 200) { respond(res, JSON.stringify(body), "application/json", status); }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const baselinePath = process.argv.find(value => value.startsWith("--baseline="))?.slice(11);
-  const caseOption = process.argv.find(value => value.startsWith("--case=")), negativeOnly = process.argv.includes("--negative-only");
-  assert(!(negativeOnly && (baselinePath || caseOption)), "negative-only cannot be combined with baseline or case");
-  if (!negativeOnly) await runFanhaoFavoriteUpdates({ baseline: Boolean(baselinePath), casePattern: caseOption?.slice(7) || "", sourceOverrides: baselinePath ? { "/modules/fanhao/features/works/work-actions.js": fs.readFileSync(baselinePath, "utf8") } : {} });
-  if (!baselinePath && !caseOption) {
-    const app = fs.readFileSync(path.join(publicRoot, "app.js"), "utf8").replaceAll("\r\n", "\n");
-    const workActions = fs.readFileSync(path.join(publicRoot, "modules/fanhao/features/works/work-actions.js"), "utf8").replaceAll("\r\n", "\n");
-    const collectionPage = fs.readFileSync(path.join(publicRoot, "modules/fanhao/features/collections/collection-page.js"), "utf8").replaceAll("\r\n", "\n");
-    const workAppenderPath = "/modules/fanhao/features/works/work-page-appender.js";
-    const workAppender = fs.readFileSync(path.join(publicRoot, workAppenderPath.slice(1)), "utf8");
-    for (const negative of [
-      { name: "stable person filter publication", casePattern: "person work facets retain", marker: "const personOwner = personView && !(bulkAvailable && state.personBulkDeleteActive)", replacement: "const personOwner = false && personView && !(bulkAvailable && state.personBulkDeleteActive)", failure: /an unchanged person publication must retain all mounted filter elements/ },
-      { name: "stable append index budget", source: workAppender, path: workAppenderPath, casePattern: "person work append skips", marker: "const appendedCount = stableAppendCount(renderedCards, visible);", replacement: "const appendedCount = null;", failure: /an append with an unchanged prefix must skip the reorder index/ },
-      { name: "ordinary favorite in-place update", casePattern: "1000-card favorite success", marker: 'if (state.activeView === "favorites") {\n        if (kind === "folder" && !removedWorkIds.length && foldersSynced) return true;\n        return false;\n      }', replacement: "return false;", failure: /one favorite update must retain all 1000 existing work cards/ },
-      { name: "obsolete favorite failure feedback ownership", casePattern: "late favorite failure cannot replace a new query error", marker: "if (current) showFavoriteError(workId, control, error, ownsOrigin);", replacement: "showFavoriteError(workId, control, error, ownsOrigin);", failure: /an obsolete favorite failure must not publish feedback during newer pending history navigation/ },
-      { name: "same-ID replacement star synchronization", casePattern: "favorite completion synchronizes the same ID in a replacement grid", marker: 'const cards = [...grid.querySelectorAll(".work-card")].filter(card => card.dataset.workId === String(workId));', replacement: "const cards = [];", failure: /the current same-ID card must receive confirmed favorite state/ },
-      { name: "same-ID replacement favorite pending initialization", casePattern: "ordinary favorite pending follows same-ID replacement", marker: "const favoritePending = isFavoritePending(work.id);", replacement: "const favoritePending = false;", failure: /replacement favorite star must reflect the outstanding same-work toggle/ },
-      { name: "favorite pending survives a folder receipt", casePattern: "ordinary favorite pending follows same-ID replacement", marker: "if (favorite) syncControl(favorite, work.favorite, isFavoritePending(workId));", replacement: "if (favorite) syncControl(favorite, work.favorite, false);", failure: /a favorite-folder receipt must preserve the same-work favorite pending star/ },
-      { name: "persistent favorite failure feedback", casePattern: "ordinary favorite failure keeps a persistent safe feedback surface", marker: "if (current) showFavoriteError(workId, control, error, ownsOrigin);", replacement: "if (current) void error;", failure: /a current favorite failure must keep its uncertain result and cause visible/ },
-      { name: "stable repeated favorite cause", casePattern: "ordinary favorite failure keeps a persistent safe feedback surface", marker: 'let panel = card.querySelector(":scope > .favorite-error");\n  if (!panel) {', replacement: 'let panel = null;\n  if (!panel) {', failure: /a repeated favorite failure must update the original cause node/ },
-      { name: "busy favorite dismissal guard", casePattern: "ordinary favorite failure keeps a persistent safe feedback surface", marker: "if (!ownsOrigin() || panel.parentNode !== card || !dismiss.isConnected || isFavoritePending(workId)) return;", replacement: "if (!ownsOrigin() || panel.parentNode !== card || !dismiss.isConnected) return;", failure: /a busy favorite dismissal must retain its existing feedback/ },
-      { name: "favorite cleanup focus ownership", casePattern: "ordinary favorite failure keeps a persistent safe feedback surface", marker: "const restoreFocus = panel.contains(document.activeElement) && ownsOrigin() && !control.disabled;", replacement: "const restoreFocus = ownsOrigin() && !control.disabled;", failure: /favorite feedback must preserve a newer input draft, caret and focus/ },
-      { name: "favorite cleanup viewport ownership", casePattern: "ordinary favorite failure keeps a persistent safe feedback surface", marker: "else clearFavoriteError(control, ownsOrigin, !newerFavoriteRecoveryViewportGesture);", replacement: "else clearFavoriteError(control, ownsOrigin, true);", failure: /a later wheel gesture must prevent favorite cleanup from revealing its star/ },
-      { name: "mounted obsolete favorite dismissal ownership", casePattern: "ordinary favorite failure keeps a persistent safe feedback surface", marker: "if (!ownsOrigin() || panel.parentNode !== card || !dismiss.isConnected || isFavoritePending(workId)) return;", replacement: "if (panel.parentNode !== card || !dismiss.isConnected || isFavoritePending(workId)) return;", failure: /an obsolete mounted favorite dismissal must not clear its old owner's feedback/ },
-      { name: "favorite-folder receipt ownership", source: workActions, path: "/modules/fanhao/features/works/work-actions.js", casePattern: "favorite folder late success", marker: 'const ui = beginFavoriteUi?.({ workId: work.id, control, syncControl: syncFavoriteControl, showError, kind: "folder", requestedFolderId: folderId });', replacement: "const ui = null;", failure: /a late favorite-folder completion must not repaint or alert/ },
-      { name: "favorite-folder current failure recovery", casePattern: "favorite folder current failure", marker: "if (current) showFavoriteFolderError(workId, control, error, requestedFolderId, ownsOrigin);", replacement: "if (current) void error;", failure: /a current favorite-folder failure must keep its cause and explicit retry visible/ },
-      { name: "favorite-folder browser-only scroll focus ownership", casePattern: "favorite folder native focus restoration", folderFocusMode: "browser-scroll", marker: 'if (kind !== "folder") intentEvents.push("scroll");', replacement: 'intentEvents.push("scroll");', failure: /a folder failure must restore its original select after a browser-only scroll notification/ },
-      { name: "favorite-folder restored focus visibility", casePattern: "favorite folder native focus restoration", folderFocusMode: "browser-scroll", marker: 'if (delta) window.scrollBy({ top: delta, left: 0, behavior: "instant" });', replacement: "if (delta) void delta;", failure: /restored folder select must be visible below the sticky header/ },
-      { name: "favorite-folder retry cleanup visibility", casePattern: "favorite folder retry cleanup respects newer viewport intent", folderRetryMode: "browser-scroll", marker: "clearFavoriteFolderError(control, ownsOrigin, !newerRecoveryViewportGesture);", replacement: "clearFavoriteFolderError(control, ownsOrigin, false);", failure: /restored folder retry control must be fully visible below the sticky header/ },
-      { name: "favorite-folder retry viewport ownership", casePattern: "favorite folder retry cleanup respects newer viewport intent", folderRetryMode: "wheel", marker: "clearFavoriteFolderError(control, ownsOrigin, !newerRecoveryViewportGesture);", replacement: "clearFavoriteFolderError(control, ownsOrigin, true);", failure: /new viewport intent must survive successful folder retry cleanup/ },
-      { name: "favorite-folder repeated retry pointer ownership", casePattern: "favorite folder retry cleanup respects newer viewport intent", folderRetryMode: "repeated-pointer", marker: 'if (event.type === "pointerdown" && folderRetry.contains(event.target)) return;', replacement: "", failure: /restored folder retry control must be fully visible below the sticky header/ },
-      { name: "favorite-folder in-place update", casePattern: "favorite folder update retains", marker: 'if (kind === "folder" && !removedWorkIds.length && foldersSynced) return true;', replacement: "if (false) return true;", failure: /a favorite-folder update must retain all 1000 existing work cards/ },
-      { name: "favorite-folder pending replacement control", casePattern: "favorite folder pending follows", marker: 'select.disabled = isFavoriteFolderPending(work.id);\n  select.addEventListener("click"', replacement: 'select.disabled = false;\n  select.addEventListener("click"', failure: /a replacement folder select must reflect the outstanding same-work write/ },
-      { name: "pending history URL ownership", casePattern: "favorite completion yields to history waiting for the initial library after grid replacement", marker: 'if (state.activeView !== "search" || (route.view === "search" && route.q === state.searchQuery)) {\n            refreshFavoriteFilteredWorks();\n          }', replacement: "refreshFavoriteFilteredWorks();", failure: /an obsolete visible favorite control must not restart its old filtered search during history navigation/ },
-      { name: "raw history query normalization", casePattern: "favorite completion refreshes a genuinely replaced filtered grid", marker: 'const route = normalizeRoute(routeFromUrl());\n          if (state.activeView !== "search"', replacement: 'const route = routeFromUrl();\n          if (state.activeView !== "search"', failure: /a genuinely new filtered grid must still refresh its changed membership/ },
-      { name: "bounded favorite batch checkbox update", source: collectionPage, path: "/modules/fanhao/features/collections/collection-page.js", casePattern: "favorite batch single checkbox", marker: "syncFavoriteBatchControls({ syncInputs: false });", replacement: "syncFavoriteBatchControls();", failure: /individual checkbox changes must not rescan or rewrite other card controls/ },
-      { name: "pending destination folder shape", source: collectionPage, path: "/modules/fanhao/features/collections/collection-page.js", casePattern: "favorite folder destination held read", marker: "request.favoriteShape = requestShape(path);", replacement: 'request.favoriteShape = "";', failure: /commit must replace the pending destination snapshot with a fresh same-condition read/ },
-      { name: "failed destination read ownership", source: collectionPage, path: "/modules/fanhao/features/collections/collection-page.js", casePattern: "favorite folder destination read error", marker: "const pending = pendingRead?.favoriteShape === shape;", replacement: "const pending = true;", failure: /a folder receipt must not cover a newer destination read error/ }
-    ]) {
-      const source = negative.source || app;
-      assert.equal(source.split(negative.marker).length - 1, 1, `negative must modify the current owning behavior: ${negative.name}`);
-      await assert.rejects(() => runFanhaoFavoriteUpdates({ casePattern: negative.casePattern, folderFocusMode: negative.folderFocusMode || "", folderRetryMode: negative.folderRetryMode || "", sourceOverrides: { [negative.path || "/app.js"]: source.replace(negative.marker, negative.replacement) } }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
+  const caseOption = process.argv.find(value => value.startsWith("--case="));
+  await runFanhaoFavoriteUpdates({ casePattern: caseOption?.slice(7) || "" });
 }

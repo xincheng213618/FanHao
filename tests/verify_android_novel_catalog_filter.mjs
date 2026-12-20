@@ -14,14 +14,8 @@ const BEFORE = "63c5fab243233e142cfd62c4eaf13812feb92405";
 const BEFORE_SHA256 = "9356d0922883f88b649420b7304648344c60f8c06de13d60d2882537cdda1cc1";
 const oldSource = execFileSync("git", ["show", `${BEFORE}:${OWNER}`], { cwd: ROOT, encoding: "utf8" }).replace(/\r\n/g, "\n");
 assert.equal(createHash("sha256").update(oldSource).digest("hex"), BEFORE_SHA256);
-let currentSource = readFileSync(new URL(OWNER, ROOT), "utf8").replace(/\r\n/g, "\n");
+const currentSource = readFileSync(new URL(OWNER, ROOT), "utf8").replace(/\r\n/g, "\n");
 const adapterSource = readFileSync(new URL("android-client/www/modules/novels/android-module.js", ROOT), "utf8");
-const legacy = process.argv.includes("--legacy-filter");
-if (legacy) {
-  const marker = "    function refresh() {\n      order.textContent";
-  assert.equal(currentSource.split(marker).length, 2, "narrow filter control must find one catalog refresh");
-  currentSource = currentSource.replace(marker, "    function refresh() {\n      preparedLocal = null;\n      order.textContent");
-}
 
 const filterExpression = 'source.filter((chapter) => String(chapter.title || "").toLocaleLowerCase("zh-Hans-CN").includes(query) || String(chapter.index || "").includes(query))';
 function instrument(source) {

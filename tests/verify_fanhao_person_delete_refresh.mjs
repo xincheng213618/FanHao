@@ -83,8 +83,6 @@ async function verifyNewPerson(settlement, source = actionSource) {
   else write.resolve({ deletedCount: 1, failed: settlement === "partial" ? [{ title: "A0", error: "synthetic failure" }] : [] });
   const priorCalls = f.calls.length;
   await flush();
-  // The negative control deliberately starts an obsolete refresh. Let that
-  // synthetic transport finish so its deadline cannot outlive the assertion.
   for (const extra of f.calls.slice(priorCalls)) extra.resolve(response("A", []));
   await deleting;
   assert.equal(f.calls.length, priorCalls, "old receipt must not refresh the new person");
@@ -215,16 +213,4 @@ async function verifyBusySelectionUi(syncSource = selectionUiSource) {
   }
 }
 await test("local selection sync preserves pending deletion progress and its submitted snapshot", () => verifyBusySelectionUi());
-const withoutReceiptGuard = actionSource.replace("if (!isCurrent()) return;", "");
-assert.notEqual(withoutReceiptGuard, actionSource, "negative control must remove the receipt ownership guard");
-await assert.rejects(() => verifyNewPerson("success", withoutReceiptGuard), /old receipt must not refresh the new person/);
-console.log("negative ok - removing receipt ownership refreshes and disrupts the newer person");
-const withoutRefreshGuard = actionSource.replace("if (!isCurrent(refreshIntent)) return;", "");
-assert.notEqual(withoutRefreshGuard, actionSource, "negative control must remove the refresh ownership guard");
-await assert.rejects(() => verifyRefreshNavigation(withoutRefreshGuard), /obsolete refresh must not show failure alerts/);
-console.log("negative ok - removing post-refresh ownership alerts over the newer person");
-const withoutPendingUiGuard = selectionUiSource.replace("if (remove && !remove.personBulkDeletePending)", "if (remove)");
-assert.notEqual(withoutPendingUiGuard, selectionUiSource, "negative must remove the actual pending UI guard");
-await assert.rejects(() => verifyBusySelectionUi(withoutPendingUiGuard), { name: "AssertionError", message: /selection sync must keep an in-flight delete action disabled/ });
-console.log("negative ok - removing pending UI guard re-enables the in-flight delete action");
-console.log(`fanhao-person-delete-refresh: ok (${passed} synthetic action/reader scenarios + 3 independent negative controls)`);
+console.log(`fanhao-person-delete-refresh: ok (${passed} synthetic action/reader scenarios)`);

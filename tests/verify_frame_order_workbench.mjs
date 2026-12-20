@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { after } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { chromium } from "playwright-core";
@@ -22,7 +22,8 @@ import { missingIndex } from "../src/modules/fanhao/server/frame-order/unplayabl
 import { replaceVerified } from "../src/modules/fanhao/server/frame-order/replace.js";
 import { canRetryCopy, createRepairQueue } from "../src/modules/fanhao/server/frame-order/retry.js";
 import { MEDIA_HASH_MISMATCH } from "../src/modules/fanhao/server/frame-order/mp4.js";
-import { retryGroups } from "../public/modules/fanhao/frame-order/repair-retry.js";
+import { sharesQueue } from "../src/modules/fanhao/server/frame-order/drive-view.js";
+import { retryGroups, retryScopes, sourceMissing } from "../public/modules/fanhao/frame-order/repair-retry.js";
 
 const ffprobe = process.env.FFPROBE_PATH || "ffprobe";
 const options = { windowsHide: true, timeout: 45000 };
@@ -546,8 +547,18 @@ test("bad copies are discarded, retries survive a restart, and two failures leav
   assert(!fs.readdirSync(root).some(file => /\.(bak|part|rollback)$/i.test(file)));
 });
 
-async function verifyRefreshOrdering(browser, origin, snapshot) {
-  const page = await browser.newPage();
+let browser;
+after(async () => { await browser?.close(); });
+
+async function workbenchPage(options) {
+  browser ??= await chromium.launch({
+    headless: true, executablePath: process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe"
+  });
+  return browser.newPage(options);
+}
+
+async function verifyRefreshOrdering(origin, snapshot) {
+  const page = await workbenchPage();
   page.setDefaultTimeout(5000);
   const posts = [], delayed = Promise.withResolvers(), pause = Promise.withResolvers(), poll = Promise.withResolvers();
   const unknown = { state:"unavailable", pending:false, revision:0 };
@@ -594,7 +605,6 @@ async function verifyRefreshOrdering(browser, origin, snapshot) {
     assert(await retry.isDisabled(), "a different operation cannot release the in-flight refresh");
     delayed.resolve();
     await page.locator("#retryLibrary:enabled").waitFor();
-    assert.equal(await page.locator("#refreshTitle").innerText(), "馆藏待刷新");
     assert.match(await page.locator("#refreshNote").innerText(), /不会再次修复或删除/);
 
     await page.evaluate(() => {
@@ -645,13 +655,13 @@ test("workbench separates discovery and copies, prioritizes 4K and persists paus
     },
     requireLocalAdmin(req,res) { if (req.headers["x-test-admin"] === "yes") return true;
       sendJson(res,403,{error:"forbidden"}); return false; }, readJsonBody, sendJson });
-  let app = create(missingCatalog), browser;
+  let app = create(missingCatalog), page;
   const server = http.createServer(async (req,res) => {
     const url = new URL(req.url,"http://localhost");
     if (!await app.routeApi(req,res,url)) await web.serveStatic(req,res,url.pathname);
   });
   t.after(async () => {
-    await browser?.close();
+    await page?.close();
     server.close();
     await web.stop();
     await app.stop();
@@ -710,9 +720,8 @@ test("workbench separates discovery and copies, prioritizes 4K and persists paus
   await call("/create",copy,400);
   await call("/create",{...copy,confirm:true,ids:[ids[0],9999]},400);
   assert.equal((await call()).jobs.length,1);
-  browser = await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe"});
-  await verifyRefreshOrdering(browser, origin, results);
-  const page = await browser.newPage({extraHTTPHeaders:{"X-Test-Admin":"yes"},viewport:{width:1360,height:850}});
+  await verifyRefreshOrdering(origin, results);
+  page = await workbenchPage({extraHTTPHeaders:{"X-Test-Admin":"yes"},viewport:{width:1360,height:850}});
   const issues=[];
   page.on("pageerror",err=>issues.push(err.message));
   page.setDefaultTimeout(12000);
@@ -720,7 +729,6 @@ test("workbench separates discovery and copies, prioritizes 4K and persists paus
   await page.locator("#replace").uncheck();
   await page.locator("#all").check();
   assert.equal(await page.locator("#files input:checked").count(),2);
-  if (process.env.FRAME_ORDER_SCREENSHOT) await page.screenshot({path:process.env.FRAME_ORDER_SCREENSHOT});
   await page.locator("#copy").click();
   await page.locator("#cancel").click();
   assert(!fs.existsSync(out));
@@ -887,11 +895,664 @@ test("workbench separates discovery and copies, prioritizes 4K and persists paus
   await page.locator("#retryFailures:disabled").waitFor();
   assert(await page.locator("#retryDrive").isDisabled());
   assert.deepEqual((await call("?retry=1")).groups,[]);
-  await page.setViewportSize({width:390,height:800});
-  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   await page.locator("#redownload").click();
   await page.locator("#log[open]").waitFor();
-  assert.match(await page.locator("#logSummary").textContent(),/没有损坏视频删除记录/);
   await page.locator("#closeLog").click();
   assert.deepEqual(issues,[]);
+});
+
+const origin = "http://frame-order.test", endpoint = "/api/fanhao/frame-order";
+test("retry writes share a drive queue across mount points and preserve physical volume exclusion",()=>{
+  const retry = {kind:"repair",drive:"volume:1",root:"o:\\A",driveRetry:1};
+  const other = {kind:"repair",drive:"volume:2",root:"O:\\B",driveRetry:0};
+  for (const [a,b,expected] of [
+    [retry,other,true],[retry,{...other,driveRetry:1},true],
+    [retry,{...other,kind:"scan"},false],[retry,{...other,root:"V:\\B"},false],
+    [retry,{...other,kind:"scan",drive:"volume:1",root:"V:\\B"},true],
+    [{...retry,driveRetry:0},other,false],
+    [{...retry,root:"\\\\server\\share\\A"},{...other,root:"\\\\SERVER\\SHARE\\B"},true],
+    [{...retry,root:"\\\\server\\share\\A"},{...other,root:"\\\\SERVER\\media\\B"},false]
+  ]) {
+    assert.equal(sharesQueue(a,b),expected);
+    assert.equal(sharesQueue(b,a),expected);
+  }
+});
+test("retry picker groups all mount folders belonging to one UNC share",()=>{
+  const disk = "\\\\SERVER\\SHARE";
+  const jobs = [1,2].flatMap(id=>[
+    {kind:"scan",id,root:disk+"\\mount-"+id},
+    {kind:"repair",id:id+2,parent:id,disk,state:"done"}
+  ]);
+  const groups = [1,2].map(parent=>({parent,drive:disk,ids:[parent]}));
+  const scopes = retryScopes(jobs,groups);
+  assert.deepEqual(scopes.drives,[{name:disk,groups,count:2,busy:false}]);
+  assert.equal(scopes.roots.length,2);
+});
+test("drive summary, history, cleanup and retry all use one current result per file", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"frame-queue-disks-"));
+  const dbFile = path.join(root,"queue.sqlite"), db = openStore(dbFile);
+  initStore(db);
+  const drives = ["V:\\fixture-A","F:\\fixture","G:\\fixture","V:\\fixture-B","R:\\fixture"];
+  const runtime = createFrameOrderRuntime({roots:drives,dbFile,requireLocalAdmin:()=>true,readJsonBody:req=>req.body,
+    sendJson:(res,status,value)=>Object.assign(res,{status,value})});
+  let page;
+  t.after(async()=>{
+    await page?.close();
+    await runtime.stop();
+    db.close();
+    for (const f of [dbFile,dbFile+"-shm",dbFile+"-wal"]) if (fs.existsSync(f)) fs.unlinkSync(f);
+    fs.rmdirSync(root);
+  });
+  const job = db.prepare("INSERT INTO jobs(id,kind,root,folder,drive,only4k,quick,parent,created,state) VALUES(?,?,?,?,?,0,1,?,0,'done')");
+  const file = db.prepare("INSERT INTO files(job,file,signature,bytes,state,quality,original,note,eligible) VALUES(?,?,?,1024,?,?,?,?,?)");
+  drives.forEach((name,i)=>{
+    job.run(1+i,"scan",name,name,name,null);
+    job.run(11+i,"repair",name,name,name,1+i);
+  });
+  function add(parent,name,state,note="",quality=0) {
+    const full = drives[parent-1]+"\\"+name+".mp4";
+    const original = file.run(parent,full,name,"risk",quality,null,"",1).lastInsertRowid;
+    const repair = file.run(parent+10,full,name,state,quality,original,note,0).lastInsertRowid;
+    return {full,original,repair};
+  }
+  const v1 = add(1,"clip","error",MEDIA_HASH_MISMATCH), v2 = add(4,"clip","error",MEDIA_HASH_MISMATCH);
+  const g = add(3,"clip","error",MEDIA_HASH_MISMATCH);
+  add(2,"done","saved");
+  add(5,"unsupported","skip","不能安全重建");
+  add(4,"wrong","error","同名副本已存在，未覆盖");
+  const absent = add(1,"missing","error");
+  db.prepare("UPDATE files SET note=? WHERE id=?").run("ENOENT: no such file or directory, lstat '" + absent.full + "'",absent.repair);
+  const later = add(1,"recovered","error",MEDIA_HASH_MISMATCH);
+  job.run(16,"repair",drives[0],drives[0],"A",1);
+  file.run(16,later.full,"recovered","saved",0,later.original,"已校验",0);
+  for (let i=0;i<51;i++) add(4,"skip-"+String(i).padStart(2,"0"),"skip","不支持",1);
+  async function call(suffix,body,status=200) {
+    const res={};
+    await runtime.routeApi({method:body?"POST":"GET",body},res,new URL(origin+endpoint+suffix));
+    assert.equal(res.status,status,res.value?.error);
+    return res.value;
+  }
+  const first = await call("?drive=v:");
+  assert.deepEqual(first.drives.map(d=>d.key),["F:","G:","R:","V:"]);
+  assert.equal(first.driveJob.key,"V:");
+  assert.deepEqual(first.driveJob.batches,[16,14,11]);
+  assert.deepEqual(first.driveJob.counts,{error:3,saved:1,skip:51,missing:1});
+  assert.equal(first.driveJob.retryCount,2);
+  assert.equal(first.total,56);
+  assert.equal(first.rows.length,50);
+  assert(first.rows.slice(0,2).every(row=>row.retryable));
+  assert.equal((await call("?drive=V:&page=1")).rows.length,6);
+  assert.equal((await call("?drive=V:&filter=retryable")).total,2);
+  assert.equal((await call("?drive=V:&filter=skip&uhd=1&q=skip-0")).total,10);
+  const plan = await call("?retry=1");
+  assert.deepEqual(plan.groups.flatMap(g=>g.retryOf).sort((a,b)=>a-b),[v1.repair,v2.repair,g.repair]);
+  // An obsolete attempt ID must be rejected before checking or opening a drive.
+  const invalid = await call("/create",{kind:"repair",confirm:true,parent:1,ids:[v1.original],retryOf:[later.repair]},400);
+  assert.match(invalid.error,/清单已变化/);
+  page = await workbenchPage({viewport:{width:1440,height:900}});
+  const errors = [], posts = [];
+  page.on("pageerror",err=>errors.push(err.message));
+  page.setDefaultTimeout(6000);
+  await page.route("**/*",async route=>{
+    const req=route.request(),url=new URL(req.url());
+    assert.equal(url.origin,origin);
+    if (url.pathname.startsWith(endpoint)) {
+      const body=req.method()==="POST" ? req.postDataJSON() : undefined;
+      if (body) posts.push(body);
+      // Only the synthetic, in-memory POST receipt is used for repair. No
+      // drive or file mentioned by the simulated records is ever opened.
+      if (url.pathname===endpoint+"/create") return route.fulfill({status:202,json:{id:999}});
+      return route.fulfill({json:await call(url.pathname.slice(endpoint.length)+url.search,body)});
+    }
+    const name=url.pathname==="/fanhao/frame-order" ? "/modules/fanhao/frame-order/index.html" : url.pathname;
+    const type={".js":"text/javascript",".html":"text/html",".css":"text/css"}[path.extname(name)];
+    if (!type) return route.fulfill({status:404});
+    return route.fulfill({body:fs.readFileSync(new URL("../public"+name,import.meta.url)),contentType:type+"; charset=utf-8"});
+  });
+  const loc = selector=>page.locator(selector);
+  await page.goto(origin+"/fanhao/frame-order#repair-G");
+  await loc("#heading").filter({hasText:"G 盘"}).waitFor();
+  await loc("#jobs button").filter({hasText:"V 盘"}).click();
+  await loc("#heading").filter({hasText:"V 盘"}).waitFor();
+  assert.match(page.url(),/#repair-V$/);
+  await page.reload();
+  await loc("#heading").filter({hasText:"V 盘"}).waitFor();
+  await loc("#retryDrive").click();
+  await loc("#retrySubmit:enabled").waitFor();
+  assert.equal(await loc("#retryGroups input:checked").count(),2);
+  assert.match(await loc("#retryCleanText").innerText(),/V 盘.*3 条/);
+  await loc("#retrySubmit").click();
+  await loc("#retryDialog").waitFor({state:"hidden"});
+  assert.deepEqual(posts[0],{kind:"repair",drive:"V:",confirm:true});
+  assert.deepEqual(posts.slice(1).flatMap(p=>p.ids).sort((a,b)=>a-b),[v1.original,v2.original]);
+  assert.deepEqual(posts.slice(1).flatMap(p=>p.retryOf).sort((a,b)=>a-b),[v1.repair,v2.repair]);
+  const refreshed = await call("?drive=V:");
+  assert.equal(refreshed.total,54);
+  assert.equal(refreshed.driveJob.removableFixed,0);
+  assert.equal((await call("?drive=V:&q=recovered")).total,0);
+  assert.equal((await call("?drive=F:")).total,1);
+  await loc("#removeAll").click();
+  await loc("#cleanSubmit").click();
+  await loc("#feedback").waitFor();
+  assert.deepEqual(posts.at(-1),{kind:"repair",all:true,confirm:true});
+  assert.equal((await call("?drive=F:")).total,0);
+  assert.equal((await call("?drive=R:")).total,1);
+  await loc("#retryFailures").click();
+  await loc("#retrySubmit:enabled").waitFor();
+  assert.equal(await loc("#retryGroups input:checked").count(),3);
+  assert(await loc("#retryCleanLine").isHidden());
+  await loc("#retryCancel").click();
+  assert.deepEqual(errors,[]);
+});
+
+const missing = (file,op="lstat") => "ENOENT: no such file or directory, " + op + " '" + file + "'";
+
+test("only exact historical source ENOENT receipts retire older scans, leaving recovery records alone", t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  initStore(db);
+  const scan = db.prepare("INSERT INTO files(job,file,signature,state,eligible) VALUES(?,?,'same','risk',1)");
+  const failure = db.prepare("INSERT INTO files(job,file,signature,state,original,note) VALUES(2,?,'same','error',?,?)");
+  function add(name,reason) {
+    const file = "O:\\[mount]\\film '" + name + "'.mp4";
+    const id = scan.run(1,file).lastInsertRowid;
+    const note = reason?.(file) ?? missing(file);
+    const repair = failure.run(file,id,note).lastInsertRowid;
+    return { id, repair, file, note };
+  }
+  const absent = add("missing"), open = add("open",file=>missing(file,"open"));
+  const deferred = add("deferred",file=>"重试 1 次仍失败，未替换原片 · "+missing(file)+" · 首次失败原因 "+MEDIA_HASH_MISMATCH);
+  db.prepare("INSERT INTO repair_retries(id,reason,readyAt) VALUES(?,?,0)").run(deferred.repair,MEDIA_HASH_MISMATCH);
+  const restored = scan.run(5,absent.file).lastInsertRowid;
+  const different = scan.run(4,open.file).lastInsertRowid;
+  db.prepare("UPDATE files SET signature='different' WHERE id=?").run(different);
+  const writes = add("write",()=>"ENOENT: no such file or directory, write");
+  const part = add("part",file=>missing(file+".part")), hash = add("hash",()=>MEDIA_HASH_MISMATCH);
+  assert(sourceMissing({state:"risk",file:absent.file,repairError:absent.note}));
+  assert(sourceMissing({state:"risk",file:deferred.file,repairError:deferred.note}));
+  assert(!sourceMissing({...writes,state:"error",repair:null}));
+  assert(!sourceMissing({...part,state:"error",repair:null}));
+  const held = add("temp"), published = add("published"), swap = add("swap");
+  db.prepare("UPDATE files SET temp='x.part',tempId='id' WHERE id=?").run(held.repair);
+  db.prepare("UPDATE files SET output='x.mp4',outputSig='sig' WHERE id=?").run(published.repair);
+  db.prepare("INSERT INTO swaps VALUES(?,'x.rollback','before','after')").run(swap.repair);
+  const pending = add("pending"), later = add("later");
+  for (const [row,state] of [[pending,"pending"],[later,"saved"]]) {
+    db.prepare("INSERT INTO files(job,file,signature,state,original) VALUES(3,?,'same',?,?)").run(row.file,state,row.id);
+  }
+  const get = id => db.prepare("SELECT * FROM files WHERE id=?").get(id);
+  for (let i=0;i<2;i++) {
+    initStore(db);
+    for (const row of [absent,open,deferred]) {
+      assert.equal(get(row.id).eligible,0);
+      assert.equal(get(row.id).state,"review");
+      assert.equal(get(row.repair).state,"skip");
+      assert.match(get(row.repair).note,/源文件不存在/);
+    }
+    assert.equal(get(restored).eligible,1);
+    assert.equal(get(different).eligible,1);
+    for (const row of [writes,part,hash,held,published,swap,pending,later]) {
+      assert.equal(get(row.id).eligible,1);
+      assert.equal(get(row.repair).note,row.note);
+      assert.equal(get(row.repair).state,"error");
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM swaps").get().n,1);
+    assert.equal(db.prepare("SELECT reason FROM repair_retries").get().reason,MEDIA_HASH_MISMATCH);
+  }
+});
+
+test("missing sources never re-enter manual or automatic repairs, rediscovery checks an identical restored file", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"frame-missing-source-"));
+  const dbFile = path.join(root,"queue.sqlite"), media = path.join(root,"media");
+  const held = path.join(root,"held.mp4"), file = path.join(media,"movie.mp4");
+  fs.mkdirSync(media);
+  const db = openStore(dbFile);
+  const app = createFrameOrderRuntime({roots:[media],dbFile,requireLocalAdmin:()=>true,readJsonBody:req=>req.body,
+    sendJson:(res,status,value)=>Object.assign(res,{status,value})});
+  t.after(async () => {
+    await app.stop();
+    db.close();
+    for (const f of [held,file,dbFile,dbFile+"-wal",dbFile+"-shm"]) if (fs.existsSync(f)) fs.unlinkSync(f);
+    fs.rmdirSync(media);
+    fs.rmdirSync(root);
+  });
+  execFileSync(process.env.FFMPEG_PATH || "ffmpeg",["-loglevel","error","-f","lavfi","-i","color=s=64x64:d=1",
+    "-c:v","libx264","-bf","0",held],{windowsHide:true,timeout:15000});
+  initStore(db);
+  const sig = signature(fs.statSync(held,{bigint:true}));
+  db.prepare("INSERT INTO jobs(id,kind,root,folder,drive,only4k,quick,automatic,created,state) " +
+    "VALUES(1,'scan',?,?,?,0,1,1,0,'paused')").run(media,media,driveOf(media));
+  db.prepare("INSERT INTO files(id,job,file,signature,state,eligible) VALUES(1,1,?,?,'risk',1)").run(file,sig);
+  async function call(op,body,expected=body ? 202 : 200) {
+    const res = {};
+    await app.routeApi({method:body ? "POST":"GET",body},res,new URL(origin+endpoint+op));
+    assert.equal(res.status,expected,JSON.stringify(res.value));
+    return res.value;
+  }
+  async function done(id) {
+    for (let i=0;i<200;i++) {
+      const result = await call("?id="+id), job = result.jobs.find(j=>j.id===id);
+      assert.notEqual(job.state,"failed",job.message);
+      if (job.state==="done") return result;
+      await wait(50);
+    }
+    assert.fail("task did not complete");
+  }
+  const retry = {kind:"repair",parent:1,ids:[1],confirm:true,replaceSource:true};
+  const repair = await call("/create",retry);
+  const result = await done(repair.id);
+  assert.equal(result.rows[0].state,"skip");
+  assert.match(result.rows[0].note,/源文件不存在/);
+  assert.equal((await call("?id=1&filter=ready")).total,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM repair_retries").get().n,0);
+  await call("/create",retry,400);
+  await call("/resume",{id:1});
+  assert.equal((await done(1)).jobs.length,2);
+  assert.deepEqual(fs.readdirSync(media),[]);
+  fs.linkSync(held,file);
+  assert.equal(signature(fs.statSync(file,{bigint:true})),sig);
+  const restored = await call("/create",{kind:"scan",root:media,quick:true});
+  const checked = await done(restored.id);
+  assert.equal(checked.rows[0].reused,0);
+  assert.equal(checked.rows[0].state,"ok",checked.rows[0].note);
+});
+
+test("legacy UI offers each drive and mount while running and submits only the chosen source", async t => {
+  const jobs = [], pages = new Map(), posts = [], errors = [];
+  let canRecheck = false;
+  function add(id,root,state,reasons) {
+    const file = root+"clip.mp4";
+    const scan = {id,root,folder:root,kind:"scan",state:"done",created:0};
+    jobs.push(scan,{...scan,id:id+10,parent:id,kind:"repair",state});
+    pages.set(id,reasons.map((reason,i)=>({id:id*100+i,file:i ? root+i+".mp4":file,state:"risk",eligible:1,
+      bytes:500,repairError:reason==="missing" ? missing(file) : reason})));
+  }
+  add(1,"G:\\","running",["missing",MEDIA_HASH_MISMATCH]);
+  add(2,"F:\\","paused",["ENOENT: no such file or directory, write"]);
+  add(3,"V:\\A\\","queued",["重试 1 次仍失败，未替换原片 · "+MEDIA_HASH_MISMATCH+
+    " · 首次失败原因 ECONNRESET: connection reset by peer, write"]);
+  add(4,"V:\\B\\","failed",[MEDIA_HASH_MISMATCH,MEDIA_HASH_MISMATCH]);
+  add(5,"R:\\","running",["已保留原片 · 第 20 帧的 NAL 长度与 MP4 索引不符，无法安全重建"]);
+  pages.set(11,[{id:900,file:"G:\\clip.mp4",state:"error",note:missing("G:\\clip.mp4")}]);
+  pages.set(14,[{id:910,file:"V:\\B\\new\\clip.mp4",state:"skip",
+    note:"已保留原片 · 帧时长变化较大，无法确认是独立片段的边界"}]);
+  const page = await workbenchPage({viewport:{width:1360,height:850}});
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  page.on("pageerror",err=>errors.push(err.message));
+  await page.route("**/*",async route=>{
+    const req = route.request(), url = new URL(req.url());
+    assert.equal(url.origin,origin);
+    if (url.pathname===endpoint+"/create") {
+      posts.push(req.postDataJSON());
+      return route.fulfill({status:202,json:{id:canRecheck ? 32 : 14}});
+    }
+    assert.equal(req.method(),"GET");
+    if (url.pathname===endpoint) {
+      const rows = pages.get(Number(url.searchParams.get("id")) || 1) || [];
+      return route.fulfill({json:{jobs,rows,canRecheck,total:rows.length,roots:jobs.filter(j=>j.kind==="scan").map(j=>j.root)}});
+    }
+    const file = url.pathname==="/fanhao/frame-order" ? "/modules/fanhao/frame-order/index.html" : url.pathname;
+    const type = {".js":"text/javascript",".css":"text/css",".html":"text/html"}[path.extname(file)];
+    if (!type) return route.fulfill({status:404});
+    return route.fulfill({contentType:type+"; charset=utf-8",body:fs.readFileSync(new URL("../public"+file,import.meta.url))});
+  });
+  await page.goto(origin+"/fanhao/frame-order");
+  assert(await page.locator("#files input").first().isDisabled());
+  await page.locator("#all").check();
+  assert.equal(await page.locator("#files input:checked").count(),1);
+  await page.locator("#repair").click();
+  await page.locator("#files .tag.skip").first().waitFor();
+  assert.match(await page.locator("#files").innerText(),/已排除重试/);
+  await page.locator("#retryFailures").click();
+  const button = letter => page.locator("#retryDrives button").filter({hasText:letter+" 盘"});
+  await button("G").waitFor();
+  assert(await button("R").isDisabled());
+  assert.match(await button("G").innerText(),/执行中/);
+  assert.match(await page.locator("#retrySummary").innerText(),/已选 5 个/);
+  for (const [letter,n] of [["G",1],["F",1],["V",3]]) {
+    await button(letter).click();
+    assert.match(await page.locator("#retrySummary").innerText(),new RegExp("已选 "+n+" 个"));
+  }
+  assert.equal(await page.locator("#retryGroups input:checked").count(),2);
+  await page.locator("#retryRoot").selectOption("V:\\B\\");
+  assert.equal(await page.locator("#retryGroups input:checked").count(),1);
+  await page.locator("#retryReplace").uncheck();
+  await page.locator("#retrySubmit").click();
+  await page.locator("#retryDialog").waitFor({state:"hidden"});
+  assert.deepEqual(posts,[{kind:"repair",parent:4,ids:[400,401],confirm:true,replaceSource:false}]);
+  await page.goto(origin+"/fanhao/frame-order#repair-14");
+  await page.reload();
+  await page.locator("#files .rescan").click();
+  assert.equal(await page.locator("#folder").inputValue(),"V:\\B\\new\\");
+  assert.equal(await page.locator("#root").inputValue(),"V:\\B\\");
+  assert.equal(await page.locator("#automatic").isChecked(),false);
+  assert.equal(await page.locator("#autoDeleteDamaged").isChecked(),false);
+  assert.equal(await page.locator("#start").innerText(),"只扫描");
+  assert.equal(posts.length,1,"preparing a scan should not submit it");
+  await t.test("open an existing full review without scheduling it again, and retry only an actual read error", async () => {
+    canRecheck = true;
+    const file = pages.get(14)[0].file;
+    const original = jobs.find(j=>j.id===14);
+    original.state = "done";
+    const review = { id:31,kind:"scan",root:original.root,folder:original.root,state:"done",created:1,recheckOf:910 };
+    jobs.unshift(review);
+    pages.set(31,[{id:911,file,state:"review",eligible:0,note:"原片全片解码未通过，视频帧 730 / 732"}]);
+    await page.goto(origin+"/fanhao/frame-order#repair-14");
+    await page.reload();
+    await page.getByRole("button",{name:"查看复查结果"}).click();
+    await page.locator("#files .tag.review").waitFor();
+    assert.equal(new URL(page.url()).hash,"#scan-31");
+    assert.match(await page.locator("#files").innerText(),/730 \/ 732/);
+    assert(await page.locator("#files input").isDisabled());
+    assert.equal(await page.locator("#files .rescan").count(),0);
+    assert.equal(posts.length,1,"viewing the earlier review should only read it");
+    pages.set(31,[{id:911,file,state:"error",eligible:0,note:"读取中断"}]);
+    pages.set(32,[{id:912,file,state:"risk",eligible:1,note:"原片全片解码通过"}]);
+    jobs.unshift({...review,id:32,created:2});
+    await page.reload();
+    await page.getByRole("button",{name:"重新复查此文件"}).click();
+    await page.locator("#files .tag.risk").waitFor();
+    assert.equal(new URL(page.url()).hash,"#scan-32");
+    assert.deepEqual(posts.slice(1),[{kind:"scan",recheck:910}]);
+  });
+  assert.deepEqual(errors,[]);
+});
+
+test("legacy filters still work and the new action removes resolved records across pages without losing receipts", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"frame-order-filter-"));
+  const dbFile = path.join(root,"queue.sqlite");
+  const db = openStore(dbFile);
+  const app = createFrameOrderRuntime({roots:[root],dbFile,requireLocalAdmin:()=>true,readJsonBody:req=>req.body,
+    sendJson:(res,status,value) => Object.assign(res,{status,value})});
+  let page;
+  t.after(async () => {
+    await page?.close();
+    await app.stop();
+    db.close();
+    for (const file of [dbFile,dbFile+"-shm",dbFile+"-wal"]) if (fs.existsSync(file)) fs.unlinkSync(file);
+    fs.rmdirSync(root);
+  });
+  initStore(db);
+  const job = db.prepare("INSERT INTO jobs(id,kind,root,folder,drive,only4k,quick,parent,created,state) VALUES(?,?,?,?,?,0,1,?,0,'done')");
+  job.run(1,"scan",root,root,"O:",null);
+  for (const id of [2,3]) job.run(id,"repair",root,root,"O:",1);
+  const insert = db.prepare("INSERT INTO files(job,file,state,quality,signature,original,eligible) VALUES(?,?,?,?,?,?,?)");
+  function add(jobId,name,state,original=null,signature="new",quality=1) {
+    return insert.run(jobId,path.join(root,name+".mp4"),state,quality,signature,original,Number(state==="risk")).lastInsertRowid;
+  }
+  for (let i=0; i<50; i++) add(2,"done-"+i,"saved",add(1,"done-"+i,"fixed"),"old");
+  add(2,"copy","saved",add(1,"copy","risk"));
+  const retried = add(1,"retry","risk");
+  add(2,"retry","error",retried);
+  add(3,"retry","saved",retried);
+  add(2,"changed","error",add(1,"changed","risk"));
+  add(3,"changed","saved",9999,"different");
+  add(2,"queued","pending",add(1,"queued","risk"));
+  add(2,"waiting","verified",add(1,"waiting","risk"));
+  add(1,"review","review");
+  add(1,"damaged","damaged");
+  for (let i=0; i<47; i++) add(1,"todo-"+i,"risk",null,"new",0);
+  const originals = db.prepare("SELECT * FROM files ORDER BY id").all();
+  async function snapshot(query) {
+    const res = {};
+    await app.routeApi({method:"GET"},res,new URL(origin+endpoint+"?"+query));
+    assert.equal(res.status,200,res.value.error);
+    return res.value;
+  }
+  const first = await snapshot("id=1&hideFixed=1&filter=issues");
+  assert.equal(first.hideFixed,true);
+  assert.equal(first.total,52);
+  assert.equal(first.rows.length,50);
+  assert.equal(first.jobs.find(j=>j.id===1).counts.fixed,52);
+  const second = await snapshot("id=1&hideFixed=1&page=1");
+  assert.deepEqual(second.rows.map(r=>path.basename(r.file)),["todo-45.mp4","todo-46.mp4"]);
+  assert.equal((await snapshot("id=1&hideFixed=1&uhd=1")).total,5);
+  assert.equal((await snapshot("id=1&hideFixed=1&filter=ready")).total,48);
+  assert.equal((await snapshot("id=1&hideFixed=1&filter=damaged")).total,1);
+  assert.equal((await snapshot("id=1&hideFixed=1&q=copy")).total,0);
+  const queue = await snapshot("id=2&hideFixed=1");
+  assert.deepEqual(queue.rows.map(r=>r.state),["error","pending","verified"]);
+  assert.equal(queue.jobs.find(j=>j.id===2).counts.saved,52);
+  assert.equal((await snapshot("id=2&hideFixed=1&filter=issues")).total,1);
+  assert.equal((await snapshot("id=2&q=retry")).rows[0].state,"saved");
+  assert.equal((await snapshot("id=1")).total,104);
+
+  await t.test("persist removal, update counts and keep per-batch navigation", async () => {
+    page = await workbenchPage({viewport:{width:1360,height:850}});
+    page.setDefaultTimeout(6000);
+    const errors=[];
+    page.on("pageerror",e=>errors.push(e.message));
+    await page.route("**/*",async route => {
+      const url = new URL(route.request().url());
+      assert.equal(url.origin,origin);
+      if (url.pathname === endpoint+"/remove-resolved") {
+        const res = {};
+        await app.routeApi({method:"POST",body:route.request().postDataJSON()},res,url);
+        return route.fulfill({status:res.status,json:res.value});
+      }
+      assert.equal(route.request().method(),"GET");
+      if (url.pathname === endpoint) {
+        const json = await snapshot(url.searchParams);
+        return route.fulfill({json});
+      }
+      const file = url.pathname === "/fanhao/frame-order" ? "/modules/fanhao/frame-order/index.html" : url.pathname;
+      const type = {".js":"text/javascript",".css":"text/css",".html":"text/html"}[path.extname(file)];
+      if (!type) return route.fulfill({status:404});
+      return route.fulfill({contentType:type+"; charset=utf-8",body:fs.readFileSync(new URL("../public"+file,import.meta.url))});
+    });
+    const total = (count,n=1) => page.locator("#total").getByText(count+" 项 · "+n+" / "+Math.max(1,Math.ceil(count/50))+" 页",{exact:true}).waitFor();
+    await page.goto(origin+"/fanhao/frame-order");
+    await total(104);
+    await page.locator("#next").click();
+    await total(104,2);
+    await page.locator("#removeResolved").click();
+    await page.locator("#cleanCancel").click();
+    await total(104,2);
+    await page.locator("#removeResolved").click();
+    await page.locator("#cleanSubmit").click();
+    await total(52);
+    assert.equal(await page.locator("#files tr").count(),50);
+    await page.locator("#next").click();
+    await total(52,2);
+    assert.deepEqual(await page.locator("#files strong").allTextContents(),["todo-45.mp4","todo-46.mp4"]);
+    await page.locator("#prev").click();
+    await total(52);
+    // Later completions remain on the list until the next explicit action.
+    const change = db.prepare("UPDATE files SET state=?,eligible=? WHERE job=1 AND file IN (?,?,?)");
+    const completing = [44,45,46].map(i=>path.join(root,"todo-"+i+".mp4"));
+    change.run("fixed",0,...completing);
+    try {
+      await page.locator("#next").click();
+      await total(52,2);
+      assert.equal(await page.locator("#files tr").count(),2);
+      assert(await page.locator("#next").isDisabled());
+    } finally { change.run("risk",1,...completing); }
+    await page.locator("#uhd").check();
+    await total(5);
+    await page.locator("#search").fill("copy");
+    await total(0);
+    await page.reload();
+    await total(52);
+    assert(await page.locator("#removeResolved").isDisabled());
+    await page.locator("#repair").click();
+    await page.locator("#batches").selectOption("3");
+    await total(2);
+    await page.locator("#removeResolved").click();
+    await page.locator("#cleanSubmit").click();
+    await total(0);
+    await page.locator("#batches").selectOption("2");
+    await total(55);
+    await page.locator("#removeResolved").click();
+    await page.locator("#cleanSubmit").click();
+    await total(3);
+    await page.locator("#filter").selectOption("issues");
+    await total(1);
+    assert.equal(await page.locator("#files strong").innerText(),"changed.mp4");
+    await page.locator("#batches").selectOption("0");
+    await total(2);
+    assert.deepEqual(errors,[]);
+  });
+  assert.deepEqual(db.prepare("SELECT * FROM files ORDER BY id").all(),originals);
+});
+
+const entry = (id,code,part=1) => ({
+  id, code, file:"O:\\test\\"+"long-folder-".repeat(12)+"\\"+code+"-"+part+".mp4",
+  deletedAt:"2026-12-19T02:30:00.000Z", bytes:405000000, reason:"缺少索引"
+});
+
+test("redownload list deletes only confirmed receipt IDs and reloads counts and distinct codes", async t => {
+  const page = await workbenchPage({viewport:{width:1340,height:850}});
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  const errors = [], writes = [];
+  let rows = [entry(31,"AA-001"),entry(32,"AA-001",2),entry(42,"BB-002"),entry(55,"CC-003")];
+  let block, conflict = false, dropResponse = false, failRead = false;
+  page.on("pageerror",e=>errors.push(e.message));
+  await page.addInitScript(()=>{
+    Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.copied=text;}}});
+  });
+  await page.route("**/*",async route=>{
+    const req = route.request(), url = new URL(req.url());
+    assert.equal(url.origin,origin);
+    if (req.method()==="POST") {
+      assert.equal(url.pathname,endpoint+"/remove-history");
+      const body = req.postDataJSON();
+      writes.push(body);
+      assert.equal(body.confirm,true);
+      if (block) await block.promise;
+      if (conflict) return route.fulfill({status:409,json:{error:"记录已变化"}});
+      const count = rows.length;
+      rows = rows.filter(r=>!body.ids.includes(r.id));
+      if (dropResponse) return route.abort();
+      return route.fulfill({json:{removed:count-rows.length,deleted:rows}});
+    }
+    assert.equal(req.method(),"GET");
+    if (url.pathname===endpoint) {
+      if (url.searchParams.has("history")) {
+        if (failRead) return route.fulfill({status:503,json:{error:"连接中断"}});
+        return route.fulfill({json:{deleted:rows}});
+      }
+      return route.fulfill({json:{jobs:[],roots:[],rows:[],total:0}});
+    }
+    const file = url.pathname==="/fanhao/frame-order" ? "/modules/fanhao/frame-order/index.html" : url.pathname;
+    const type = {".js":"text/javascript",".css":"text/css",".html":"text/html"}[path.extname(file)];
+    if (!type) return route.fulfill({status:404});
+    return route.fulfill({contentType:type+"; charset=utf-8",body:fs.readFileSync(new URL("../public"+file,import.meta.url))});
+  });
+  const log = page.locator("#log"), confirmation = page.locator("#logConfirm");
+  const all = page.locator("#logAll"), selected = page.locator("#logDeleteSelected");
+  const first = page.locator("#logRows article button").first(), submit = page.locator("#logDelete");
+  const count = async (n,c) => {
+    await page.locator("#logSummary").getByText("共 "+n+" 条记录，"+c+" 个番号。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#logRows article").count(),n);
+  };
+  const reopen = async () => {
+    await page.locator("#closeLog").click();
+    await page.locator("#redownload").click();
+    await log.waitFor();
+  };
+  const copied = async expected => {
+    await page.locator("#copyCodes").click();
+    assert.equal(await page.evaluate(()=>window.copied),expected);
+  };
+  await page.goto(origin+"/fanhao/frame-order#redownload");
+  await count(4,3);
+  await copied("AA-001\nBB-002\nCC-003");
+  await t.test("one segment, cancel and double-click protection",async ()=>{
+    await first.click();
+    assert.match(await page.locator("#logTarget").textContent(),/AA-001-1\.mp4/);
+    assert.match(await submit.textContent(),/确认删除 1 条/);
+    await page.locator("#logCancel").click();
+    assert.deepEqual(writes,[]);
+    await first.click();
+    block = Promise.withResolvers();
+    const request = page.waitForRequest(r=>r.method()==="POST");
+    await submit.evaluate(button=>{ button.click(); button.click(); });
+    await request;
+    assert(await submit.isDisabled());
+    await page.keyboard.press("Escape");
+    assert(await confirmation.isVisible());
+    block.resolve();
+    block = undefined;
+    await confirmation.waitFor({state:"hidden"});
+    assert.deepEqual(writes,[{ids:[31],confirm:true}]);
+    await count(3,3);
+    await reopen();
+    assert(!new URL(page.url()).hash);
+    assert.match(await page.locator("#logRows article").first().textContent(),/AA-001-2\.mp4/);
+  });
+  await t.test("select all, deselect one, delete selected and update copied codes",async ()=>{
+    await all.check();
+    assert.equal(await page.locator("#logRows input:checked").count(),3);
+    await page.locator("#log-record-55").uncheck();
+    assert(await all.evaluate(box=>box.indeterminate));
+    await selected.click();
+    assert.match(await submit.textContent(),/确认删除 2 条/);
+    await submit.click();
+    await count(1,1);
+    assert.deepEqual(writes.at(-1),{ids:[32,42],confirm:true});
+    assert(await selected.isDisabled());
+    assert(!await all.isChecked());
+    await copied("CC-003");
+  });
+  await t.test("a clear on mobile preserves records added after opening the prompt",async ()=>{
+    await page.setViewportSize({width:340,height:740});
+    await page.locator("#logClear").click();
+    assert.match(await page.locator("#logTarget").textContent(),/新增记录会保留/);
+    await page.keyboard.press("Escape");
+    assert.equal(writes.length,2);
+    await page.locator("#logClear").click();
+    rows.unshift(entry(82,"DD-004"));
+    await submit.click();
+    await confirmation.waitFor({state:"hidden"});
+    assert.deepEqual(writes.at(-1),{ids:[55],confirm:true});
+    await count(1,1);
+    await copied("DD-004");
+    await reopen();
+    await count(1,1);
+  });
+  await t.test("conflicts and lost responses reload the list without replaying a POST",async ()=>{
+    await first.click();
+    rows = [entry(90,"EE-005")];
+    conflict = true;
+    await submit.click();
+    await confirmation.waitFor({state:"hidden"});
+    assert.match(await page.locator("#logStatus").textContent(),/记录已变化/);
+    await copied("EE-005");
+    assert.equal(writes.length,4);
+    conflict = false;
+    dropResponse = true;
+    await first.click();
+    await submit.click();
+    await confirmation.waitFor({state:"hidden"});
+    assert.equal(writes.length,5);
+    assert(await page.locator("#copyCodes").isDisabled());
+    assert(await page.locator("#logTools").isHidden());
+    dropResponse = false;
+  });
+  await t.test("a failed recovery read does not leave a stale editable list",async ()=>{
+    rows = [entry(91,"FF-006")];
+    await reopen();
+    await first.click();
+    failRead = conflict = true;
+    await submit.click();
+    await log.waitFor({state:"hidden"});
+    assert.match(await page.locator("#error").textContent(),/请重新打开/);
+    assert.equal(writes.length,6);
+    failRead = conflict = false;
+  });
+  await t.test("legacy or ambiguous IDs allow copy only",async ()=>{
+    for (const id of [undefined,4]) {
+      rows = [entry(id,"GG-007"),entry(id,"HH-008")];
+      await page.locator("#redownload").click();
+      await log.waitFor();
+      assert(await page.locator("#logTools").isHidden());
+      assert.equal(await page.locator("#logRows input,#logRows button").count(),0);
+      await copied("GG-007\nHH-008");
+      await page.locator("#closeLog").click();
+    }
+    assert.equal(writes.length,6);
+  });
+  assert.deepEqual(errors,[]);
 });

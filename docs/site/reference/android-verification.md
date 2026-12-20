@@ -17,7 +17,6 @@ sources:
   - tests/verify_native_short_video_recovery.mjs
   - tests/verify_native_short_video_cover_ownership.mjs
   - tests/verify_native_short_video_frame_loading.mjs
-  - tests/verify_native_short_video_bitmap_decode.mjs
   - tests/verify_native_short_video_author_requests.mjs
   - tests/verify_android_short_video_list_lifecycle.mjs
   - tests/verify_android_short_video_back.mjs
@@ -76,7 +75,7 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 
 - 字节预取使用受控读取验证最多两个物理任务、一个最新待办及每条最多 4 MiB 的范围，不能据此推断真机网速。
 - 封面调度验证使用两个物理读取槽和最多六个待办，检查当前来源优先、同源去重、前台升级与迟到画面归属。
-- 图片解码验证执行实际采样与缩放方法，检查超宽、超长等尺寸的解码预算和显示清晰度；受控 Bitmap 边界不代表真机内存峰值。
+- 手势与图片采样需要另做设备验证。受控 JVM 检查不测量滑动手感、图片清晰度或真机内存峰值。
 - 作者页请求验证控制首屏、排序和分页的返回顺序，检查新排序、退出及重新打开后旧回调无法覆盖列表与导航状态。
 - Android 短视频列表验证执行实际页面工厂与控制器，检查离开模块后迟到的分页、刷新及失败回调不再更新页面，并保留重新进入和正常追加行为。
 - 排序弹层验证执行实际模块、列表、注册表和 JavaScript 返回键分发，检查先关闭弹层、恢复焦点且保留底层读取，以及旧弹层控件失效；原生任务动作仅核对源码，不代表真机系统返回键验收。

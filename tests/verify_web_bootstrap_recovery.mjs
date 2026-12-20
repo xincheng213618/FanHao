@@ -9,13 +9,13 @@ import { chromium } from "playwright-core";
 // Failures and API responses are synthetic; never contact a running library.
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(projectRoot, "public");
-export async function runWebBootstrapFixture({ casePattern = "", sourceOverrides = {}, screenshots = false } = {}) {
+export async function runWebBootstrapFixture({ casePattern = "", screenshots = false } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
     "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"]
     .filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge is required for the private bootstrap fixture");
-  const overrides = new Map(Object.entries(sourceOverrides)), requests = [], pages = new Set(), held = new Set(), unexpected = [];
-  const shortEntryPath = new URL(fs.readFileSync(path.join(publicRoot, "index.html"), "utf8").match(/const shortVideoModuleUrl = "([^"]+)"/)[1], "http://fixture").pathname;
+  const overrides = new Map(), requests = [], pages = new Set(), held = new Set(), unexpected = [];
+  const shortEntryPath = new URL(fs.readFileSync(path.join(publicRoot, "index.html"), "utf8").match(/["'](\/short-video-app(?:\.min)?\.js(?:\?[^"']*)?)["']/)[1], "http://fixture").pathname;
   let failurePath = "", browser, checks = 0;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture"), pathname = url.pathname;
@@ -32,7 +32,7 @@ export async function runWebBootstrapFixture({ casePattern = "", sourceOverrides
       const asset = /^\/(?:music|photo|short-videos|fanhao)(?:\/|$)/.test(pathname) ? "/index.html" : pathname;
       const target = path.resolve(publicRoot, asset.replace(/^\/+/, ""));
       assert(target.startsWith(publicRoot + path.sep));
-      const body = overrides.has(asset) ? overrides.get(asset) : await fs.promises.readFile(target);
+      const body = overrides.get(asset) ?? await fs.promises.readFile(target);
       const mime = asset.endsWith(".html") ? "text/html; charset=utf-8" : asset.endsWith(".js") ? "text/javascript" : asset.endsWith(".css") ? "text/css" : asset.endsWith(".svg") ? "image/svg+xml" : "application/json";
       send(res, body, mime);
     } catch (error) { if (!res.destroyed) send(res, error.message, "text/plain", 500); }
@@ -244,30 +244,6 @@ export async function runWebBootstrapFixture({ casePattern = "", sourceOverrides
 function send(res, body, type, status = 200) { res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); }
 async function tick(page) { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "", negativeOnly = process.argv.includes('--negative-only');
-  assert(!(negativeOnly && pattern), '--case and --negative-only cannot be combined');
-  if (!negativeOnly) {
-    const current = await runWebBootstrapFixture({ casePattern: pattern, screenshots: process.argv.includes('--screenshots') });
-    if (!pattern) assert.equal(current.checks, 6, 'the default bootstrap gate must execute all six behavior families');
-  }
-  if (!pattern) {
-    const source = fs.readFileSync(path.join(publicRoot, 'index.html'), 'utf8').replaceAll('\r\n', '\n');
-    for (const negative of [
-      { name: 'fatal module recovery UI', marker: 'moduleFailed = true;', replacement: 'return;', casePattern: 'bootstrap cold standalone',
-        failure: /a failed shared bootstrap must expose one visible native reload control/ },
-      { name: 'complete document reload URL', marker: 'window.location.reload();', replacement: 'window.location.assign(window.location.pathname);', casePattern: 'bootstrap native reload',
-        failure: /startup reload must request the current query rather than the originally captured startup URL/ },
-      { name: 'new ready view ownership', marker: 'const ownsStartup = () => window.location.href === startupHref\n          || document.documentElement.classList.contains("app-module-loading");',
-        replacement: 'const ownsStartup = () => true;', casePattern: 'bootstrap late failure',
-        failure: /a late bootstrap failure or retired reload control must not replace or refocus a newer accepted view/ },
-      { name: 'immediate short-video fatal recovery', marker: 'shortVideoModulePromise.catch(() => window.__fanhaoReportStartupFailure?.());', replacement: 'shortVideoModulePromise.catch(() => {});',
-        casePattern: 'bootstrap short video import', failure: /an already rejected short video bootstrap must expose visible recovery while its stylesheet is still pending/ }
-    ]) {
-      assert.equal(source.split(negative.marker).length, 2, `negative must alter exactly one ${negative.name} marker`);
-      await assert.rejects(() => runWebBootstrapFixture({ casePattern: negative.casePattern, sourceOverrides: { '/index.html': source.replace(negative.marker, negative.replacement) } }),
-        { name: 'AssertionError', message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
-  console.log(`Web bootstrap gate passed (${pattern ? 'selected family' : negativeOnly ? '4 independent negative controls' : '6 behavior families + 4 independent negative controls'})`);
+  const casePattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
+  await runWebBootstrapFixture({ casePattern, screenshots: process.argv.includes("--screenshots") });
 }

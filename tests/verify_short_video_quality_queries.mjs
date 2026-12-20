@@ -12,16 +12,11 @@ import { createShortVideoListStatsService } from "../src/modules/short-videos/se
 
 const args = process.argv.slice(2);
 const caseName = args.find(arg => arg.startsWith("--case="))?.slice(7);
-const legacyPredicate = args.includes("--legacy-quality-predicate");
-const legacyMedia = args.includes("--legacy-media-branch");
-assert(args.every(arg => arg.startsWith("--case=") || ["--legacy-quality-predicate", "--legacy-media-branch"].includes(arg)), "known arguments");
+assert(args.every(arg => arg.startsWith("--case=")), "known arguments");
 const root = new URL("../src/modules/short-videos/server/", import.meta.url);
 const read = name => fs.readFileSync(new URL(name, root), "utf8").replace(/\r\n/g, "\n");
 const dataUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 
-// The old quality predicate is a controlled dependency negative, retaining the
-// fixed media intersection. Both controls execute SQL and fail behavior/plan
-// assertions; neither uses a source-marker assertion as its failure evidence.
 function oldQualityWhere(quality, prefix = "") {
   const pixels = `${prefix}actual_pixels`;
   return {
@@ -34,7 +29,7 @@ function oldQualityWhere(quality, prefix = "") {
   }[quality] || "";
 }
 
-async function modules({ oldPredicate = false, oldMedia = false } = {}) {
+async function modules({ oldPredicate = false } = {}) {
   let contract = read("query-contract.js");
   if (oldPredicate) {
     const start = contract.indexOf("export function actualVideoQualityWhere(");
@@ -49,14 +44,13 @@ async function modules({ oldPredicate = false, oldMedia = false } = {}) {
       .replace('"./constants.js"', JSON.stringify(new URL("constants.js", root).href))
       .replace('"./schema.js"', JSON.stringify(new URL("schema.js", root).href));
     if (pageUrl) source = source.replace('"./list-page-queries.js"', JSON.stringify(pageUrl));
-    if (oldMedia) source = source.replaceAll('    }\n    if (filter.media !== "all") {', '    } else if (filter.media !== "all") {');
     return dataUrl(source);
   };
   const pageUrl = moduleUrl("list-page-queries.js");
   return { contract: await import(contractUrl), page: await import(pageUrl), navigation: await import(moduleUrl("navigation-queries.js", pageUrl)) };
 }
 
-const actual = await modules({ oldPredicate: legacyPredicate, oldMedia: legacyMedia });
+const actual = await modules();
 const oldPredicateModules = await modules({ oldPredicate: true });
 const COLUMNS = "id, media_type, actual_pixels, digg_count, comment_count, collect_count, share_count, duration_ms, size_bytes, liked_at, published_at, liked_sort_time, liked_sort_at, last_watched_at";
 const qualityNames = ["4k", "1440p", "1080p", "720p", "below720p", "unknown"];

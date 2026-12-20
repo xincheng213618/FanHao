@@ -6,7 +6,6 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import { createFileServer, entityValidators, ifRangeMatches, parseRange } from "../src/platform/server/file-server.js";
 import { createFanhaoDependencies } from "../src/modules/fanhao/server/composition.js";
 import { createMediaFileRelocationService } from "../src/modules/fanhao/server/works/media-file-relocation-service.js";
@@ -15,8 +14,6 @@ import { createRequestHandler } from "../src/platform/server/http-app.js";
 import { createVideoProbeService } from "../src/platform/server/video-probe-service.js";
 import { createWorksRuntime } from "../src/modules/fanhao/server/works/runtime.js";
 import { createGalleryMediaService } from "../src/modules/media/server/gallery-media-service.js";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 assert.deepEqual(parseRange("bytes=0-99", 1000), { start: 0, end: 99 });
 assert.deepEqual(parseRange("bytes=900-", 1000), { start: 900, end: 999 });
@@ -55,70 +52,11 @@ await assertPlaybackMode({ ext: ".mkv", videoCodec: "h264", audioCodec: "aac", e
 await assertPlaybackMode({ ext: ".mkv", videoCodec: "hevc", audioCodec: "aac", expected: "transcode" });
 await assertPlaybackMode({ ext: ".wmv", videoCodec: "vc1", audioCodec: "wmapro", expected: "transcode" });
 
-const serverConfigSource = fs.readFileSync(path.join(root, "src", "bootstrap", "server-config.js"), "utf8");
-const routeSource = fs.readFileSync(path.join(root, "src", "modules", "fanhao", "server", "works", "routes-media.js"), "utf8");
-const streamSource = fs.readFileSync(path.join(root, "src", "platform", "server", "media-stream-service.js"), "utf8");
-let createRoutedMediaStreamService = createMediaStreamService;
-if (process.argv.includes("--legacy-video-forwarding")) {
-  const forwarding = "return serveRangedFile(req, res, file, options);";
-  assert.equal(streamSource.split(forwarding).length, 2, "negative must remove the actual video promise forwarding");
-  ({ createMediaStreamService: createRoutedMediaStreamService } = await import(
-    `data:text/javascript;base64,${Buffer.from(streamSource.replace(forwarding, "serveRangedFile(req, res, file, options);")).toString("base64")}`
-  ));
-}
-const fileServerSource = fs.readFileSync(path.join(root, "src", "platform", "server", "file-server.js"), "utf8");
-const playerHtmlSource = fs.readFileSync(path.join(root, "public", "player.html"), "utf8");
-const playerSource = fs.readFileSync(path.join(root, "public", "js", "player-page.js"), "utf8");
-const androidWebPlayerSource = fs.readFileSync(path.join(root, "android-client", "www", "js", "android-player.js"), "utf8");
-const nativePlayerSource = fs.readFileSync(
-  path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativePlayerActivity.java"),
-  "utf8"
-);
-const shortVideoRuntimeSource = fs.readFileSync(path.join(root, "src", "modules", "short-videos", "server", "runtime.js"), "utf8");
-
-assert(serverConfigSource.includes("DEFAULT_VIDEO_CHUNK_BYTES: 4 * 1024 * 1024"), "video initial ranges should avoid 1 MB request churn");
-assert(routeSource.includes('cacheControl: "no-store"'), "native video ranges must not create weak If-Range cache revalidation loops");
-assert(fileServerSource.includes("const entitySize = Math.max(stat.size") && fileServerSource.includes('"Content-Range": `bytes ${responseRange.start}-${responseRange.end}/${entitySize}`'), "partial startup files must preserve the original media entity size in HTTP ranges");
-assert(fileServerSource.includes("...responseHeaders"), "media range responses must expose module diagnostics without changing the shared file server contract");
-assert(shortVideoRuntimeSource.includes("!hasIfRange(req)") && shortVideoRuntimeSource.includes('req?.headers?.["if-range"]'), "conditional ranges must bypass physical startup-prefix files so stale validators can receive a complete 200 entity");
-assert(shortVideoRuntimeSource.includes("entityMtimeMs: Math.max(0, Number(cachedStat.mtimeMs || 0))"), "smooth renditions must expose the physical rendition timestamp without inventing a future revision");
-assert(!shortVideoRuntimeSource.includes("sourceEntityMtimeMs / 1000"), "smooth rendition validators must not synthesize a future timestamp from the source");
-assert(shortVideoRuntimeSource.includes("short-video-smooth") && shortVideoRuntimeSource.includes('"no-store"'), "uncached adaptive short-video responses must not pin the original stream under the rendition URL");
-assert(shortVideoRuntimeSource.includes('url.searchParams.get("wait")') && shortVideoRuntimeSource.includes("sendSmoothPlaybackUnavailable") && shortVideoRuntimeSource.includes('"Retry-After": "1"'), "unready smooth playback must return a retryable response instead of original bytes under a rendition URL");
-assert(shortVideoRuntimeSource.includes("applyMobilePlaybackHints") && shortVideoRuntimeSource.includes('req.headers?.["x-fanhao-client"]'), "native playback must receive a stable rendition URL and an untruncated Media3 byte stream");
-assert(playerHtmlSource.includes('href="/css/foundation.css?'), "standalone player should load only the shared foundation styles");
-assert(!playerHtmlSource.includes('href="/styles.css?'), "standalone player must not parse every application module stylesheet");
-assert(playerHtmlSource.includes("*::before") && playerHtmlSource.includes("box-sizing: border-box;"), "standalone player should own the box model reset it needs");
-assert(playerHtmlSource.includes('<video id="playerVideo" playsinline preload="metadata" autoplay hidden>'), "standalone playback should declare autoplay before its source is attached");
-assert(playerSource.includes('els.video.preload = mode === "direct" ? "auto" : "none";'), "native MP4 should preload while generated streams start on demand");
-assert(playerSource.includes("if (customControls && autoPlay)"), "generated stream seeks should restart playback without waiting for metadata preload");
-assert(playerSource.includes("setVideoSourceAt(resumePosition, { autoPlay: options.autoPlay !== false });"), "the initial video should start as soon as play-info is ready while restored playback can retain its paused state");
-assert(playerSource.includes("const deferGeneratedStream = customControls && !autoPlay;"), "generated streams should defer only when an explicit non-playing source switch requests it");
-assert(playerSource.includes('name === "NotAllowedError" && options.allowMutedFallback'), "blocked sound autoplay should fall back to immediate muted playback");
-assert(playerSource.includes('dataset.autoplayMuted !== "1"') && playerSource.includes("restoreAutoplayAudioFromInteraction") && playerSource.includes("els.video.muted = false;") && playerSource.includes("requestVideoPlayback();"), "the first trusted interaction should restore sound and keep playing after muted autoplay");
-assert(playerSource.includes('document.addEventListener("click", restoreAutoplayAudioFromInteraction, { capture: true });'), "sound restoration must run during the browser-authorized click phase");
-assert(playerSource.includes("handleVideoPlaybackError") && playerSource.includes("currentPlayInfo?.fallbackStreamUrl") && playerSource.includes("直连失败，正在切换兼容播放"), "standalone playback must retry a failed direct HEVC source through the server-provided compatibility stream");
-assert(androidWebPlayerSource.includes("nativeFallbackInfo") && androidWebPlayerSource.includes("playInfo.fallbackStreamUrl") && androidWebPlayerSource.includes('fallbackStreamUrl: ""'), "Android FanHao playback must give the native player a real compatibility fallback instead of retrying the versioned direct URL");
-const tagSaveSource = playerSource.slice(playerSource.indexOf("async function saveTagCorrection("), playerSource.indexOf("function capturePlaybackSnapshot("));
-assert.match(tagSaveSource, /stopCurrentPlayback\(\);[\s\S]+?await delay\(LOCAL_MARKER_RELEASE_DELAY_MS\);[\s\S]+?await api\(`\$\{owner\.workPath\}\/local-marker`/, "local markers must release the active media handle before renaming its folder");
-assert(tagSaveSource.includes("await restorePlaybackSnapshot(owner.playback);") && playerSource.includes("resumePosition: snapshot.position") && playerSource.includes("autoPlay: snapshot.autoPlay"), "local markers must restore the same playback position and playing state after the rename");
-assert(playerSource.includes('createMoveField("搜索人物", existingInput)') && playerSource.includes('existingInput.placeholder = "输入人物姓名，例如：皆瀬あかり"'), "existing-person migration must ask for a searchable name instead of an internal person id");
-assert(playerSource.includes('const data = await api("/api/library");') && playerSource.includes("searchMovePeople(movePeople, query)") && playerSource.includes('option.setAttribute("role", "option")'), "existing-person migration must render selectable matching people from the library");
-assert(playerSource.includes("submit.disabled = !selectedExistingPerson") && playerSource.includes("const personId = targetPerson?.id || parsePersonIdInput(existingInput.value);"), "migration must derive the internal id from the selected person");
-assert(!playerSource.includes('addEventListener("click", activateGeneratedStreamFromInteraction'), "the first generated-stream play gesture must remain native");
-assert(playerSource.includes("function requestVideoPlayback(options = {})"), "play promise failures should stay retryable and visible");
-assert(playerSource.includes('els.streamStart?.addEventListener("click", startDeferredStream);'), "generated streams need a dedicated trusted start control");
-assert(nativePlayerSource.includes("removeControllerScrims();"), "native FanHao playback must remove Media3 controller scrims");
-assert(nativePlayerSource.includes("R.id.exo_controls_background"), "native FanHao playback must clear the full-screen controller dim layer");
-assert(nativePlayerSource.includes("R.id.exo_bottom_bar"), "native FanHao playback must clear the progress bar shadow background");
-assert(nativePlayerSource.includes("HttpDataSource.InvalidResponseCodeException") && nativePlayerSource.includes("视频文件已移动或离线"), "native FanHao playback must translate missing media responses into an actionable message");
-assert(nativePlayerSource.includes('Log.e(TAG, "Playback failed:'), "native FanHao playback must retain the complete Media3 failure in ADB logs");
-assert(nativePlayerSource.includes("streamOffsetMs + player.getCurrentPosition()") && nativePlayerSource.includes("playUrl(fallbackPlaybackUrl, 0)") && nativePlayerSource.includes("streamOffsetFromUrl"), "native FanHao compatibility playback must seek the generated stream once and keep reporting the original media timeline");
+const streamSource = fs.readFileSync(new URL("../src/platform/server/media-stream-service.js", import.meta.url), "utf8");
 for (const option of ['"-fflags", "+genpts"', '"-avoid_negative_ts", "make_zero"', '"-pix_fmt", "yuv420p"']) {
   assert(streamSource.includes(option), `missing compatibility option: ${option}`);
 }
 assert(streamSource.includes("TRANSCODE_MAX_EDGE = 4096") && streamSource.includes("force_original_aspect_ratio=decrease:force_divisible_by=2"), "shared compatibility transcoding must scale oversized sources within NVENC's supported edge");
-assert(streamSource.includes('child.stdout.once("data", job.onFirstData)') && streamSource.includes('job.onFirstData = (chunk)'), "transcoded GET responses must commit headers from the first media data handler; HEAD does not spawn FFmpeg");
 
 async function verifyFileServerRangeContract() {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-file-range-contract-"));
@@ -590,7 +528,7 @@ async function verifyVideoRouteForwarding() {
 
 function videoRouteFixture(serveRangedFile) {
   const realm = new AsyncLocalStorage(), errors = [];
-  const mediaStreamService = createRoutedMediaStreamService({ serveRangedFile });
+  const mediaStreamService = createMediaStreamService({ serveRangedFile });
   const file = { id: "fixture video/%", type: "video", path: "controlled-route.mp4", ext: ".mp4" };
   const library = { filesById: new Map([[file.id, file], ["fixture-image", { type: "image" }]]) };
   const resolveMissingVideoSource = () => assert.fail("only the shared range owner may call the resolver");

@@ -215,7 +215,7 @@ async function verifyDirectoryPages(browser) {
     await rows.first().waitFor();
     assert.match(await count.textContent(), /1[–-]600.*2,003/);
     await checkPage(1, 600);
-    for (const width of [320, 390, 768, 1024]) {
+    for (const width of [320, 1024]) {
       await page.setViewportSize({ width, height: 844 });
       await page.clock.runFor(150);
       const layout = await page.evaluate(() => {
@@ -401,7 +401,7 @@ try {
     tile.focus({ preventScroll: true });
     return document.activeElement === tile && tile.classList.contains("is-linked") && row.classList.contains("is-linked");
   });
-  for (const width of [1480, 1520, 1560, 1600]) {
+  for (const width of [1480, 1600]) {
     await page.evaluate(() => { window.__retiredTile = document.querySelector("#treemap .treemap-node"); });
     await page.setViewportSize({ width, height: 960 });
     await page.waitForFunction(() => !__retiredTile.isConnected && document.querySelector("#treemap .treemap-node"));

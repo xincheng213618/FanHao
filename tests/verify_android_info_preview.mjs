@@ -12,21 +12,7 @@ import { createWorkPageDataService } from "../android-client/www/modules/fanhao/
 // Entire current factory with real account revision guards and detail helpers.
 // DOM, frames and read completion are controlled; aborted reads deliberately
 // settle late. No library, real account, filesystem data or device is accessed.
-let source = fs.readFileSync(new URL("../android-client/www/js/info-preview.js", import.meta.url), "utf8");
-if (process.argv.includes("--legacy-ownership")) {
-  for (const [before, after] of [["if (!isCurrent()) return;", "if (false) return;"],
-    ['if (!isCurrent() || error?.name === "AbortError") return;', 'if (error?.name === "AbortError") return;']]) {
-    assert.equal(source.split(before).length, 2); source = source.replace(before, after);
-  }
-}
-if (process.argv.includes("--legacy-panel-ownership")) {
-  assert.equal(source.split("if (ownsPanel()) renderInfoPreview").length, 2);
-  source = source.replace("if (ownsPanel()) renderInfoPreview", "if (true) renderInfoPreview");
-}
-if (process.argv.includes("--legacy-reveal")) {
-  assert.equal(source.split("if (isCurrent()) mount.scrollIntoView").length, 2);
-  source = source.replace("if (isCurrent()) mount.scrollIntoView", "if (true) mount.scrollIntoView");
-}
+const source = fs.readFileSync(new URL("../android-client/www/js/info-preview.js", import.meta.url), "utf8");
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const flush = async () => { for (let turn = 0; turn < 20; turn++) await Promise.resolve(); };
 const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");

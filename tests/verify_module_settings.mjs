@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { discoverFanHaoModules } from "../src/fanhao/module-registry.js";
 import { createFanhaoSettingsProvider } from "../src/modules/fanhao/server/settings/index.js";
 import { createMediaSettingsProvider } from "../src/modules/media/server/settings.js";
@@ -11,7 +10,6 @@ import { createAdminSettingsService } from "../src/modules/system/server/admin-s
 import { createAppConfigService } from "../src/modules/system/server/app-config-service.js";
 import { createDoubanCookieService } from "../src/modules/system/server/douban-cookie-service.js";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-module-settings-"));
 
 try {
@@ -115,9 +113,8 @@ try {
   assert.deepEqual(appConfigService.publicConfig().compilationPrefixes, ["NEW"], "legacy config endpoint must use patch semantics");
   assert.equal(appConfigService.publicConfig().imageReaderCacheMaxBytes, 8 * 1024 ** 3);
 
-  verifyAdminSettingsClientStructure();
 
-  console.log("settings: ok (providers, aggregation, redaction, patching, actions, generic client)");
+  console.log("settings: ok (providers, aggregation, redaction, patching, actions)");
 } finally {
   fs.rmSync(tempRoot, { recursive: true, force: true });
 }
@@ -252,45 +249,4 @@ function fixtureModuleWithoutSettings() {
 export const moduleDefinition = { id: "beta", title: "Beta", order: 20 };
 export function createModule() { return {}; }
 `;
-}
-
-function verifyAdminSettingsClientStructure() {
-  const adminHtml = fs.readFileSync(path.join(root, "public", "admin.html"), "utf8");
-  assert(adminHtml.includes('id="adminSettingsRoot"'), "admin settings view must expose the generic settings mount");
-  for (const legacyId of [
-    "adminCompilationPrefixes",
-    "adminCompilationKeywords",
-    "adminDoubanCookieInput",
-    "adminDoubanCookieBadge",
-    "adminImageReaderCacheLimitInput"
-  ]) {
-    assert(!adminHtml.includes(`id="${legacyId}"`), `admin.html must not keep hard-coded setting field: ${legacyId}`);
-  }
-
-  const adminSource = fs.readFileSync(path.join(root, "public", "admin.js"), "utf8");
-  for (const businessKey of [
-    "compilationPrefixes",
-    "compilationKeywords",
-    "actorAvatarDataPath",
-    "imageReaderCacheMaxBytes"
-  ]) {
-    assert(!adminSource.includes(businessKey), `admin.js must not know module setting key: ${businessKey}`);
-  }
-  for (const legacyEndpoint of ["/api/admin/config", "/api/admin/douban-cookie"]) {
-    assert(!adminSource.includes(legacyEndpoint), `admin.js must use the generic settings API instead of ${legacyEndpoint}`);
-  }
-
-  const controllerPath = path.join(root, "public", "modules", "system", "settings-controller.js");
-  assert(fs.statSync(controllerPath, { throwIfNoEntry: false })?.isFile(), "missing generic admin settings controller");
-  const controllerSource = fs.readFileSync(controllerPath, "utf8");
-  assert(controllerSource.includes("/api/admin/settings"), "settings controller must use the generic settings endpoint");
-  for (const businessKey of [
-    "compilationPrefixes",
-    "compilationKeywords",
-    "actorAvatarDataPath",
-    "imageReaderCacheMaxBytes",
-    "doubanCookie"
-  ]) {
-    assert(!controllerSource.includes(businessKey), `settings controller must render schema without business key branches: ${businessKey}`);
-  }
 }

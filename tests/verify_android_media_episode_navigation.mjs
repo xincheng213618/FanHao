@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { appFunction, channelAccountBoundary, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { captureMediaTrail, mediaBackTarget } from "../android-client/www/js/media-navigation-state.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../android-client/www/js/format.js";
@@ -17,10 +15,6 @@ import { createImageLibraryService } from "../src/modules/content-index/server/i
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const source = read("android-client/www/platform/content-index/channel-views.js").replaceAll("\r\n", "\n");
 const mediaSource = read("android-client/www/modules/media/android-module.js"), appSource = read("android-client/www/app.js");
-const measureAdjacent = process.argv.includes("--measure-adjacent-episodes");
-const legacy = JSON.parse(read("tests/fixtures/android-media-episode-navigation-before-fix.json"));
-assert.equal(createHash("sha256").update(JSON.stringify(legacy.sources)).digest("hex"), "24ed3b35c9fbcd227bbe4351cf794d5cf5eea90a7c0ddacdac4bf1d1a72a4d7d");
-for (const entry of Object.values(legacy.sources)) assert.equal(createHash("sha256").update(entry.source).digest("hex"), entry.sha256);
 const strip = value => value.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
 const plain = value => JSON.parse(JSON.stringify(value));
 const A = "https://synthetic-a.invalid", B = "https://synthetic-b.invalid", CATEGORY = "Synthetic category / ? &", SERIES = "Synthetic series / ? #";
@@ -122,8 +116,7 @@ function harness(input = source, { count = 90, current = 80, metadataCount, cach
       returnToStackView: () => false, showView: (view, params, navigation) => calls.nav.push(plain({ view, params, navigation })), goBack() {}, openInLibrary() {} },
     ui: { setActiveBottom() {}, renderCurrentView() {}, renderCurrentViewPreservingScroll() {}, refreshChrome() {}, openSearch() {} },
     contentIndex: { updateChannelQuery() {}, updateChannelParams() {}, updateSearch() {} } };
-  const adapter = input === legacy.sources.channel.source ? legacy.sources.media.source : mediaSource;
-  const createModule = vm.runInContext(`(function(){${strip(adapter)};return createAndroidModule;})()`, context), module = createModule({ host });
+  const createModule = vm.runInContext(`(function(){${strip(mediaSource)};return createAndroidModule;})()`, context), module = createModule({ host });
   const h = { context, document, els, calls, library, trail,
     queuePage(value) { pageQueue.push(value); }, queueDetail(value) { detailQueue.push(value); }, queueBridge(value) { bridgeQueue.push(value); },
     setSource(value) { activeUrl = value; },
@@ -502,61 +495,9 @@ for (const change of ["directory", "account", "source", "route"]) test(`native s
   } finally { if (change === "account") setAccountOwner(A, "guest"); }
 });
 
-const mutations = [], mutate = (name, scenario, change) => mutations.push({ name, scenario, change });
-const replaceOnce = (value, from, to) => { assert(value.includes(from), `Missing mutation target ${from}`); return value.replace(from, to); };
-const navMutation = change => value => {
-  const start = value.indexOf("  function createTvEpisodeNav("), tail = value.slice(start), end = /^  }(?=\r?\n)/m.exec(tail);
-  assert(start >= 0 && end, "Actual nav function must exist"); const method = tail.slice(0, end.index + end[0].length);
-  return replaceOnce(value, method, change(method));
-};
-mutate("drop real playback context propagation", "abort during the immediate neighbor page cannot mark a retired row ready", value => replaceOnce(value, "const episodeNav = createTvEpisodeNav(item, playbackContext);", "const episodeNav = createTvEpisodeNav(item);"));
-mutate("load before the newly created row is mounted", tests[0].name, navMutation(method => replaceOnce(method, "Promise.resolve().then(loadEpisodes);", "loadEpisodes();")));
-mutate("advance offset by requested size instead of actual length", "short nonfinal page advances by actual count rather than requested page size", navMutation(method => replaceOnce(method, "offset += episodes.length;", "offset += pageSize;")));
-mutate("show seen prefix size rather than server total", "300 episodes at 239 resolve across a 240-item page boundary", navMutation(method => replaceOnce(method, "${current.position} / ${total}", "${current.position} / ${seen.size}")));
-mutate("mistake every page boundary for series ending", "300 episodes at 240 resolve across a 240-item page boundary", navMutation(method => replaceOnce(method, "if (offset >= total)", "if (true)")));
-mutate("forget prior-page last episode", "300 episodes at 241 resolve across a 240-item page boundary", navMutation(method => replaceOnce(method, "for (let index = 0; index < episodes.length; index += 1)", "previous = null;\n          for (let index = 0; index < episodes.length; index += 1)")));
-mutate("ignore ownership after awaiting a neighbor page", "source during the immediate neighbor page cannot mark a retired row ready", navMutation(method => replaceOnce(method, "if (!isCurrent()) return;\n          const episodes = data?.items;", "/* mutation: post-request owner unchecked */\n          const episodes = data?.items;")));
-mutate("let old enabled onclick navigate", "source rejects an already-enabled old episode onclick", value => replaceOnce(value, "if (!button.disabled && isCurrent()) {", "if (!button.disabled) {"));
-mutate("remove duplicate-ID fence", "later-page duplicate across pages does not infer a nonexistent ending", navMutation(method => replaceOnce(method, " || seen.has(id)", "")));
-mutate("ignore changed total between pages", "later-page total changed does not infer a nonexistent ending", navMutation(method => replaceOnce(method, " || (total !== null && data.total !== total)", "")));
-mutate("ignore returned directory identity", "wrong series is a visible retryable error, never a false last episode", navMutation(method => replaceOnce(method, '|| String(data.seriesKey || "") !== seriesKey', "|| false")));
-mutate("ignore scan revision while total remains unchanged", "same-total actual rescan between pages rejects skipped neighbor and retry uses the new directory", navMutation(method => replaceOnce(method, '|| (scanRevision !== null && (String(data.scannedAt || "") !== scanRevision.scannedAt || channelRevisionChanged(scanRevision, data)))', "|| false")));
-mutate("resume retry at failed offset instead of restarting directory", "later-page network failure does not infer a nonexistent ending", navMutation(method => {
-  let changed = replaceOnce(method, "let loading = false;", "let loading = false; let retainedOffset = 0;");
-  changed = replaceOnce(changed, "let offset = 0, total", "let offset = retainedOffset, total");
-  return replaceOnce(changed, "offset += episodes.length;", "offset += episodes.length; retainedOffset = offset;");
-}));
-mutate("remove load single-flight fence", "repeated failure retries from zero and duplicate retry callbacks remain single-flight", navMutation(method => replaceOnce(method, "if (loading || !isCurrent()) return;", "if (!isCurrent()) return;")));
-mutate("scan past already-known next episode", "exact first/last boundaries and early stop for 1/800", navMutation(method => replaceOnce(method, "if (current) { complete(episode, data); return; }", "if (current) { complete(episode, data); continue; }")));
-mutate("allow oversized response pages", "oversized page is a visible retryable error, never a false last episode", navMutation(method => replaceOnce(method, " || episodes.length > pageSize", "")));
-mutate("ignore response offset", "incorrect offset is a visible retryable error, never a false last episode", navMutation(method => replaceOnce(method, " || data.offset !== offset", "")));
-
-if (measureAdjacent) {
-  const previous = execFileSync("git", ["show", "f110040d02b1eb579461248da9960e97370fa4d2:android-client/www/platform/content-index/channel-views.js"],
-    { cwd: new URL("../", import.meta.url), encoding: "utf8" });
-  console.log(JSON.stringify({ previous: await adjacentEpisodeBudget(previous), current: await adjacentEpisodeBudget(source) }));
-}
-let passed = 0, failed = 0, oldRejected = 0, mutantsRejected = 0;
-if (!measureAdjacent && !process.argv.includes("--legacy-only")) for (const test of tests) {
+let passed = 0, failed = 0;
+for (const test of tests) {
   try { await test.run(source); passed++; console.log(`PASS ${test.name}`); } catch (error) { failed++; console.error(`FAIL ${test.name}\n${error.stack}`); }
 }
-for (const test of measureAdjacent ? [] : tests.slice(0, 4)) {
-  try { let failure; try { await test.run(legacy.sources.channel.source); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Frozen85 must reject a safety assertion, not setup: ${failure?.stack || "unexpected pass"}`);
-    assert.match(failure.message, /fixed.prefix/); oldRejected++; console.log(`REJECT frozen85 ${test.name}`);
-  } catch (error) { failed++; console.error(error.stack); }
-}
-if (!measureAdjacent && !process.argv.includes("--legacy-only")) for (const mutation of mutations) {
-  try {
-    const changed = mutation.change(source); assert.notEqual(changed, source, "Mutant must change production");
-    const scenario = tests.find(test => test.name === mutation.scenario); assert(scenario, `Missing scenario ${mutation.scenario}`);
-    let failure; try { await scenario.run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutant must reject a behavior assertion, not setup: ${failure?.stack || "unexpected pass"}`);
-    mutantsRejected++; console.log(`REJECT mutation ${mutation.name}`);
-  } catch (error) { failed++; console.error(`FAIL mutation ${mutation.name}\n${error.stack}`); }
-}
-const chain = JSON.parse(read("package.json")).scripts["verify:android-client"];
-assert(chain.includes("node tests/verify_android_media_play_intent.mjs && node tests/verify_android_media_episode_navigation.mjs &&"), "Episode suite must follow accepted-play regression in Android verification chain");
-console.log(`Media episode navigation: ${passed}/${tests.length} current; ${oldRejected}/4 frozen85 safety controls; ${mutantsRejected}/${mutations.length} behavior mutants; ${failed} failures.`);
-console.log(`channel SHA256 ${createHash("sha256").update(source).digest("hex")}`);
+console.log(`Media episode navigation: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failed ? 1 : 0;

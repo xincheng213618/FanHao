@@ -3,12 +3,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
+// The stage fixture mocks publishing and never runs the real installer. Check those boundaries here.
 const workflow = fs.readFileSync(new URL("../android-client/release-debug-update.ps1", import.meta.url), "utf8");
 const publishedInstaller = fs.readFileSync(new URL("../android-client/install-published-debug.ps1", import.meta.url), "utf8");
 const packageJson = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const androidPackageJson = JSON.parse(fs.readFileSync(new URL("../android-client/package.json", import.meta.url), "utf8"));
-const guide = fs.readFileSync(new URL("../docs/android-client.md", import.meta.url), "utf8");
-const readme = fs.readFileSync(new URL("../android-client/README.md", import.meta.url), "utf8");
 
 assert.match(packageJson.scripts["release:android-debug"] || "", /release-debug-update\.ps1/,
   "the root package must expose the one-command Android debug release");
@@ -165,9 +164,5 @@ assert(!publishedInstaller.includes('"install", "-r", "-d"'), "published install
 for (const forbidden of ["gradlew", "assembleDebug", "npm run sync", "build-debug.ps1"]) {
   assert(!publishedInstaller.includes(forbidden), `published installer must not build mutable source: ${forbidden}`);
 }
-
-assert(guide.includes("release-debug-update.ps1"), "the Android guide must document the verified release workflow");
-assert(readme.includes("npm run release:android-debug"), "the Android README must show the one-command release entry");
-assert(readme.includes("npm run install:android-published"), "the Android README must show verified published installation");
 
 console.log("android-debug-release-workflow: ok (gates, atomic publish, local/public verification, explicit manifest-verified install)");

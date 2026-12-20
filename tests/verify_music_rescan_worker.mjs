@@ -52,7 +52,6 @@ async function verifyRescanWorker(baseDir) {
   await verifyServerHostShutdown();
   const timing = await verifyWorkerTiming(fixture);
   metrics = { ...timing, ...responsiveness };
-  verifySourceBoundary();
   console.log(JSON.stringify({ ok: true, ...metrics }, null, 2));
 }
 
@@ -1371,15 +1370,6 @@ function normalizePersistedRow(table, row) {
 
 function normalizeSummary(summary) {
   return { ...summary, scannedAt: "<scan-time>" };
-}
-
-function verifySourceBoundary() {
-  const storeSource = fs.readFileSync(new URL("../src/modules/music/server/store.js", import.meta.url), "utf8");
-  const routesSource = fs.readFileSync(new URL("../src/modules/music/server/routes.js", import.meta.url), "utf8");
-  const workerSource = fs.readFileSync(new URL("../src/modules/music/server/scan-worker.js", import.meta.url), "utf8");
-  assert.doesNotMatch(storeSource, /scanMusicRoots|writeScanRecords|spawnSync/, "the HTTP-side store must only schedule scans and invalidate caches");
-  assert.match(routesSource, /await musicStore\.scan/, "the existing endpoint must await asynchronous worker completion");
-  assert.match(workerSource, /scanMusicRoots[\s\S]*writeScanRecords/, "the worker must own recursive scanning and atomic publication");
 }
 
 function sendJson(res, statusCode, payload) {

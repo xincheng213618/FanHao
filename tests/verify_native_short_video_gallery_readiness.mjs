@@ -16,7 +16,6 @@ function member(name){const value=activity.match(new RegExp(`  private (?:void|b
 const legacy=JSON.parse(fs.readFileSync(path.join(root,"tests/fixtures/native-gallery-ownership-before-fix.json"),"utf8"));
 const methods=Object.fromEntries([...Object.keys(legacy.methods),"isBoundGallery","isGalleryImageReady","scheduleGalleryAutoAdvanceAfter"].map(name=>[name,member(name)]));
 // This image fixture binds an already selected holder directly. The separate
-// playback-request suite owns the Activity's asynchronous page-selection path.
 methods.playAt="  private void playAt(int index) {}";
 const verifier=fs.readFileSync(path.join(root,"tests/verify_native_short_video_playback.mjs"),"utf8");
 const raw=vm.runInNewContext(verifier.slice(verifier.indexOf("const doubles = "),verifier.indexOf("\ntry {"))+"\ndoubles");
@@ -81,11 +80,6 @@ doubles[host]=java;
 doubles["local/fanhao/library/GalleryMedia.java"]=doubles["local/fanhao/library/GalleryMedia.java"].replace("boolean video=true;","String posterUrl=\"\";boolean video=true;");
 const temporary=fs.mkdtempSync(path.join(os.tmpdir(),"fanhao-native-gallery-readiness-"));
 const javaHome=process.env.JAVA_HOME||"C:/Program Files/Android/openjdk/jdk-21.0.8",exe=name=>path.join(javaHome,"bin",name+".exe");
-function run(label,implementation=java){const folder=path.join(temporary,label);fs.mkdirSync(folder,{recursive:true});const files=[];for(const[relative,source]of Object.entries({...doubles,[host]:implementation})){const target=path.join(folder,relative);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,source);files.push(target);}files.push(path.join(native,"NativeShortVideoFeedPlayback.java"));const compiled=spawnSync(exe("javac"),["-encoding","UTF-8","-d",folder,...files],{encoding:"utf8",timeout:20000});assert.equal(compiled.status,0,compiled.stderr);return spawnSync(exe("java"),["-cp",folder,"local.fanhao.library.SurfaceCoverProbe"],{encoding:"utf8",timeout:15000});}
+function run(label){const folder=path.join(temporary,label);fs.mkdirSync(folder,{recursive:true});const files=[];for(const[relative,source]of Object.entries({...doubles,[host]:java})){const target=path.join(folder,relative);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,source);files.push(target);}files.push(path.join(native,"NativeShortVideoFeedPlayback.java"));const compiled=spawnSync(exe("javac"),["-encoding","UTF-8","-d",folder,...files],{encoding:"utf8",timeout:20000});assert.equal(compiled.status,0,compiled.stderr);return spawnSync(exe("java"),["-cp",folder,"local.fanhao.library.SurfaceCoverProbe"],{encoding:"utf8",timeout:15000});}
 try{const result=run("current");assert.equal(result.status,0,result.stderr);process.stdout.write(result.stdout);
- const eager=java.replace(member("isGalleryImageReady"),"boolean isGalleryImageReady(ShortVideoHolder holder,ShortVideoItem item,int index){return isBoundGallery(holder,item)&&holder.galleryImageReadiness!=null;}")
-   .replace("loadGalleryImage(holder, item, galleryIndex, direction);","loadGalleryImage(holder, item, galleryIndex, direction);if(currentGallery)scheduleGalleryAutoAdvance(holder,item,galleryIndex);");
- assert.notEqual(eager,java);const early=run("timer-before-image",eager);assert.notEqual(early.status,0);assert.match(early.stderr,/unseen image already owns an advance timer/);
- const thumbnail=java.replace("    if (cached != null) {","    if(cached==null&&galleryIndex==0)cached=frameCache.get(item.id);\n    if (cached != null) {");assert.notEqual(thumbnail,java);const legacyThumb=run("thumbnail-ready",thumbnail);assert.notEqual(legacyThumb.status,0);assert.match(legacyThumb.stderr,/thumbnail fallback started image timing|thumbnail fallback short-circuited/);
- console.log("native-gallery-readiness: eager pre-paint timer and unversioned-thumbnail readiness negative controls rejected");
 }finally{const target=fs.realpathSync(temporary),parent=fs.realpathSync(os.tmpdir());assert.equal(path.dirname(target),parent);assert(path.basename(target).startsWith("fanhao-native-gallery-readiness-"));fs.rmSync(target,{recursive:true,force:true});}

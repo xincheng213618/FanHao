@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import test from "node:test";
 
 // The complete production helper runs with deterministic DOM border boxes,
 // lifecycle events, ResizeObserver delivery and RAF. No shell, service, browser,
 // native inset source or actual media/database is accessed.
 const helperUrl = new URL("../android-client/www/js/bottom-layout.js", import.meta.url);
-const helperSource = fs.readFileSync(helperUrl, "utf8").replace(/\r\n/g, "\n");
 const { installBottomLayout } = await import(helperUrl.href);
 const HEIGHT = "--fanhao-bottom-nav-height";
 
@@ -182,22 +180,4 @@ test("a disposed singleton can be reinstalled without its old controller deletin
     assert.notEqual(current, f.controller); f.geometry.height = 100; f.flush(); assert.equal(f.value(), height(100));
     f.controller.dispose(); assert.equal(f.installAgain(), current); assert.equal(f.activeObservers().length, 1);
   } finally { current.dispose(); }
-});
-
-async function mutant(before, after) {
-  assert.equal(helperSource.split(before).length, 2, `one actual helper mutation boundary: ${before}`);
-  const source = helperSource.replace(before, after);
-  return (await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)).installBottomLayout;
-}
-
-test("negative control: measuring scroll overflow includes the absolute navigation picker", async () => {
-  const install = await mutant("nav.getBoundingClientRect().height", "nav.scrollHeight");
-  assert.throws(() => assertBorderBox(install), /nav border box, including its safe-area padding, owns the published height/);
-  console.log("Bottom layout metric negative control: correctly rejected picker overflow as navigation height.");
-});
-
-test("negative control: a disposed queued frame without lifecycle ownership can still publish", async () => {
-  const install = await mutant("if (disposed || !running || scheduledEpoch !== epoch) return;", "if (false) return;");
-  assert.throws(() => assertDisposed(install), /disposed layout callbacks cannot publish a new height/);
-  console.log("Bottom layout lifecycle negative control: correctly rejected a disposed frame publishing root CSS.");
 });

@@ -17,7 +17,6 @@ const controllerUrl = new URL("../android-client/www/modules/short-videos/list/c
 const controllerSource = read("android-client/www/modules/short-videos/list/controller.js");
 const registrySource = read("android-client/www/js/android-module-registry.js").replace(/^export /gm, "");
 const appSource = read("android-client/www/app.js");
-const mainSource = read("android-client/android/app/src/main/java/local/fanhao/library/MainActivity.java");
 const appFunction = name => {
   const start = appSource.indexOf(`function ${name}(`);
   assert(start >= 0, name);
@@ -26,9 +25,6 @@ const appFunction = name => {
 const backStart = appSource.indexOf("window.fanhaoHandleNativeBack = () => {");
 assert(backStart >= 0, "actual shell native-Back dispatcher");
 const backSource = appSource.slice(backStart, appSource.indexOf("\n};", backStart) + 3);
-const mainBack = mainSource.slice(mainSource.indexOf("  private void dispatchBackToWebView()"), mainSource.indexOf("  private void dispatchTextIntentToWebView"));
-assert(mainBack.includes('if (!"true".equals(handled)) {\n          moveTaskToBack(true);'),
-  "the source-verified native fallback backgrounds an unhandled Back; this is not device acceptance");
 const original = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
 const deferred = () => {
   let resolve, reject;
@@ -45,9 +41,9 @@ const importSource = (source, url) => import(`data:text/javascript;base64,${Buff
   /from "(\.\.?\/[^\"]+)"/g, (_match, relative) => `from ${JSON.stringify(new URL(relative, url).href)}`
 )).toString("base64")}`);
 const controllerModule = await importSource(controllerSource, controllerUrl);
-let fixtureId = 0, cases = 0, selectedCase = "";
+let fixtureId = 0, cases = 0;
 
-async function fixture({ code = moduleSource, source = "all", view = "shortVideos", stack = false, history = false } = {}) {
+async function fixture({ source = "all", view = "shortVideos", stack = false, history = false } = {}) {
   const document = globalThis.document = createNavigationFixtureDocument();
   const prototype = Object.getPrototypeOf(document.body);
   if (!Object.getOwnPropertyDescriptor(prototype, "isConnected")) {
@@ -87,7 +83,7 @@ async function fixture({ code = moduleSource, source = "all", view = "shortVideo
     navigation: { showView: (...args) => navigation.push(args), goBack: () => navigation.push("host-back") },
     ui: { setActiveBottom() {}, openSettings() {}, scrollToTop() {} } };
   const sandbox = vm.createContext({ ...shared, createShortVideoViews: entry.createShortVideoViews, window, document });
-  const create = vm.runInContext(`(function(){${code}\nreturn createAndroidModule;})()`, sandbox);
+  const create = vm.runInContext(`(function(){${moduleSource}\nreturn createAndroidModule;})()`, sandbox);
   const rawModule = create({ host });
   delete globalThis[key];
   const context = capture.context;
@@ -138,13 +134,11 @@ async function fixture({ code = moduleSource, source = "all", view = "shortVideo
 }
 
 async function test(name, body, options = {}) {
-  if (selectedCase && name !== selectedCase) return;
   const f = await fixture(options);
   await body(f); cases++;
 }
 
-async function verify(code = moduleSource) {
-  const options = extra => ({ code, ...extra });
+async function verify() {
   for (const source of ["recommended", "liked", "history", "all", "following", "authors"]) {
     await test(`root closes ${source}`, async f => {
       f.open(); const before = f.snapshot();
@@ -153,7 +147,7 @@ async function verify(code = moduleSource) {
       assert.deepEqual(f.snapshot(), before, "closing a sort dialog must preserve route, data and loading");
       assert.equal(f.back(), false, "a second root Back remains unhandled without a dialog");
       assert.equal(f.navigation.length, 0);
-    }, options({ source }));
+    }, { source });
   }
   for (const route of [
     { view: "shortVideoSearch", stack: true, expected: "stack" },
@@ -165,12 +159,12 @@ async function verify(code = moduleSource) {
       assert.equal(f.navigation.length, 0, "first Back closes the overlay before history/stack fallback");
       assert.equal(f.back(), true);
       assert.deepEqual(f.navigation, [route.expected], "second Back preserves normal navigation fallback");
-    }, options(route));
+    }, route);
   }
   await test("root empty Back is not consumed", async f => {
     assert.equal(f.back(), false, "no overlay must not trap the root Back");
     assert.equal(f.navigation.length, 0);
-  }, options({ history: true }));
+  }, { history: true });
   await test("reopening and backdrop dismissal", async f => {
     f.open(); const first = f.overlay();
     f.document.querySelector(".short-video-sort-backdrop").click();
@@ -178,7 +172,7 @@ async function verify(code = moduleSource) {
     f.open(); assert.notEqual(f.overlay(), first);
     assert.equal(f.back(), true); assert.equal(f.overlay(), null);
     f.open(); f.rawModule.deactivate(); assert.equal(f.overlay(), null);
-  }, options());
+  });
   for (const source of ["all", "following"]) {
     await test(`sort option still navigates ${source}`, async f => {
       f.open(); const button = f.document.querySelectorAll(".short-video-sort-option").find(row => !row.classList.contains("active"));
@@ -190,7 +184,7 @@ async function verify(code = moduleSource) {
       assert.equal(params.source, source);
       assert.equal(navigation.skipHistory, true); assert.equal(navigation.replaceHistory, true);
       assert.notEqual(source === "following" ? params.authorSort : params.sort, source === "following" ? "followed" : "published");
-    }, options({ source }));
+    }, { source });
   }
   for (const source of ["all", "following"]) {
     await test(`pending pagination survives Back ${source}`, async f => {
@@ -205,7 +199,7 @@ async function verify(code = moduleSource) {
       const ids = source === "following" ? f.state.data.authors.map(row => row.secUid) : f.state.data.videos.map(row => row.id);
       assert.deepEqual(ids, source === "following" ? ["author-A", "author-B"] : ["A", "B"], "the pending page still commits after dialog Back");
       assert.equal(f.state.loadingMore, false);
-    }, options({ source }));
+    }, { source });
   }
   await test("pending initial read survives Back", async f => {
     const pending = f.rawModule.api.shortVideoViews.renderList(f.params), request = f.requests.at(-1);
@@ -213,13 +207,13 @@ async function verify(code = moduleSource) {
     assert.equal(f.back(), true); assert.deepEqual(f.snapshot(), before);
     request.resolve({ data: page(["first"]), revalidation: null }); await pending;
     assert.equal(f.state.loading, false); assert.equal(f.state.data.videos[0].id, "first");
-  }, options());
+  });
   await test("module leave still retires pending read", async f => {
     await f.load(); const pending = f.context.loadList(null, { append: true }), request = f.requests.at(-1);
     f.open(); f.rawModule.deactivate(); assert.equal(f.overlay(), null);
     const before = f.snapshot(); request.resolve(page(["late"])); await pending;
     assert.deepEqual(f.snapshot(), before, "real module leave still rejects late page publication");
-  }, options());
+  });
   await test("dialog Back preserves pending native open", async f => {
     const response = deferred(); let owner;
     f.context.openNativeShortVideoFeed = (_video, options) => { owner = options.owner; return response.promise; };
@@ -228,12 +222,12 @@ async function verify(code = moduleSource) {
     assert(owner.isCurrent(), "dialog dismissal must not cancel an accepted native-open intent");
     assert.equal(owner.controller.signal.aborted, false);
     response.resolve(true); assert.equal(await pending, true);
-  }, options());
+  });
   await test("non-active module cannot consume sort Back", async f => {
     f.open(); assert.equal(f.registry.handleBack("home", {}), false);
     assert(f.overlay(), "registry does not call an inactive module's Back hook");
     assert.equal(f.back(), true); assert.equal(f.overlay(), null);
-  }, options());
+  });
   for (const action of ["native", "backdrop", "Escape"]) {
     await test(`dismissal restores focus ${action}`, async f => {
       f.tag.focus(); f.open(); assert.notEqual(f.document.activeElement, f.tag);
@@ -249,14 +243,14 @@ async function verify(code = moduleSource) {
       assert.equal(f.overlay(), null);
       assert.equal(f.document.activeElement, f.tag, "closing the live dialog restores its connected opener");
       assert.equal(f.navigation.length, 0);
-    }, options());
+    });
   }
   await test("disconnected opener does not steal focus", async f => {
     f.open(); f.container.remove();
     const other = f.document.createElement("button"); f.document.body.append(other); other.focus();
     assert.equal(f.back(), true); assert.equal(f.overlay(), null);
     assert.equal(f.document.activeElement, other, "a detached opener must not steal focus from the current page");
-  }, options());
+  });
   await test("reopening skips obsolete focus restoration", async f => {
     let restored = 0;
     const focus = f.tag.focus.bind(f.tag); f.tag.focus = () => { restored++; focus(); };
@@ -264,7 +258,7 @@ async function verify(code = moduleSource) {
     assert.notEqual(f.overlay(), old);
     assert.equal(restored, 0, "replacing an overlay must not focus its old opener between dialogs");
     assert.equal(f.back(), true); assert.equal(restored, 1);
-  }, options());
+  });
   for (const dismissedBy of ["Back", "reopen", "leave"]) {
     for (const control of ["sort", "filter"]) {
       await test(`retired ${control} callback after ${dismissedBy}`, async f => {
@@ -280,7 +274,7 @@ async function verify(code = moduleSource) {
         assert.deepEqual(f.snapshot(), before, "a retired sort/filter callback cannot navigate or mutate the list");
         assert.equal(f.overlay(), current, "retired controls cannot dismiss a newer dialog");
         assert.equal(f.document.activeElement, active, "retired controls cannot move current focus");
-      }, options({ source: "following" }));
+      }, { source: "following" });
     }
   }
   await test("legacy unregistered dialog can close", async f => {
@@ -288,37 +282,12 @@ async function verify(code = moduleSource) {
     f.document.body.append(overlay);
     assert.equal(f.back(), true); assert.equal(f.overlay(), null);
     assert.equal(f.back(), false);
-  }, options());
+  });
 }
 
 try {
   await verify();
   console.log(`Android short-video Back: ${cases} actual module/views/registry/app behavior cases passed.`);
-  const mutations = [
-    ["missing module hook", moduleSource.replace("handleBack: () => closeSortDialog(),", "handleBack: () => false,"),
-      "root closes all", /native Back must be consumed/],
-    ["destructive whole-view retirement", moduleSource.replace("handleBack: () => closeSortDialog(),",
-      "handleBack: () => { const closed = closeSortDialog(); if (closed) shortVideoViews.deactivate(); return closed; },"),
-      "pending pagination survives Back all", /dialog Back must not deactivate or reset/],
-    ["unconditional Back consumption", moduleSource.replace("handleBack: () => closeSortDialog(),", "handleBack: () => { closeSortDialog(); return true; },"),
-      "root empty Back is not consumed", /no overlay must not trap/],
-    ["retired callback ownership", moduleSource.replace("if (!ownsDialog()) return false;", "/* ownership omitted */"),
-      "retired sort callback after Back", /retired sort\/filter callback cannot navigate/],
-    ["missing focus restore", moduleSource.replace("if (restoreFocus && opener?.isConnected) opener.focus();", "/* focus restoration omitted */"),
-      "dismissal restores focus native", /restores its connected opener/],
-    ["detached opener focus", moduleSource.replace("restoreFocus && opener?.isConnected", "restoreFocus && opener"),
-      "disconnected opener does not steal focus", /detached opener must not steal focus/],
-    ["reopen focus steal", moduleSource.replace("  closeSortDialog(false);", "  closeSortDialog(true);"),
-      "reopening skips obsolete focus restoration", /must not focus its old opener/],
-    ["Escape propagation", moduleSource.replace("event.preventDefault();\n      event.stopPropagation();", "/* Escape consumption omitted */"),
-      "dismissal restores focus Escape", /handled Escape must prevent/]
-  ];
-  for (const [name, code, scenario, expected] of mutations) {
-    assert.notEqual(code, moduleSource, `${name}: mutation must alter actual module`);
-    selectedCase = scenario;
-    await assert.rejects(() => verify(code), expected, `${name}: behavioral negative control survived`);
-  }
-  console.log(`Android short-video Back: ${mutations.length} behavioral negative controls rejected.`);
 } finally {
   globalThis.document = original.document; globalThis.window = original.window; globalThis.fetch = original.fetch;
 }

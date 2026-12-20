@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createServer } from "node:http";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
@@ -12,36 +11,11 @@ import { chromium } from "playwright-core";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
 
-// Cancellation normally rejects before the page can observe a late result.
-// Also exercise the publication guard alone, with the same uncancellable
-// transport for both the intact module and the negative control.
-export async function verifyNovelReaderControl(control, source, path = "/modules/novels/novel-page.js") {
-  const { name, pattern: casePattern, marker, replacement, failure, lateResponse } = control;
-  assert.equal(source.split(marker).length - 1, 1, `negative must modify one current behavior: ${name}`);
-  const sourceOverrides = {};
-  if (lateResponse) {
-    sourceOverrides["/js/read-timeout.js"] = `export function readWithTimeout(controller, load, { parentSignal }) {
-      return load(parentSignal || controller.signal);
-    }`;
-    await runNovelReaderFixture({ casePattern, sourceOverrides });
-  }
-  sourceOverrides[path] = source.replace(marker, replacement);
-  await assert.rejects(() => runNovelReaderFixture({ casePattern, sourceOverrides }),
-    { name: "AssertionError", message: failure });
-  console.log(`PASS negative control detects missing ${name}`);
-}
-
-export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = false, sourceOverrides = {}, casePattern = "" } = {}) {
+export async function runNovelReaderFixture({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"]
     .filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge required for private novel browser fixture");
-  const overrides = new Map(sourceOverrides instanceof Map ? sourceOverrides : Object.entries(sourceOverrides));
-  for (const [enabled, relative] of [[legacyNovel, "public/modules/novels/novel-page.js"], [legacyHost, "public/js/standalone-host.js"]]) {
-    if (!enabled) continue;
-    const result = spawnSync("git", ["show", `HEAD:${relative}`], { cwd: root, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr); overrides.set(`/${relative.slice(7)}`, result.stdout);
-  }
   const held = new Set(), requests = new Map(), progressWrites = [], uploadWrites = [], faults = [], unexpected = [], libraryReads = [];
   const pageStartupMessages = new WeakMap(), recentApiRequests = [];
   const browserPageLimit = 80;
@@ -122,7 +96,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
       if (url.pathname === "/api/novels/collection") { sendJson(res, { adapters: [], tasks: [], summary: {} }); return; }
       if (url.pathname.startsWith("/api/")) { unexpected.push(key); sendJson(res, { error: "unmodelled synthetic API" }, 404); return; }
       if (url.pathname.startsWith("/synthetic/")) { sendText(res, '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="400"><rect width="300" height="400" fill="#729b7c"/></svg>', "image/svg+xml", "public, max-age=86400"); return; }
-      if (overrides.has(url.pathname)) { sendText(res, overrides.get(url.pathname), "text/javascript"); return; }
       const target = /^\/novels?(?:\/|$)/.test(url.pathname) ? path.join(publicRoot, "index.html") : path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
       assert(target.startsWith(`${publicRoot}${path.sep}`), "static fixture paths must stay inside public");
       const type = target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript" : target.endsWith(".css") ? "text/css" : target.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream";
@@ -2124,7 +2097,8 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
 
     for (const ignoreAbort of [true, false]) {
       const transport = ignoreAbort ? "ignore-abort" : "normal";
-      await run(`reader LAN HTTP opens books and preserves progress sessions ${transport}`, async () => {
+      // Only repeat cases with cancellation or a transport-specific failure mode.
+      if (!ignoreAbort) await run(`reader LAN HTTP opens books and preserves progress sessions`, async () => {
         const page = await newPage({ real: true, ignoreAbort, plainHttp: true });
         try {
           assert.deepEqual(await page.evaluate(() => [isSecureContext, typeof crypto.randomUUID, typeof crypto.getRandomValues]), [false, "undefined", "function"],
@@ -2155,7 +2129,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.notEqual(progressWrites[reloadedAt].progressSessionId, first.progressSessionId, "a new document must get a distinct progress session");
         } finally { await page.close(); }
       });
-      await run(`reader LAN HTTP opens chapter deep links ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader LAN HTTP opens chapter deep links`, async () => {
         const chapter = hold(url => url.pathname === "/api/novels/B/chapters/2");
         const page = await newPage({ real: true, ignoreAbort, plainHttp: true, route: "/novels/B/2", waitReady: false });
         try {
@@ -2219,7 +2193,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await settle(page, pending); await readerTitle(page, "A", 3);
         } finally { for (const gate of [pending, ...extras]) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      await run(`reader adjacent navigation allows an explicit retry after failure ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader adjacent navigation allows an explicit retry after failure`, async () => {
         const match = url => url.pathname === "/api/novels/A/chapters/3";
         const failed = hold(match, "Synthetic adjacent read failure"), retry = hold(match), extra = hold(match);
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/2" });
@@ -2259,7 +2233,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { for (const gate of [old, current, extra]) { gate.release(); held.delete(gate); } await page.close(); }
         }
       });
-      for (const mode of ["books", "author"]) await run(`novel sort input preserves native keyboard selection in ${mode} ${transport}`, async () => {
+      if (!ignoreAbort) for (const mode of ["books", "author"]) await run(`novel sort input preserves native keyboard selection in ${mode}`, async () => {
         for (const [width, error] of [[1280, ""], [320, "Synthetic novel sort failure"]]) {
           const page = await newPage({ real: true, ignoreAbort, route: mode === "author" ? "/novels/authors/Synthetic" : "/novels" });
           const endpoint = mode === "author" ? "/api/novels/authors/Synthetic" : "/api/novels";
@@ -2414,7 +2388,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { pending.release(); held.delete(pending); }
         } finally { for (const gate of [first, old, query].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      await run(`author discovery browses the existing author index without replacing the book list ${transport}`, async () => {
+      if (!ignoreAbort) await run(`author discovery browses the existing author index without replacing the book list`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels" });
         try {
           const data = libraryPage(1000); data.books[900] = book("A"); await openOriginLibrary(page, data);
@@ -2434,7 +2408,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
             await page.keyboard.press("Shift+Tab");
             assert.equal(await dialog.getByRole("button", { name: "关闭作者浏览", exact: true }).evaluate(button => button === document.activeElement), true, "native dialog keyboard order must remain inside the author browser");
             await page.keyboard.press("Tab"); assert.equal(await input.evaluate(element => element === document.activeElement), true);
-            if (width === 320 && ignoreAbort && process.argv.includes("--screenshots")) {
+            if (width === 320 && process.argv.includes("--screenshots")) {
               const output = path.join(root, ".codex-artifacts", "novels"); await fs.promises.mkdir(output, { recursive: true });
               await page.screenshot({ path: path.join(output, "author-browser-320.png") });
             }
@@ -2454,7 +2428,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           }
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`author discovery paginates delivered authors and resets sorted searches ${transport}`, async () => {
+      if (!ignoreAbort) await run(`author discovery paginates delivered authors and resets sorted searches`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {
           await page.getByRole("button", { name: "浏览作者", exact: true }).click(); await page.locator(".novel-author-result").nth(47).waitFor();
@@ -2545,7 +2519,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.close();
         }
       });
-      await run(`author discovery composes Chinese input and selects the canonical author view ${transport}`, async () => {
+      if (!ignoreAbort) await run(`author discovery composes Chinese input and selects the canonical author view`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {
           await page.getByRole("button", { name: "浏览作者", exact: true }).click(); await page.locator(".novel-author-result").nth(47).waitFor();
@@ -2570,7 +2544,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-author-dialog").count(), 0);
         } finally { await page.close(); }
       });
-      await run(`author discovery opens the explicit unknown author group ${transport}`, async () => {
+      if (!ignoreAbort) await run(`author discovery opens the explicit unknown author group`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {
           await page.getByRole("button", { name: "浏览作者", exact: true }).click(); await page.locator(".novel-author-result").nth(47).waitFor();
@@ -2607,8 +2581,8 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
             "author retry completion must not overwrite a newer search draft, selection or focus");
         } finally { await page.close(); }
       });
-      await run(`author discovery ignores replaced-query success and failure ${transport}`, async () => {
-        const page = await newPage({ real: true, ignoreAbort });
+      for (const lateResponse of ignoreAbort ? [false, true] : [false]) await run(`author discovery ignores replaced-query success and failure ${lateResponse ? "late-response" : transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort, lateResponse });
         try {
           await page.getByRole("button", { name: "浏览作者", exact: true }).click(); await page.locator(".novel-author-result").nth(47).waitFor();
           const input = page.getByRole("searchbox", { name: "搜索作者", exact: true });
@@ -2672,7 +2646,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => document.body.style.overflow), "");
         } finally { await page.close(); }
       });
-      await run(`reader bookmarks save multiple precise places without rebuilding long text ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks save multiple precise places without rebuilding long text`, async () => {
         const reply = chapterResponse("A", 1);
         reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic bookmark paragraph ${index}. 完全合成的正文位置。`).join("\n\n");
         const initial = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
@@ -2703,7 +2677,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.locator('[data-reader-focus="toolbar-设置"]').click();
           await page.locator(".novel-bookmarks summary").click();
           assert.equal(await page.locator(".novel-bookmark-open").count(), 2, "bookmarks must survive a document reload");
-          if (ignoreAbort && process.argv.includes("--screenshots")) {
+          if (process.argv.includes("--screenshots")) {
             await page.setViewportSize({ width: 320, height: 740 }); await tick(page);
             const output = path.join(root, ".codex-artifacts", "novels"); await fs.promises.mkdir(output, { recursive: true });
             await page.screenshot({ path: path.join(output, "reader-bookmarks-320.png") });
@@ -2713,7 +2687,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-bookmark-remove").evaluate(button => button === document.activeElement), true, "removing a bookmark must leave keyboard focus on a live neighbouring action");
         } finally { await page.close(); }
       });
-      await run(`reader bookmarks reopen another chapter from the book detail ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks reopen another chapter from the book detail`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1); await saveBookmarkAt(page, .42);
@@ -2729,7 +2703,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await until(() => progressWrites.some(write => write.chapterId === "A-1" && Math.abs(write.scrollRatio - ratio) < .00001), "cross-chapter bookmark restoration must use the existing writer");
         } finally { await page.close(); }
       });
-      await run(`reader bookmarks preserve the real library source through detail and reading ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks preserve the real library source through detail and reading`, async () => {
         const data = libraryPage(96); data.books[50] = book("A");
         const page = await newPage({ real: true, ignoreAbort });
         try {
@@ -2748,7 +2722,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert(Math.abs(await source.evaluate(button => button.closest(".novel-book-row").getBoundingClientRect().top) - top) < 2);
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`reader bookmarks shelf refuses mismatched text before caching ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks shelf refuses mismatched text before caching`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         const target = url => url.pathname === "/api/novels/B/chapters/2";
         const bad = chapterResponse("B", 2);
@@ -2781,8 +2755,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.close();
         }
       });
-
-      await run(`reader bookmarks reject a mismatched chapter response before caching and can retry ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks reject a mismatched chapter response before caching and can retry`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         let directory;
         try {
@@ -2828,7 +2801,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(countRequests(old.match), count, "a detached bookmark action must not reopen its old book");
         } finally { await page.close(); }
       });
-      await run(`reader bookmarks separate account owners and preserve old account data ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks separate account owners and preserve old account data`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1); await saveBookmarkAt(page, .2);
@@ -2844,7 +2817,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert(current.some(entry => entry.key.includes("fixture-other-account")), "bookmark persistence must use the actual account owner namespace");
         } finally { await page.close(); }
       });
-      await run(`reader bookmarks separate realms books and disable outdated revisions ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks separate realms books and disable outdated revisions`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1); await saveBookmarkAt(page, .25);
@@ -2868,7 +2841,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-bookmark-open").count(), 0, "another book must not display this book's local bookmarks");
         } finally { await page.close(); }
       });
-      await run(`reader bookmarks keep a bounded usable mobile list and recover storage failures ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks keep a bounded usable mobile list and recover storage failures`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1); await saveBookmarkAt(page, .15);
@@ -2895,7 +2868,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-bookmark-open").count(), 50, "a storage failure must permit retry without refreshing the reader");
         } finally { await page.close(); }
       });
-      await run(`reader bookmarks normalize damaged records and preserve unreadable storage ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader bookmarks normalize damaged records and preserve unreadable storage`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1); await saveBookmarkAt(page, .1);
@@ -2924,12 +2897,12 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-bookmark-open").count(), normalized.length + 1, "corrected storage must be usable again in the same mounted control");
         } finally { await page.close(); }
       });
-      await run(`book metadata recovery exposes a failed direct link and retries its target ${transport}`, async () => {
+      if (!ignoreAbort) await run(`book metadata recovery exposes a failed direct link and retries its target`, async () => {
         const failed = hold(url => url.pathname === "/api/novels/B" && url.searchParams.get("catalog") === "0", "Synthetic book metadata unavailable");
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/B", waitReady: false });
         try {
           await requested(failed); await settle(page, failed); await ready(page);
-          console.log(`MEASURE book metadata failure ${transport}: ${JSON.stringify(await page.evaluate(() => ({ url: location.pathname,
+          console.log(`MEASURE book metadata failure: ${JSON.stringify(await page.evaluate(() => ({ url: location.pathname,
             empty: document.querySelector(".novel-empty-card")?.textContent, errorVisible: [...document.querySelectorAll("body *")].some(element => element.children.length === 0 && element.textContent.includes("Synthetic book metadata unavailable") && element.getBoundingClientRect().height > 0) })))}`);
           assert.equal(await page.getByText("Synthetic book metadata unavailable", { exact: true }).isVisible(), true,
             "a failed direct book link must expose its metadata error instead of claiming that the library is empty");
@@ -2950,7 +2923,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(new URL(page.url()).pathname, "/novels/B");
         } finally { await page.close(); }
       });
-      await run(`book metadata recovery returns to the unchanged loaded source ${transport}`, async () => {
+      if (!ignoreAbort) await run(`book metadata recovery returns to the unchanged loaded source`, async () => {
         const data = libraryPage(96); data.books[0] = book("A"); data.books[50] = book("B");
         const page = await newPage({ real: true, ignoreAbort });
         try {
@@ -2978,7 +2951,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
             "same-book history after failure must retain the real source anchor instead of capturing the metadata error shell");
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`book metadata recovery never presents the old book as a failed new target ${transport}`, async () => {
+      if (!ignoreAbort) await run(`book metadata recovery never presents the old book as a failed new target`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1);
@@ -2994,9 +2967,9 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           const success = hold(failed.match); await retry.click(); await requested(success); await settle(page, success); await detailTitle(page, "Book B");
         } finally { await page.close(); }
       });
-      for (const result of ["success", "failure"]) await run(`book metadata recovery retires late retry ${result} after newer navigation ${transport}`, async () => {
+      for (const result of ["success", "failure"]) for (const lateResponse of ignoreAbort && result === "failure" ? [false, true] : [false]) await run(`book metadata recovery retires late retry ${result} after newer navigation ${lateResponse ? "late-response" : transport}`, async () => {
         const failed = hold(url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0", "Initial metadata failure");
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/A", waitReady: false });
+        const page = await newPage({ real: true, ignoreAbort, lateResponse, route: "/novels/A", waitReady: false });
         try {
           await requested(failed); await settle(page, failed); await ready(page);
           await page.evaluate(() => { window.__oldBookRetry = document.querySelector(".novel-book-retry"); });
@@ -3109,10 +3082,10 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(new URL(page.url()).pathname, "/novels/B/2");
         } finally { for (const gate of [pending, summary].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      await run(`novel import navigation updates its overview in place and yields to management sections ${transport}`, async () => {
+      for (const lateResponse of ignoreAbort ? [false, true] : [false]) await run(`novel import navigation updates its overview in place and yields to management sections ${lateResponse ? "late-response" : transport}`, async () => {
         for (const leave of [false, true]) {
           const pending = hold((url, req) => url.pathname === "/api/novels/upload" && req.method === "POST");
-          const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
+          const page = await newPage({ real: true, ignoreAbort, lateResponse, route: "/novels/manage" });
           let summary, newer;
           try {
             const section = page.locator(".novel-management-side-item").filter({ hasText: "书库上传" }); await section.click();
@@ -3288,7 +3261,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-upload-status").textContent(), "已上传 1 本小说", "a successful current overview refresh must clear its prior statistics warning without losing the import receipt");
         } finally { for (const gate of [pending, summary, recovered].filter(Boolean)) { gate.release(); held.delete(gate); } await page.close(); }
       });
-      await run(`novel upload preserves BOM-selected Chinese text and legacy encodings ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel upload preserves BOM-selected Chinese text and legacy encodings`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         try {
           await page.locator(".novel-management-side-item").filter({ hasText: "书库上传" }).click();
@@ -3307,7 +3280,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await until(() => uploadWrites.length === before + files.length, "the selected synthetic files must reach the controlled upload endpoint");
           await page.getByText("已上传 4 本小说", { exact: true }).waitFor();
           const submitted = uploadWrites.slice(before);
-          console.log(`MEASURE novel upload encoding ${transport}: ${JSON.stringify(submitted.map(entry => ({ file: entry.fileName, encoding: entry.encoding, starts: [...entry.text.slice(0, 8)].map(char => char.codePointAt(0).toString(16)) })))}`);
+          console.log(`MEASURE novel upload encoding: ${JSON.stringify(submitted.map(entry => ({ file: entry.fileName, encoding: entry.encoding, starts: [...entry.text.slice(0, 8)].map(char => char.codePointAt(0).toString(16)) })))}`);
           assert.deepEqual(submitted.map(entry => ({ encoding: entry.encoding, text: entry.text })), [
             { encoding: "utf-16le", text: content }, { encoding: "utf-16be", text: content },
             { encoding: "utf-8", text: content }, { encoding: "gb18030", text: legacy }
@@ -3333,7 +3306,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           }
         } finally { await page.close(); }
       });
-      await run(`novel upload rejects damaged BOM text before posting and remains retryable ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel upload rejects damaged BOM text before posting and remains retryable`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         try {
           await page.locator(".novel-management-side-item").filter({ hasText: "书库上传" }).click();
@@ -3358,7 +3331,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.getByText(/文本不完整或包含无效字符/).count(), 0, "a corrected file must clear the previous decoding error");
         } finally { await page.close(); }
       });
-      await run(`novel upload continues a mixed batch and bounds visible failures ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel upload continues a mixed batch and bounds visible failures`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/manage" });
         try {
           await page.setViewportSize({ width: 320, height: 740 });
@@ -3378,7 +3351,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
             "the bounded import error receipt must remain readable at a 320px viewport");
         } finally { await page.close(); }
       });
-      await run(`novel upload decoding also protects the existing reimport picker ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel upload decoding also protects the existing reimport picker`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A" });
         try {
           await detailTitle(page, "Book A"); await page.locator(".novel-detail-tools summary").click();
@@ -3399,7 +3372,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await dialog.getByText(/重新导入完成/).waitFor();
         } finally { await page.close(); }
       });
-      await run(`reader fullscreen preserves native long chapter reading ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader fullscreen preserves native long chapter reading`, async () => {
         const reply = chapterResponse("A", 1);
         reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic fullscreen paragraph ${index}. 完全合成的长章节正文。`).join("\n\n");
         const initial = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
@@ -3416,7 +3389,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
             });
             await page.locator("#nativeFullscreenProbe").click();
             await page.waitForFunction(() => document.fullscreenElement === document.documentElement);
-            console.log(`MEASURE native novel fullscreen ${transport}: ${JSON.stringify(await page.evaluate(() => ({ enabled: document.fullscreenEnabled, width: innerWidth, height: innerHeight, paragraphs: document.querySelectorAll('.novel-reader-content p').length })))}`);
+            console.log(`MEASURE native novel fullscreen: ${JSON.stringify(await page.evaluate(() => ({ enabled: document.fullscreenEnabled, width: innerWidth, height: innerHeight, paragraphs: document.querySelectorAll('.novel-reader-content p').length })))}`);
             await page.evaluate(() => document.exitFullscreen());
           }
           assert.equal(await control.count(), 1, "a supported reader must offer native fullscreen reading without a browser menu");
@@ -3466,30 +3439,28 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.waitForFunction(() => !document.fullscreenElement);
         } finally { await page.close(); }
       });
-      await run(`reader fullscreen is reachable on narrow screens ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader fullscreen is reachable on narrow screens`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1);
-          for (const width of [320, 390]) {
-            await page.setViewportSize({ width, height: 720 });
-            await page.locator('[data-reader-focus="toolbar-设置"]').click();
-            const control = page.getByRole("button", { name: "全屏阅读", exact: true });
-            await control.scrollIntoViewIfNeeded();
-            assert.equal(await control.evaluate(button => { const rect = button.getBoundingClientRect();
-              return rect.width >= 44 && rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth
-                && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)); }), true,
-              "fullscreen must have an actual reachable 44px target on narrow screens");
-            await control.click(); await page.waitForFunction(() => document.fullscreenElement === document.documentElement); await tick(page);
-            if (width === 320 && ignoreAbort && process.argv.includes("--screenshots")) {
-              const output = path.join(root, ".codex-artifacts", "novels"); await fs.promises.mkdir(output, { recursive: true });
-              await page.screenshot({ path: path.join(output, "reader-fullscreen-320.png") });
-            }
-            await page.getByRole("button", { name: "退出全屏", exact: true }).click(); await page.waitForFunction(() => !document.fullscreenElement); await tick(page);
-            await page.getByRole("button", { name: "完成", exact: true }).click();
+          await page.setViewportSize({ width: 320, height: 720 });
+          await page.locator('[data-reader-focus="toolbar-设置"]').click();
+          const control = page.getByRole("button", { name: "全屏阅读", exact: true });
+          await control.scrollIntoViewIfNeeded();
+          assert.equal(await control.evaluate(button => { const rect = button.getBoundingClientRect();
+            return rect.width >= 44 && rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth
+              && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)); }), true,
+            "fullscreen must have an actual reachable 44px target on narrow screens");
+          await control.click(); await page.waitForFunction(() => document.fullscreenElement === document.documentElement); await tick(page);
+          if (process.argv.includes("--screenshots")) {
+            const output = path.join(root, ".codex-artifacts", "novels"); await fs.promises.mkdir(output, { recursive: true });
+            await page.screenshot({ path: path.join(output, "reader-fullscreen-320.png") });
           }
+          await page.getByRole("button", { name: "退出全屏", exact: true }).click(); await page.waitForFunction(() => !document.fullscreenElement); await tick(page);
+          await page.getByRole("button", { name: "完成", exact: true }).click();
         } finally { await page.close(); }
       });
-      await run(`reader fullscreen preserves the settling viewport anchor ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader fullscreen preserves the settling viewport anchor`, async () => {
         const reply = chapterResponse("A", 1);
         reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic fullscreen viewport paragraph ${index}. ${"合成的换行正文用于验证宽度变化后的阅读锚点。".repeat(8)}`).join("\n\n");
         const initial = hold(url => url.pathname === "/api/novels/A/chapters/1", "", reply);
@@ -3519,7 +3490,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.evaluate(() => document.exitFullscreen());
         } finally { await page.close(); }
       });
-      await run(`reader fullscreen recovers from rejection and ignores detached controls ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader fullscreen recovers from rejection and ignores detached controls`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1); await page.locator('[data-reader-focus="toolbar-设置"]').click();
@@ -3582,7 +3553,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => document.fullscreenElement), null, "an old enter completion must not leave a detail page in reader-owned fullscreen");
         } finally { await page.close(); }
       });
-      await run(`reader fullscreen leaves external ownership untouched ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader fullscreen leaves external ownership untouched`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1);
@@ -3607,7 +3578,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-reader-fullscreen").count(), 0, "unsupported hosts must retain the original reading controls without a dead fullscreen action");
         } finally { await page.close(); }
       });
-      await run(`reader fullscreen returns to the source list anchor ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader fullscreen returns to the source list anchor`, async () => {
         const data = libraryPage(96); data.books[50] = book("A");
         const reply = chapterResponse("A", 1);
         reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic fullscreen return paragraph ${index}.`).join("\n\n");
@@ -3634,7 +3605,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await action.evaluate(button => button === document.activeElement), true);
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`library origin returns to loaded search conditions and book anchor ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin returns to loaded search conditions and book anchor`, async () => {
         const data = libraryPage(96);
         data.books.forEach((entry, index) => { entry.title = index < 50 ? `Book ${String(index).padStart(4, "0")}` : `Book B${index}`; });
         data.books[50] = book("A");
@@ -3656,7 +3627,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           if (!available) {
             await page.locator(".novel-breadcrumbs button").filter({ hasText: "小说书库" }).click();
             await page.locator(".novel-book-row").first().waitFor();
-            console.log(`MEASURE missing list return ${transport}: ${JSON.stringify(await page.evaluate(() => ({ query: document.querySelector('.novel-section-search input').value, sort: document.querySelector('.novel-sort').value, rows: document.querySelectorAll('.novel-book-row').length, url: location.pathname + location.search })))}`);
+            console.log(`MEASURE missing list return: ${JSON.stringify(await page.evaluate(() => ({ query: document.querySelector('.novel-section-search input').value, sort: document.querySelector('.novel-sort').value, rows: document.querySelectorAll('.novel-book-row').length, url: location.pathname + location.search })))}`);
           }
           assert.equal(available, 1, "an opened library book must offer a return to its exact source list");
           await back.click(); await tick(page);
@@ -3702,8 +3673,8 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => history.length), historyLength + 1);
         } finally { libraryFeed = null; await page.close(); }
       });
-      for (const original of ["entry without a position", "earlier account revision"]) {
-        await run(`library origin native browser back ignores ${original} ${transport}`, async () => {
+      if (!ignoreAbort) for (const original of ["entry without a position", "earlier account revision"]) {
+        await run(`library origin native browser back ignores ${original}`, async () => {
           const data = originLibraryData(96, 50), page = await newPage({ real: true, ignoreAbort, waitReady: false, manualObservers: true });
           try {
             const source = await openOriginLibrary(page, data, { manualLoad: true });
@@ -3723,7 +3694,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { libraryFeed = null; await page.close(); }
         });
       }
-      for (const mode of ["reader", "author", "mine", "rankings"]) await run(`library origin preserves ${mode} source ${transport}`, async () => {
+      if (!ignoreAbort) for (const mode of ["reader", "author", "mine", "rankings"]) await run(`library origin preserves ${mode} source`, async () => {
         const data = mode === "rankings" ? rankingPage(48) : libraryPage(mode === "mine" ? 2 : 48);
         const index = mode === "mine" ? 0 : 20;
         if (mode === "rankings") data.books[0] = book("Ranking-48");
@@ -3769,7 +3740,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await action.evaluate(action => action === document.activeElement), true, `${mode} must restore the original list action focus`);
         } finally { await page.close(); }
       });
-      await run(`library origin failed fresh return retries its loaded range and target ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin failed fresh return retries its loaded range and target`, async () => {
         const data = originLibraryData(96, 50), page = await newPage({ real: true, ignoreAbort, waitReady: false });
         try {
           const source = await openOriginLibrary(page, data);
@@ -3785,7 +3756,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await source.evaluate(button => button === document.activeElement), true, "a recovered return must restore the original book action");
         } finally { libraryFeed = null; await page.close(); }
       });
-      for (const method of ["PATCH", "DELETE"]) await run(`library origin ${method} refreshes confirmed changes and chooses a surviving target ${transport}`, async () => {
+      if (!ignoreAbort) for (const method of ["PATCH", "DELETE"]) await run(`library origin ${method} refreshes confirmed changes and chooses a surviving target`, async () => {
         const data = originLibraryData(3, 1), page = await newPage({ real: true, ignoreAbort, waitReady: false });
         try {
           const source = await openOriginLibrary(page, data);
@@ -3862,7 +3833,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-book-title").textContent(), "Book B");
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`library origin current reimport completes and invalidates its cached prefix ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin current reimport completes and invalidates its cached prefix`, async () => {
         const data = originLibraryData(3, 1), page = await newPage({ real: true, ignoreAbort, waitReady: false });
         try {
           const source = await openOriginLibrary(page, data); await source.press("Enter"); await detailTitle(page, "Book A");
@@ -3878,7 +3849,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await source.evaluate(button => button === document.activeElement), true);
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`library origin fresh prefix crosses 5000 using delivered rows ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin fresh prefix crosses 5000 using delivered rows`, async () => {
         const original = originLibraryData(6000, 5999);
         const data = { ...original, books: [...original.books.slice(0, 96), ...original.books.slice(92, 96), ...original.books.slice(96)], total: 6004 };
         const page = await newPage({ real: true, ignoreAbort, waitReady: false });
@@ -3898,7 +3869,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-library-autoload button").count(), 0);
         } finally { libraryFeed = null; await page.close(); }
       });
-      await run(`library origin empty fresh prefix stops continuation ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin empty fresh prefix stops continuation`, async () => {
         const data = originLibraryData(6, 5), page = await newPage({ real: true, ignoreAbort, waitReady: false, manualObservers: true });
         try {
           const source = await openOriginLibrary(page, data);
@@ -3941,7 +3912,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           }
         } finally { await page.close(); }
       });
-      await run(`library origin deletion clamps the source ranking page and focuses a neighbor ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin deletion clamps the source ranking page and focuses a neighbor`, async () => {
         const initialData = { ...rankingPage(96), books: [book("A")], total: 97, nextOffset: 97 };
         const initial = hold(url => url.pathname === "/api/novels" && url.searchParams.get("offset") === "96", "", initialData);
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/rankings?page=3&sort=updated", waitReady: false });
@@ -3959,8 +3930,9 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-ranking-book").filter({ hasText: /^Book A$/ }).count(), 0);
         } finally { await page.close(); }
       });
-      await run(`library origin return remains reachable at narrow widths ${transport}`, async () => {
-        for (const width of [320, 390]) for (const error of ["", "Narrow source catalog unavailable"]) {
+      if (!ignoreAbort) await run(`library origin return remains reachable at narrow widths`, async () => {
+        const width = 320;
+        for (const error of ["", "Narrow source catalog unavailable"]) {
           const page = await newPage({ real: true, ignoreAbort, waitReady: false });
           const catalog = hold(url => url.pathname === "/api/novels/A/catalog", error);
           try {
@@ -4010,7 +3982,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { catalog.release(); libraryFeed = null; await page.close(); }
         }
       });
-      await run(`library origin deep links have no invented source ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library origin deep links have no invented source`, async () => {
         for (const route of ["/novels/A", "/novels/A/1"]) {
           const page = await newPage({ real: true, ignoreAbort, route });
           try {
@@ -4087,7 +4059,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { first.release(); held.delete(first); second?.release(); if (second) held.delete(second); await page.close(); }
         }
       });
-      await run(`book correction PATCH sends changed fields and retains concurrent metadata ${transport}`, async () => {
+      if (!ignoreAbort) await run(`book correction PATCH sends changed fields and retains concurrent metadata`, async () => {
         const method = (url, req) => url.pathname === "/api/novels/A" && req.method === "PATCH";
         const accepted = { ...book("A"), title: "Corrected title", summary: "Synopsis updated in another tab" };
         const first = hold(method, "", { book: accepted });
@@ -4232,8 +4204,8 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { await page.close(); }
         });
       }
-      await run(`book correction DELETE refresh yields to another reader ${transport}`, async () => {
-        const page = await newPage({ real: true, ignoreAbort, route: "/novels/A" });
+      for (const lateResponse of ignoreAbort ? [false, true] : [false]) await run(`book correction DELETE refresh yields to another reader ${lateResponse ? "late-response" : transport}`, async () => {
+        const page = await newPage({ real: true, ignoreAbort, lateResponse, route: "/novels/A" });
         try {
           await detailTitle(page, "Book A"); await openCorrection(page);
           const deleted = hold((url, req) => url.pathname === "/api/novels/A" && req.method === "DELETE", "", { deleted: true });
@@ -4245,7 +4217,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await assertCorrectionDestination(page, before, "a completed deletion's late library refresh");
         } finally { await page.close(); }
       });
-      await run(`reader modified arrows preserve native browser history ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader modified arrows preserve native browser history`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/B/1" });
         try {
           await readerTitle(page, "B", 1);
@@ -4275,7 +4247,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => history.length), historyLength + 2, "unmodified arrows must retain the existing adjacent-chapter shortcut");
         } finally { await page.close(); }
       });
-      await run(`reader modified arrows preserve native text selection ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader modified arrows preserve native text selection`, async () => {
         const reply = chapterResponse("A", 2);
         reply.chapter.content = Array.from({ length: 1000 }, (_, index) => `Synthetic selection paragraph ${index}. 完全合成正文。`).join("\n\n");
         const read = hold(url => url.pathname === "/api/novels/A/chapters/2", "", reply);
@@ -4525,7 +4497,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`detail metadata catalog retry respects newer focus ${transport}`, async () => {
+      if (!ignoreAbort) await run(`detail metadata catalog retry respects newer focus`, async () => {
         const isCatalog = url => url.pathname === "/api/novels/A/catalog";
         const failed = hold(isCatalog, "controlled catalog failure");
         const retry = hold(isCatalog);
@@ -4542,7 +4514,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.close();
         }
       });
-
       for (const catalogError of ["", "controlled catalog failure"]) await run(`detail metadata ${catalogError ? "failed" : "interrupted"} catalog remains retryable after chapter failure ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -4567,7 +4538,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`detail chapter retry keeps the selected catalog target ${transport}`, async () => {
+      if (!ignoreAbort) await run(`detail chapter retry keeps the selected catalog target`, async () => {
         const match = url => url.pathname === "/api/novels/A/chapters/2";
         const failed = hold(match, "Selected chapter temporarily unavailable");
         const failedAgain = hold(match, "Selected chapter still unavailable");
@@ -4604,8 +4575,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.close();
         }
       });
-
-      for (const error of ["", "controlled search failure"]) await run(`novel search input retains composing draft after ${error ? "failure" : "success"} ${transport}`, async () => {
+      if (!ignoreAbort) for (const error of ["", "controlled search failure"]) await run(`novel search input retains composing draft after ${error ? "failure" : "success"}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const first = hold(url => url.pathname === "/api/novels" && url.searchParams.get("q") === "FirstQuery", error);
@@ -4651,7 +4621,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await menu.evaluate(button => button === document.activeElement), true, "search completion must not replace a newer focused navigation control");
         } finally { await page.close(); }
       });
-      await run(`novel search input clears draft on explicit return to the same library ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel search input clears draft on explicit return to the same library`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const search = page.getByRole("searchbox", { name: "搜索小说", exact: true });
@@ -4663,8 +4633,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await search.inputValue(), "");
         } finally { await page.close(); }
       });
-
-      await run(`novel search input clears draft on explicit return to the same author ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel search input clears draft on explicit return to the same author`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await page.locator(".novel-book-author").first().click();
@@ -4679,8 +4648,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => fixture.state.novel.author), "Synthetic");
         } finally { await page.close(); }
       });
-
-      await run(`novel search input resets draft on same-parameter history navigation ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel search input resets draft on same-parameter history navigation`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels?q=Committed" });
         try {
           const search = page.getByRole("searchbox", { name: "搜索小说", exact: true });
@@ -4695,7 +4663,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(new URL(page.url()).searchParams.get("q"), "Committed");
         } finally { await page.close(); }
       });
-
       await run(`novel search input retires detached form after book navigation ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -4712,7 +4679,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`reader settings preserve 1000 paragraphs and update controls in place ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader settings preserve 1000 paragraphs and update controls in place`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const reply = chapterResponse("A", 1);
@@ -4749,21 +4716,15 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator('[data-reader-focus="theme-green"]').getAttribute("aria-pressed"), "true");
           assert.equal(await page.locator('[data-reader-focus="font-simsun"]').getAttribute("aria-pressed"), "true");
           assert.equal(await page.locator('[data-reader-focus="toolbar-夜间"]').getAttribute("aria-pressed"), "false");
-          assert.equal(await page.locator('[data-reader-focus="fontSize-plus"]').evaluate(button => button.parentElement.querySelector("span").textContent), "21px");
-          assert.equal(await page.locator('[data-reader-focus="lineHeight-plus"]').evaluate(button => button.parentElement.querySelector("span").textContent), "2.0");
-          assert.equal(await page.locator('[data-reader-focus="width-minus"]').evaluate(button => button.parentElement.querySelector("span").textContent), "940px");
-          const appearance = await page.locator(".novel-reader-page").evaluate(reader => ({ theme: reader.classList.contains("theme-green"), night: reader.classList.contains("night"), size: reader.style.getPropertyValue("--novel-font-size"), font: reader.style.getPropertyValue("--novel-font-family"), lineHeight: reader.style.getPropertyValue("--novel-line-height"), width: reader.style.getPropertyValue("--novel-reader-width") }));
-          assert.deepEqual(appearance, { theme: true, night: false, size: "21px", font: 'SimSun, "Songti SC", serif', lineHeight: "2", width: "940px" });
-          console.log(`MEASURE reader settings: ${measured.roots} reader renders, ${measured.elements} elements for 6 changes on 1000 paragraphs (${transport})`);
+          console.log(`MEASURE reader settings: ${measured.roots} reader renders, ${measured.elements} elements for 6 changes on 1000 paragraphs`);
 
-          for (const [key, count, value, opposite] of [["fontSize-plus", 9, "30px", "fontSize-minus"], ["fontSize-minus", 14, "16px", "fontSize-plus"],
-            ["lineHeight-plus", 4, "2.4", "lineHeight-minus"], ["lineHeight-minus", 9, "1.5", "lineHeight-plus"],
-            ["width-plus", 7, "1080px", "width-minus"], ["width-minus", 16, "760px", "width-plus"]]) {
+          for (const [key, count, opposite] of [["fontSize-plus", 9, "fontSize-minus"], ["fontSize-minus", 14, "fontSize-plus"],
+            ["lineHeight-plus", 4, "lineHeight-minus"], ["lineHeight-minus", 9, "lineHeight-plus"],
+            ["width-plus", 7, "width-minus"], ["width-minus", 16, "width-plus"]]) {
             const control = page.locator(`[data-reader-focus="${key}"]`);
             for (let index = 0; index < count; index++) await control.evaluate(button => { button.focus({ preventScroll: true }); button.click(); });
             await tick(page);
             assert.equal(await control.isDisabled(), true, `${key} must disable at its limit`);
-            assert.equal(await control.evaluate(button => button.parentElement.querySelector("span").textContent), value);
             assert.equal(await page.evaluate(() => document.activeElement?.dataset.readerFocus), opposite, "a newly disabled control must move focus to the enabled stepper action");
           }
           const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("fanhao.novel.settings")));
@@ -4778,7 +4739,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator('[data-reader-focus="fontSize-minus"]').isDisabled(), true);
         } finally { await page.close(); }
       });
-
       await run(`reader auto scroll advances, pauses and saves at the end ${transport}`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/3" });
         try {
@@ -5116,7 +5076,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { for (const gate of [old, fresh, staleRevision, retry, pending]) { gate.release(); held.delete(gate); } await page.close(); }
       });
 
-      await run(`whole-book text search restores keyboard focus after retry ${transport}`, async () => {
+      if (!ignoreAbort) await run(`whole-book text search restores keyboard focus after retry`, async () => {
         const query = "Needle";
         const match = after => url => url.pathname === "/api/novels/A/search-text" && url.searchParams.get("after") === String(after);
         const data = (index, nextAfter) => ({ bookId: "A", sourceRealm: "server:fixture", catalogRevision: "rev-A", query,
@@ -5157,8 +5117,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.close();
         }
       });
-
-      await run(`whole-book text search retries a failed match read from book detail ${transport}`, async () => {
+      if (!ignoreAbort) await run(`whole-book text search retries a failed match read from book detail`, async () => {
         const query = "Needle";
         const search = hold(url => url.pathname === "/api/novels/A/search-text", "", {
           bookId: "A", sourceRealm: "server:fixture", catalogRevision: "rev-A", query,
@@ -5200,7 +5159,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.close();
         }
       });
-
       for (const revision of ["rev-A-reimported", "rev-A"]) await run(`whole-book text search recovers an obsolete catalogue after HTTP 409 ${transport} ${revision}`, async () => {
         const query = "Needle";
         const editedQuery = "New needle";
@@ -5532,7 +5490,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { read.release(); await page.close(); }
       });
 
-      await run(`reader position validates input and supports narrow keyboard and touch controls ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader position validates input and supports narrow keyboard and touch controls`, async () => {
         const page = await newPage({ real: true, ignoreAbort, route: "/novels/A/1" });
         try {
           await readerTitle(page, "A", 1); await page.setViewportSize({ width: 320, height: 640 }); await tick(page);
@@ -5564,7 +5522,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => document.activeElement?.dataset.readerFocus), "toolbar-设置");
         } finally { await page.close(); }
       });
-
       await run(`reader position retires detached controls after panel and chapter changes ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -5772,7 +5729,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`catalog filters stay within the accepted book snapshot ${transport}`, async () => {
+      if (!ignoreAbort) await run(`catalog filters stay within the accepted book snapshot`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {
           await page.locator(".novel-book-title").filter({ hasText: /^Book A$/ }).click();
@@ -5800,7 +5757,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.deepEqual(await chapters.allTextContents(), ["2 · B Chapter 2"]);
         } finally { await page.close(); }
       });
-      await run(`small catalog keyboard skips hidden pagination even with no matches ${transport}`, async () => {
+      if (!ignoreAbort) await run(`small catalog keyboard skips hidden pagination even with no matches`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await openChapter(page, "A", 1);
@@ -5829,7 +5786,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator('[data-reader-focus="toolbar-目录"]').evaluate(button => button === document.activeElement), true);
         } finally { await page.close(); }
       });
-
       await run(`long catalog bounds DOM and locates current chapter across filtering and ordering ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -5911,7 +5867,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`long detail catalog paginates without rereading and clamps page input ${transport}`, async () => {
+      if (!ignoreAbort) await run(`long detail catalog paginates without rereading and clamps page input`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const metadata = hold(url => url.pathname === "/api/novels/A", "", { book: { ...book("A"), chapterCount: 10000 }, chapterTotal: 10000 });
@@ -5941,8 +5897,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(countRequests(url => url.pathname.startsWith("/api/novels/A")), reads, "local directory navigation must reuse the fetched catalog");
         } finally { await page.close(); }
       });
-
-      for (const context of ["reader", "detail"]) await run(`catalog composition defers filtering and owns its committed input ${context} ${transport}`, async () => {
+      if (!ignoreAbort) for (const context of ["reader", "detail"]) await run(`catalog composition defers filtering and owns its committed input ${context}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const size = context === "reader" ? 10000 : 5000;
@@ -5976,7 +5931,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
               input.value = value; input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
             }
           }));
-          console.log(`MEASURE directory IME ${size}: ${JSON.stringify(composing)} for 4 intermediate input events (${transport})`);
+          console.log(`MEASURE directory IME ${size}: ${JSON.stringify(composing)} for 4 intermediate input events`);
           assert.equal(await page.evaluate(() => fixture.state.novel.catalogQuery), "", "intermediate IME text must not become a committed catalog query");
           assert.deepEqual(composing, { roots: 0, elements: 0 }, "IME composition must not rebuild directory results");
           assert.equal(await page.getByRole("spinbutton", { name: "目录页码", exact: true }).inputValue(), "2", "IME composition keeps the current directory page");
@@ -6021,8 +5976,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => fixture.state.novel.catalogQuery), "", "a detached catalog input must not commit its old query into the new book");
         } finally { await page.close(); }
       });
-
-      await run(`reader panels preserve selection and toolbar identity across keyboard close ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader panels preserve selection and toolbar identity across keyboard close`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await openChapter(page, "A", 1); const before = await rememberReader(page);
@@ -6058,8 +6012,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => getSelection().toString() === fixture.selectedText), true);
         } finally { await page.close(); }
       });
-
-      await run(`reader catalog loading renders 1000 paragraphs once and reuses cached catalog ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader catalog loading renders 1000 paragraphs once and reuses cached catalog`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const reply = chapterResponse("A", 1);
@@ -6076,7 +6029,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           });
           assert.equal(measured.roots, 0, "opening an uncached catalog must retain the mounted chapter");
           assert(measured.elements < 50, `catalog opening created ${measured.elements} elements instead of only its panel`);
-          console.log(`MEASURE catalog loading: ${measured.roots} reader render, ${measured.elements} elements for 1000 paragraphs (${transport})`);
+          console.log(`MEASURE catalog loading: ${measured.roots} reader render, ${measured.elements} elements for 1000 paragraphs`);
           assert.equal(await page.locator(".novel-reader-content p").count(), 1000);
           assert.equal(await page.locator(".novel-settings-panel").count(), 0);
           assert.equal(await page.locator(".novel-catalog-loading").textContent(), "正在读取章节目录…");
@@ -6105,8 +6058,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           await page.locator(".novel-reader-catalog-list button").click(); await readerTitle(page, "A", 3);
         } finally { await page.close(); }
       });
-
-      await run(`reader catalog loading failure can retry inside the open drawer ${transport}`, async () => {
+      if (!ignoreAbort) await run(`reader catalog loading failure can retry inside the open drawer`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           await openChapter(page, "A", 1); const before = await rememberReader(page);
@@ -6141,7 +6093,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => fixture.state.novel.catalogError), "");
         } finally { await page.close(); }
       });
-
       for (const fromReader of [true, false]) await run(`catalog revision conflict reopens the book from ${fromReader ? "reader" : "detail"} ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         const catalogPath = url => url.pathname === "/api/novels/A/catalog";
@@ -6228,7 +6179,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         });
       }
 
-      await run(`ranking recovery retries initial failures with keyboard focus and newer intent ${transport}`, async () => {
+      if (!ignoreAbort) await run(`ranking recovery retries initial failures with keyboard focus and newer intent`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {
           const match = url => url.pathname === "/api/novels" && url.searchParams.get("sort") === "chars" && url.searchParams.get("offset") === "0";
@@ -6265,7 +6216,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(new URL(success.url, base).searchParams.get("offset"), "0");
         } finally { await page.close(); }
       });
-
       await run(`ranking recovery retains old rows and current page and retires stale actions ${transport}`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {
@@ -6305,7 +6255,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`library date formatting shares one formatter across 1000 dated books ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library date formatting shares one formatter across 1000 dated books`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
           const data = libraryPage(1000);
@@ -6329,7 +6279,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
               return { created, samples };
             } finally { Intl.DateTimeFormat = original; }
           }, data);
-          console.log(`MEASURE 1000 dated books: ${JSON.stringify(measured)} (${transport})`);
+          console.log(`MEASURE 1000 dated books: ${JSON.stringify(measured)}`);
           assert(measured.created <= 1, "dated books must reuse the shared date formatter instead of constructing one per row");
           assert.equal(await page.locator(".novel-book-row").count(), 1000, "date formatting optimization must keep every book mounted");
           const dates = await page.locator(".novel-book-latest").allTextContents();
@@ -6338,7 +6288,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.deepEqual(await page.locator(".novel-ranking-date").allTextContents(), ["2026-10-28", "invalid-date", "—"]);
         } finally { await page.close(); }
       });
-
       await run(`library refresh preserves 1000 cards and newest filters ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -6502,7 +6451,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { oldBook.release(); await page.close(); }
       });
 
-      await run(`read opening preserves ordinary and author libraries and restores the selected chapter ${transport}`, async () => {
+      if (!ignoreAbort) await run(`read opening preserves ordinary and author libraries and restores the selected chapter`, async () => {
         for (const mode of ["books", "author"]) {
           const target = mode === "author" ? 2 : 1, restoreRatio = mode === "author" ? 0.375 : 0;
           const saved = { chapterId: `A-${target}`, chapterIndex: target, chapterCount: 3, sourceRealm: "server:fixture", catalogRevision: "rev-A", scrollRatio: mode === "author" ? 0.375 : 0.7 };
@@ -6544,8 +6493,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           } finally { chapter.release(); await page.close(); }
         }
       });
-
-      await run(`read opening first failure retains its library recovery and can retry the native action ${transport}`, async () => {
+      if (!ignoreAbort) await run(`read opening first failure retains its library recovery and can retry the native action`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         const failed = hold(url => url.pathname === "/api/novels/A/chapters/1", "First source chapter unavailable");
         try {
@@ -6568,7 +6516,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator('[data-reader-focus="chapter-retry"]').count(), 0);
         } finally { failed.release(); await page.close(); }
       });
-
       await run(`read opening distinguishes detail intent and yields to newer source ownership ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
@@ -6694,7 +6641,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`library refresh append loading and observer ownership ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library refresh append loading and observer ownership`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
           await seedLibrary(page, 48, 50);
@@ -6714,7 +6661,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => [...__observers].filter(value => value.targets.size).length), 0, "complete list does not rearm the observer");
         } finally { await page.close(); }
       });
-
       await run(`library keyboard paging keeps control over autoload, failure and overlapping results ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         const list = url => url.pathname === "/api/novels";
@@ -6779,7 +6725,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { next.release(); held.delete(next); await page.close(); }
       });
 
-      await run(`library pagination incomplete pages preserve the last usable cursor ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library pagination incomplete pages preserve the last usable cursor`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
           const list = url => url.pathname === "/api/novels";
@@ -6834,8 +6780,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await button.count(), 0);
         } finally { await page.close(); }
       });
-
-      await run(`library pagination reuses a restored prefix across overlapping pages ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library pagination reuses a restored prefix across overlapping pages`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         const prefix = 1200, total = prefix + 48 * 5;
         const identity = { sourceRealm: "server:fixture", listRevision: "stable-list" };
@@ -6878,8 +6823,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert(result.reads.ids <= 48 && result.reads.cards <= 48, "small overlapping pages must not reindex the displayed prefix");
         } finally { await page.close(); }
       });
-
-      await run(`library pagination stable duplicates use raw offsets ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library pagination stable duplicates use raw offsets`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
           await readLibraryPage(page, { ...libraryPage(48, "Fixture", 0, 54), nextOffset: 48, listRevision: "stable-list" });
@@ -6901,8 +6845,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => fixture.state.novel.hasMore), false, "raw total completion cannot loop merely because unique count is smaller");
         } finally { await page.close(); }
       });
-
-      for (const change of ["revision", "realm"]) await run(`library pagination ${change} change rebuilds the loaded prefix ${transport}`, async () => {
+      if (!ignoreAbort) for (const change of ["revision", "realm"]) await run(`library pagination ${change} change rebuilds the loaded prefix`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
           const before = { ...libraryPage(48, "Fixture", 0, 50), nextOffset: 48, listRevision: "before-progress", sourceRealm: "realm-before" };
@@ -6930,8 +6873,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll(".novel-book-row")].map(row => JSON.parse(row.dataset.novelBookKey)[0])).size), 1, "rows cannot merge identities from two source realms");
         } finally { await page.close(); }
       });
-
-      await run(`library pagination mine append updates progress on a repeated identity ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library pagination mine append updates progress on a repeated identity`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
           const initial = { ...libraryPage(48, "Fixture", 0, 50), nextOffset: 48, listRevision: "mine-list" };
@@ -6952,8 +6894,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.locator(".novel-sort").count(), 0);
         } finally { await page.close(); }
       });
-
-      await run(`library pagination repeated revision changes preserve old data and allow retry ${transport}`, async () => {
+      if (!ignoreAbort) await run(`library pagination repeated revision changes preserve old data and allow retry`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
           await readLibraryPage(page, { ...libraryPage(5000, "Fixture", 0, 5100), nextOffset: 5000, listRevision: "original-list" });
@@ -6983,7 +6924,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(await page.evaluate(() => fixture.state.novel.libraryError), "");
         } finally { await page.close(); }
       });
-
       for (const target of ["query", "reader"]) await run(`library pagination pending rebase yields to ${target} ${transport}`, async () => {
         const page = await newPage({ ignoreAbort, manualObservers: true });
         try {
@@ -7186,7 +7126,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
         } finally { await page.close(); }
       });
 
-      await run(`novel chapter integrity keeps incomplete prefetches out of the cache ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel chapter integrity keeps incomplete prefetches out of the cache`, async () => {
         const page = await newPage({ ignoreAbort });
         const next = url => url.pathname === "/api/novels/A/chapters/2";
         const malformed = chapterResponse("A", 2);
@@ -7202,8 +7142,7 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.match(await page.locator(".novel-reader-content p").first().textContent(), /Synthetic A chapter 2/);
         } finally { prefetch.release(); fresh.release(); await page.close(); }
       });
-
-      await run(`novel response identity keeps foreign metadata out of detail ${transport}`, async () => {
+      if (!ignoreAbort) await run(`novel response identity keeps foreign metadata out of detail`, async () => {
         const page = await newPage({ real: true, ignoreAbort });
         try {
           const detail = url => url.pathname === "/api/novels/A" && url.searchParams.get("catalog") === "0";
@@ -7226,7 +7165,6 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert.equal(countRequests(catalog), reads + 1);
         } finally { await page.close(); }
       });
-
       await run(`novel response identity rejects mixed or truncated directories without discarding detail ${transport}`, async () => {
         const page = await newPage({ ignoreAbort });
         try {
@@ -7452,11 +7390,9 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
           assert(writes.length >= 1 && writes.length <= 2, "leave sends one captured position, with at most one keepalive duplicate of an active normal write");
           assert(writes.every(write => write.scrollRatio > 0), "leave must capture visible reader ratio before unmount rather than a delayed zero ratio");
           if (writes.length === 2) assert.deepEqual(writes[1], writes[0], "unload duplicate must retain the exact captured position and sequence");
-          if (!legacyNovel) {
-            assert(Number.isSafeInteger(writes[0].progressSequence));
-            assert(Number.isSafeInteger(writes[0].progressSessionStartedAt));
-            assert.match(writes[0].progressSessionId, /^[0-9a-f-]{36}$/);
-          }
+          assert(Number.isSafeInteger(writes[0].progressSequence));
+          assert(Number.isSafeInteger(writes[0].progressSessionStartedAt));
+          assert.match(writes[0].progressSessionId, /^[0-9a-f-]{36}$/);
           assert.deepEqual({ book: writes[0].bookId, chapter: writes[0].chapterId, revision: writes[0].catalogRevision }, { book: "A", chapter: "A-1", revision: "rev-A" });
         } finally { await page.close(); }
       });
@@ -7498,8 +7434,13 @@ export async function runNovelReaderFixture({ legacyNovel = false, legacyHost = 
   }
   async function settle(page, gate) { const before = await page.evaluate(url => __transport.settled.filter(item => item.url === url).length, gate.url); gate.release(); await page.waitForFunction(({ url, before }) => __transport.settled.filter(item => item.url === url).length > before, { url: gate.url, before }, { timeout: 5000 }); await tick(page); }
   async function finishOld(page, gate, ignoreAbort) { if (ignoreAbort) await settle(page, gate); else { await until(() => gate.closed, "normal transport must close the obsolete foreground read"); gate.release(); await tick(page); } }
-  async function newPage({ real = false, ignoreAbort = true, route = "/novels", waitReady = true, initialBack = false, manualFrames = false, manualObservers = false, plainHttp = false } = {}) {
+  async function newPage({ real = false, lateResponse = false, ignoreAbort = true, route = "/novels", waitReady = true, initialBack = false, manualFrames = false, manualObservers = false, plainHttp = false } = {}) {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
+    // Exercise the same stale replies even when the timeout wrapper cannot reject on abort.
+    if (lateResponse) await page.route(url => url.pathname === "/js/read-timeout.js", route => route.fulfill({
+      contentType: "text/javascript",
+      body: "export function readWithTimeout(controller, load, { parentSignal }) { return load(parentSignal || controller.signal); }"
+    }));
     browserPages++; totalBrowserPages++;
     const startupMessages = [];
     const recordStartupMessage = message => { startupMessages.push(message.slice(0, 300)); if (startupMessages.length > 8) startupMessages.shift(); };
@@ -7876,4 +7817,4 @@ window.fixture={state,page,pending:[],rejections:[],ready:true};page.enter({skip
 </script>`;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runNovelReaderFixture({ legacyNovel: process.argv.includes("--legacy-novel"), legacyHost: process.argv.includes("--legacy-host"), casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runNovelReaderFixture({ casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });

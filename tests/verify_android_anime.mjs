@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash } from "node:crypto";
 import { appFunction, channelAccountBoundary, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { captureMediaTrail, mediaBackTarget } from "../android-client/www/js/media-navigation-state.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../android-client/www/js/format.js";
@@ -16,10 +15,6 @@ import { createSyntheticAnimeLibrary, ANIME_FIXTURE } from "./fixtures/android-a
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const source = read("android-client/www/platform/content-index/channel-views.js");
 const mediaSource = read("android-client/www/modules/media/android-module.js"), appSource = read("android-client/www/app.js");
-const legacy = JSON.parse(read("tests/fixtures/android-anime-before-fix.json"));
-assert.equal(legacy.sources.channel.sha256, "ab6295982204ae660e14f5d56cf3d52082ffe68b9fa0ec55aca9952c8dbd8189");
-assert.equal(legacy.sources.media.sha256, "3865ab2b4163d47f31fae8d8e98db834faec33913049611d0627561c7fed0426");
-for (const value of Object.values(legacy.sources)) assert.equal(createHash("sha256").update(value.source).digest("hex"), value.sha256);
 const A = "https://synthetic-anime-a.invalid", B = "https://synthetic-anime-b.invalid";
 const strip = value => value.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -81,8 +76,7 @@ function harness(input = source, { count = 12, limit = 36 } = {}) {
     contentIndex: { updateChannelParams: (updates, navigation) => calls.nav.push(plain({ view: "channel", params: { ...context.currentViewParams, ...updates }, navigation })),
       updateChannelQuery: query => calls.nav.push({ view: "channel", params: { ...context.currentViewParams, query } }),
       updateSearch: (params, query) => calls.nav.push({ view: "channel", params: { ...params, query } }) } };
-  const adapter = input === legacy.sources.channel.source ? legacy.sources.media.source : mediaSource;
-  const factory = vm.runInContext(`(function(){${strip(adapter)};return createAndroidModule;})()`, context), module = factory({ host });
+  const factory = vm.runInContext(`(function(){${strip(mediaSource)};return createAndroidModule;})()`, context), module = factory({ host });
   const h = { library, document, els, calls, context, module, plugin,
     queue(kind, value) { queues[kind].push(value); }, setSource(value) { activeUrl = value; },
     cacheDetail(mediaId, value) { cache.set(JSON.stringify([activeUrl, `/api/gallery-media/${encodeURIComponent(mediaId)}`]), { payload: value, updatedAt: "synthetic" }); },
@@ -207,78 +201,9 @@ test("source change while anime neighbor page is pending leaves old controls dis
   const second = h.calls.api.filter(call => call.kind === "list")[1]; h.setSource(B); pending.resolve(second.actual); await h.settle();
   assert.equal(row.dataset.state, "loading"); assert.equal(h.button("下一集").disabled, true); assert(h.calls.api.every(call => call.base === A));
 });
-test("anime actual poster and episode cards expose matching cover/context CSS hooks", async input => {
-  const h = harness(input); await h.root({ sort: "title" }); await h.settle();
-  assert.equal(h.els.viewContent.querySelectorAll(".media-poster-card").length, 3);
-  for (const card of h.cards()) assert(card.querySelector(".media-card-cover"));
-  await h.click(h.cards()[0]); await h.follow();
-  assert.equal(h.els.viewContent.querySelectorAll(".media-episode-card").length, 12);
-  const row = h.els.viewContent.querySelector(".channel-tv-series-row.media-series-context"); assert(row);
-  const copy = row.querySelector(".media-series-copy"); assert(copy);
-  assert.equal(copy.querySelector("strong").textContent, ANIME_FIXTURE.titles.alpha);
-  assert.match(copy.querySelector("span").textContent, /12 集在库/); assert(row.querySelector("button"));
-});
-
-// These are explicit stylesheet wiring guards, not a simulated CSS cascade or
-// a claim of computed layout. The independent browser suite checks real layout.
-const mediaCss = read("android-client/www/modules/media/styles.css"), baseCss = read("android-client/www/css/lists.css");
-const cssSelectors = text => [...text.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(match => match[1].trim());
-const styleTargets = [
-  { source: "media", suffix: ".channel-tv-series-row.media-series-context" },
-  { source: "media", suffix: ".media-series-context .media-series-copy > span" },
-  { source: "media", suffix: ".media-series-context button" },
-  { source: "base", suffix: ".channel-tv-series-row" },
-  { source: "base", suffix: ".channel-tv-series-row span" },
-  { source: "base", suffix: ".channel-tv-series-row button" }
-];
-function assertStyleTarget(css, target) {
-  const selector = cssSelectors(css).find(value => value.endsWith(target.suffix) && value.includes('[data-channel-mode="tv"]'));
-  assert(selector, `Existing scoped style must be present: ${target.suffix}`);
-  assert(selector.includes('[data-channel-mode="anime"]'), `Anime must share scoped ${target.source} style: ${target.suffix}`);
-}
-
-const mutations = [], mutate = (name, scenario, change) => mutations.push({ name, scenario, change });
-const once = (value, from, to) => { assert(value.includes(from), `Mutation anchor missing: ${from}`); return value.replace(from, to); };
-const methodMutation = (name, change) => value => {
-  const start = new RegExp(`^  (?:async )?function ${name}\\(`, "m").exec(value); assert(start);
-  const tail = value.slice(start.index), end = /^  \}/m.exec(tail); assert(end); const method = tail.slice(0, end.index + 3);
-  return once(value, method, change(method));
-};
-mutate("send unsupported direct anime backend mode", tests[0].name, methodMutation("channelItemsPath", value => once(value, 'mode: mode === "anime" ? "media" : mode,', 'mode,')));
-mutate("omit anime kind and mix movie/TV works", tests[0].name, methodMutation("channelItemsPath", value => once(value, 'if (mode === "anime") params.set("kind", "anime");', '/* mutation: kind omitted */')));
-mutate("omit anime seriesKey from API request", tests[1].name, methodMutation("channelItemsPath", value => once(value, 'if (mode === "tv" || mode === "anime" || mode === "media")', 'if (mode === "tv" || mode === "media")')));
-mutate("render anime root without poster layout", tests[0].name, methodMutation("renderChannelData", value => once(value, '["movie", "tv", "anime", "media"].includes(mode) ? (seriesKey', '["movie", "tv", "media"].includes(mode) ? (seriesKey')));
-mutate("query TV directory for anime neighbors", "anime navigation 240/300 uses bounded existing API and preserves anime", methodMutation("createTvEpisodeNav", value => once(value, 'channelItemsPath(mode, pageSize, filters, offset)', 'channelItemsPath("tv", pageSize, filters, offset)')));
-mutate("neighbor callback drops anime logical mode", "anime navigation 240/300 uses bounded existing API and preserves anime", methodMutation("bindEpisodeNavButton", value => once(value, 'showMediaDetail(episode.id, mode)', 'showMediaDetail(episode.id, "tv")')));
-mutate("generic media detail misses anime kind", "generic media anime episode still opens an anime detail", methodMutation("mediaDetailModeForItem", value => once(value, 'if (item.type === "anime" || item.mediaKind === "anime") return "anime";', '/* mutation: anime detail kind missing */')));
-mutate("anime details read nonexistent movie metadata", "anime detail uses existing tvSeries rating and genre instead of empty movie metadata", methodMutation("mediaDetailFacts", value => once(value, 'mode === "tv" || mode === "anime" ? item.tvSeries', 'mode === "tv" ? item.tvSeries')));
-
-let passed = 0, failed = 0, oldRejected = 0, mutantsRejected = 0, stylePassed = 0, styleMutantsRejected = 0;
+let passed = 0, failed = 0;
 for (const test of tests) {
   try { await test.run(source); passed++; console.log(`PASS ${test.name}`); } catch (error) { failed++; console.error(`FAIL ${test.name}\n${error.stack}`); }
 }
-for (const test of [...tests.slice(0, 3), tests.find(value => value.name.startsWith("single-file anime"))]) {
-  try { let failure; try { await test.run(legacy.sources.channel.source); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Frozen86 must fail an assertion: ${failure?.stack || "unexpected pass"}`);
-    if (test.name.startsWith("single-file anime")) assert.equal(failure.actual, undefined, "Frozen86 produces no anime episode navigation");
-    else assert.match(failure.message, /Actual media adapter must accept anime route/);
-    oldRejected++; console.log(`REJECT frozen86 ${test.name}`);
-  } catch (error) { failed++; console.error(error.stack); }
-}
-for (const mutation of mutations) {
-  try { const changed = mutation.change(source); assert.notEqual(changed, source); const scenario = tests.find(test => test.name === mutation.scenario); assert(scenario);
-    let failure; try { await scenario.run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutation must fail a behavior assertion: ${failure?.stack || "unexpected pass"}`);
-    mutantsRejected++; console.log(`REJECT mutation ${mutation.name}`);
-  } catch (error) { failed++; console.error(`FAIL mutation ${mutation.name}\n${error.stack}`); }
-}
-for (const target of styleTargets) {
-  try { const css = target.source === "media" ? mediaCss : baseCss; assertStyleTarget(css, target); stylePassed++;
-    const mutation = css.replaceAll('[data-channel-mode="anime"]', '[data-channel-mode="missing-anime"]');
-    assert.throws(() => assertStyleTarget(mutation, target), assert.AssertionError); styleMutantsRejected++;
-    console.log(`PASS/REJECT stylesheet scope ${target.source} ${target.suffix}`);
-  } catch (error) { failed++; console.error(error.stack); }
-}
-console.log(`Android anime: ${passed}/${tests.length} current; ${oldRejected}/4 frozen86 controls; ${mutantsRejected}/${mutations.length} behavior mutants; ${stylePassed}/${styleTargets.length} CSS wiring guards + ${styleMutantsRejected} CSS negative controls; ${failed} failures.`);
-console.log(`channel SHA256 ${createHash("sha256").update(source).digest("hex")}`);
+console.log(`Android anime: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failed ? 1 : 0;

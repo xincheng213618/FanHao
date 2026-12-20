@@ -4,7 +4,6 @@ import http from "node:http";
 import path from "node:path";
 import { EventEmitter, getEventListeners } from "node:events";
 import { Readable, PassThrough } from "node:stream";
-import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
 import { createMediaResponseService } from "../src/platform/server/media-response-service.js";
@@ -14,19 +13,8 @@ import { createFileServer } from "../src/platform/server/file-server.js";
 // Actual runtime source, with only its persistent store/background services
 // replaced. Image serving and the admission/cancellation code remain intact.
 // No directory, database, credential, image file or background process is used.
-const legacy = process.argv.includes("--legacy");
-const withoutResponseSourceGuard = process.argv.includes("--without-response-source-guard");
-const legacyProductInline = process.argv.includes("--legacy-product-inline");
-const withoutGalleryVideoSignal = process.argv.includes("--without-gallery-video-signal");
 const runtimePath = path.resolve("src/modules/short-videos/server/runtime.js");
-let runtimeSource = legacy
-  ? execFileSync("git", ["show", "HEAD:src/modules/short-videos/server/runtime.js"], { encoding: "utf8" })
-  : fs.readFileSync(runtimePath, "utf8");
-if (withoutGalleryVideoSignal) {
-  const forwarding = "await mediaStreamService.serveVideo(req, res, file, { signal });";
-  assert.ok(runtimeSource.includes(forwarding));
-  runtimeSource = runtimeSource.replace(forwarding, "await mediaStreamService.serveVideo(req, res, file);");
-}
+let runtimeSource = fs.readFileSync(runtimePath, "utf8");
 const owner = `shortVideoImageFixture${process.pid}`;
 globalThis[owner] = {};
 for (const [importName, field] of [["createShortVideoStore", "store"], ["createShortVideoWatchWriteService", "writer"], ["createDownloadManagerSyncService", "sync"]]) {
@@ -36,19 +24,6 @@ for (const [importName, field] of [["createShortVideoStore", "store"], ["createS
 }
 runtimeSource = absoluteImports(runtimeSource, runtimePath);
 const { createShortVideosRuntime } = await import(`data:text/javascript;base64,${Buffer.from(runtimeSource).toString("base64")}`);
-let legacyMediaFactory;
-if (legacy) {
-  const source = execFileSync("git", ["show", "HEAD:src/platform/server/media-response-service.js"], { encoding: "utf8" });
-  const module = await import(`data:text/javascript;base64,${Buffer.from(absoluteImports(source, path.resolve("src/platform/server/media-response-service.js"))).toString("base64")}`);
-  legacyMediaFactory = module.createMediaResponseService;
-} else if (withoutResponseSourceGuard) {
-  const file = path.resolve("src/platform/server/media-response-service.js");
-  let source = fs.readFileSync(file, "utf8");
-  const guard = "if (!options.requireCurrentSource) return true;";
-  assert.ok(source.includes(guard));
-  source = source.replace(guard, "return true; // Controlled missing final response-source guard.");
-  ({ createMediaResponseService: legacyMediaFactory } = await import(`data:text/javascript;base64,${Buffer.from(absoluteImports(source, file)).toString("base64")}`));
-}
 const originalReadSync = fs.readFileSync;
 const unhandled = [], onUnhandled = error => unhandled.push(error);
 process.on("unhandledRejection", onUnhandled);
@@ -429,8 +404,8 @@ function streamResponse() {
   return res;
 }
 async function productFixture({ bodyGate, closeGate, openGate, statGate, statChanged = false, error = "" } = {}) {
-  const f = fixture(), saved = { open: fs.promises.open, openSync: fs.openSync, fstatSync: fs.fstatSync, closeSync: fs.closeSync, createReadStream: fs.createReadStream };
-  const io = { opens: 0, stats: 0, streams: 0, active: 0, peak: 0, closed: 0, closeStarts: 0, signals: [] }, descriptors = new Map();
+  const f = fixture(), savedOpen = fs.promises.open;
+  const io = { opens: 0, stats: 0, streams: 0, active: 0, peak: 0, closed: 0, closeStarts: 0, signals: [] };
   function handle(filePath) {
     assert.ok(String(filePath).startsWith("/controlled/"));
     const value = [...f.state.sources.values()].find(value => value.path === filePath);
@@ -466,34 +441,8 @@ async function productFixture({ bodyGate, closeGate, openGate, statGate, statCha
     if (error === "open-error") throw new Error("controlled open error");
     const opened = handle(filePath); if (openGate) await openGate.promise; return opened;
   };
-  // The legacy control pins the former synchronous descriptor transport.
-  // Updating the shared file server must not turn that regression into a pass.
-  fs.openSync = (filePath, ...args) => {
-    if (!String(filePath).startsWith("/controlled/")) return saved.openSync(filePath, ...args);
-    const fd = descriptors.size + 900000; descriptors.set(fd, handle(filePath)); return fd;
-  };
-  fs.fstatSync = (fd, ...args) => descriptors.has(fd) ? descriptors.get(fd).snapshot : saved.fstatSync(fd, ...args);
-  fs.closeSync = fd => { if (descriptors.has(fd)) descriptors.get(fd).close(); else saved.closeSync(fd); };
-  fs.createReadStream = (filePath, options) => descriptors.has(options?.fd) ? descriptors.get(options.fd).createReadStream() : saved.createReadStream(filePath, options);
   const productPath = path.resolve("src/modules/short-videos/server/product.js");
   let source = originalReadSync(productPath, "utf8");
-  if (legacyProductInline) {
-    const start = source.indexOf("  const images = {"), end = source.indexOf("  const cache =", start);
-    assert.ok(start >= 0 && end > start);
-    source = source.slice(0, start) + `  const images = {
-      async serveImageAsync(res, file) {
-        const fd = fs.openSync(file.path, "r"), stat = fs.fstatSync(fd);
-        res.writeHead(200, {
-          "Content-Type": config.MIME_TYPES[normalizeExt(file.path)],
-          "Content-Length": stat.size,
-          "Cache-Control": "public, max-age=3600",
-          "Content-Disposition": "inline"
-        });
-        fs.createReadStream(null, { fd, autoClose: true }).pipe(res);
-        await true;
-      }
-    };\n` + source.slice(end);
-  }
   globalThis[owner].productRuntime = dependencies => {
     const original = dependencies.mediaResponseService.serveImageAsync;
     io.adapter = original;
@@ -521,7 +470,7 @@ async function productFixture({ bodyGate, closeGate, openGate, statGate, statCha
         if (error === "close-reject") await assert.rejects(product.beginStop(), failure => failure.code === "FILE_SERVER_STOP_INCOMPLETE");
         else { await product.beginStop(); await product.stop(); }
         await f.close();
-      } finally { fs.promises.open = saved.open; fs.openSync = saved.openSync; fs.fstatSync = saved.fstatSync; fs.closeSync = saved.closeSync; fs.createReadStream = saved.createReadStream; }
+      } finally { fs.promises.open = savedOpen; }
     }
   };
 }
@@ -544,6 +493,7 @@ function fixture({ metadata = async () => {}, read = async () => Buffer.from("IM
     finally { state.producerActive--; }
   };
   const store = {
+    followOutbox: {},
     listVideos() { assert.fail("image fixture must not query a catalog"); }, catalogStamp: () => "controlled",
     prepareSchema() {}, close() { state.open = false; return true; }, beginClose() { state.open = false; return Promise.resolve(); }, recoverDeleteJobs() { state.open = true; return Promise.resolve({ pending: 0, active: 0 }); },
     coverFileAsync: (id, options) => produce("cover", id, 0, options), galleryFileAsync: (id, index, options) => produce("gallery", id, index, options),
@@ -564,7 +514,7 @@ function fixture({ metadata = async () => {}, read = async () => Buffer.from("IM
     statFile: async filePath => { const value = [...state.sources.values()].find(value => value.path === filePath); return stat(value || { size: 5, mtimeMs: Date.parse("2026-10-04T00:00:00.000Z") }); },
     readFile: async (filePath, { signal }) => { state.reads++; state.activeReads++; state.peakReads = Math.max(state.peakReads, state.activeReads); state.readSignals.push(signal); try { return await read(filePath, signal); } finally { state.activeReads--; } }
   };
-  const images = (legacyMediaFactory || createMediaResponseService)(opts);
+  const images = createMediaResponseService(opts);
   fs.readFileSync = filePath => { assert.ok(String(filePath).startsWith("/controlled/"), "fixture must never read actual media"); state.reads++; state.syncReads++; return Buffer.from("IMAGE"); };
   const runtime = createShortVideosRuntime({ dbPath: ":memory:", roots: [], mediaResponseService: images, mediaStreamService: { serveVideo: videoTransport || function(req, res) { state.streams++; res.writeHead(206); res.end(); } }, notFound: opts.notFound, sendJson: (res, status, value) => { res.writeHead(status); res.end(JSON.stringify(value)); } });
   state.open = true;

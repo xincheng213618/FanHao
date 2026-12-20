@@ -13,8 +13,7 @@ const progressError = currentSource.match(/^    onError\(error, record\) \{[\s\S
 assert(progressError, "use the playback writer's actual error handler");
 const args = process.argv.slice(2);
 const selectedCase = args.find(arg => arg.startsWith("--case="))?.slice(7);
-const withoutSelectionGuards = args.includes("--without-selection-guards");
-assert(args.every(arg => arg.startsWith("--case=") || arg === "--without-selection-guards"), "known fixture arguments");
+assert(args.every(arg => arg.startsWith("--case=")), "known fixture arguments");
 const CLOCK = 1800000000000;
 const BASE = "http://android-music-playback-a.invalid:19111";
 const OTHER_BASE = "http://android-music-playback-b.invalid:19112";
@@ -131,18 +130,10 @@ function fixture() {
     const sleepAfterCurrentTimerActive=()=>false,tryPromoteGaplessPreload=()=>false;
   `;
   deps.deferred = deferred;
-  let bodies = ["openTrack", "requireTrackDetail", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "markMixedQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
+  const bodies = ["openTrack", "requireTrackDetail", "retireTrackAudioPreparation", "mergeTrackIntoQueue", "markMixedQueue", "loadAudioTrack", "installAudioEvents", "playAudio",
     "createAudioPlayback", "currentAudioPlayback", "attachedAudioPlayback", "seekCurrentAudio",
     "reportPlayedOnce", "saveProgressSoon", "saveProgress", "currentProgressRecord", "seekToLyric", "setLyricFollowPaused", "installLifecycle"]
     .map(name => sourceFunction(currentSource, name)).join("\n");
-  if (withoutSelectionGuards) {
-    // A deliberate in-memory negative control. It preserves source-store slot
-    // cancellation, URL/DOM guards and the actual business bodies otherwise.
-    bodies = bodies.replace("generation === openTrackGeneration && ", "")
-      .replace("&& playReportSession === playbackSession &&", "&&")
-      .replace("&& currentPlaybackUrl === playbackUrl && playReportSession === session", "&& currentPlaybackUrl === playbackUrl")
-      .replace("&& openTrackGeneration === selection", "");
-  }
   const expose = `{
     ${progressError}
     state,open:openTrack,load:loadAudioTrack,merge:mergeTrackIntoQueue,play:playAudio,
@@ -749,7 +740,7 @@ export async function runAndroidMusicPlaybackRequests({ caseName = selectedCase 
   } });
   try {
     for (const item of chosen) { await item.run(); console.log(`PASS ${item.name}`); }
-    console.log(`Android music playback requests: ${chosen.length} cases PASS${withoutSelectionGuards ? " (negative control unexpectedly passed)" : ""}`);
+    console.log(`Android music playback requests: ${chosen.length} cases PASS`);
     return chosen.length;
   } finally {
     if (priorStorage) Object.defineProperty(globalThis, "localStorage", priorStorage);

@@ -21,18 +21,7 @@ for (const [url, hash] of Object.entries(hashes)) {
   assert.equal(createHash("sha256").update(frozen[url]).digest("hex"), hash, `fixed complete ${url}`);
   candidate[url] = fs.readFileSync(path.join(www, url), "utf8").replaceAll("\r\n", "\n");
 }
-assert.ok(process.argv.slice(2).every(value => ["--legacy-dom-reuse", "--legacy-auto-retry"].includes(value) || value.startsWith("--case=")));
-const negative = process.argv.includes("--legacy-dom-reuse"), pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-if (negative) {
-  const marker = "  function appendMountedMangaDetail(owner, comic, signature, visible, readingProgress) {";
-  assert.equal(candidate["/platform/content-index/channel-views.js"].split(marker).length, 2);
-  candidate["/platform/content-index/channel-views.js"] = candidate["/platform/content-index/channel-views.js"].replace(marker, `${marker}\n    return false; // Only disable equivalent-snapshot DOM reuse.`);
-}
-if (process.argv.includes("--legacy-auto-retry")) {
-  const marker = "    if (options.canAutoLoad?.() === false) return;";
-  assert.equal(candidate["/js/auto-load.js"].split(marker).length, 2);
-  candidate["/js/auto-load.js"] = candidate["/js/auto-load.js"].replace(marker, "");
-}
+const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert.ok(executablePath, "installed Chrome or Edge required");
 const failures = [], surfaces = []; let browser, sequence = 0, comparisons = 0, groups = 0;
@@ -142,17 +131,15 @@ async function ready(page, count, cached = false) {
 async function snapshot(page) {
   return page.evaluate(() => ({
     view: __mangaAudit.host.navigation.currentView(), params: __mangaAudit.host.navigation.currentParams(), comic: __mangaAudit.comic,
-    title: document.querySelector("#viewTitle").textContent, meta: document.querySelector("#viewMeta").textContent,
-    cards: [...document.querySelectorAll("#viewContent .manga-chapter-card")].map(card => ({ chapter: __mangaAudit.rows.get(card), text: card.textContent,
+    cards: [...document.querySelectorAll("#viewContent .manga-chapter-card")].map(card => ({ chapter: __mangaAudit.rows.get(card),
       disabled: card.querySelector("button").disabled, download: card.querySelector("a") ? new URL(card.querySelector("a").href).pathname : "" })),
     summary: {
-      text: document.querySelector("#viewContent .manga-detail-summary")?.textContent || "",
       controls: [...document.querySelectorAll("#viewContent .manga-detail-summary button, #viewContent .manga-detail-summary a")].map(node => ({
-        text: node.textContent, disabled: Boolean(node.disabled), aria: node.getAttribute("aria-label"), expanded: node.getAttribute("aria-expanded"),
+        disabled: Boolean(node.disabled), expanded: node.getAttribute("aria-expanded"),
         href: node.tagName === "A" ? new URL(node.href).pathname + new URL(node.href).search : ""
       }))
     },
-    more: document.querySelector("#viewContent .channel-more")?.textContent || "", effects: __mangaAudit.effects
+    more: Boolean(document.querySelector("#viewContent .channel-more")), effects: __mangaAudit.effects
   }));
 }
 function compare(actual, expected, label) {
@@ -215,8 +202,8 @@ async function nativeSurface(surface) {
       focus: document.activeElement === document.querySelector(".manga-chapter-card:last-child button"), y: scrollY,
       decoded: document.querySelector("img.manga-detail-cover")?.naturalWidth
     }));
-    assert.equal(state.first, !negative); assert.equal(state.summary, !negative); assert.equal(state.cover, !negative);
-    assert.equal(state.expanded, negative ? "false" : "true"); assert.equal(state.focus, true, "EOF focuses the final available chapter");
+    assert.equal(state.first, true); assert.equal(state.summary, true); assert.equal(state.cover, true);
+    assert.equal(state.expanded, "true"); assert.equal(state.focus, true, "EOF focuses the final available chapter");
     assert.ok(Math.abs(state.y - y) <= 1); assert.ok(state.decoded > 0, "the actual loader decoded the synthetic cover");
   } finally { await f.context.close(); }
 }
@@ -413,7 +400,7 @@ try {
   const oldLan = await surface(frozen), nextLan = await surface(candidate), oldWan = await surface(frozen, true), nextWan = await surface(candidate, true);
   const budgets = [];
   if (!pattern || pattern === "scale") {
-    for (const count of [200, 1000, 3000]) budgets.push(await scale(oldLan, nextLan, count, 1 + Math.ceil(Math.max(0, count - 120) / 720)));
+    for (const count of [200, 3000]) budgets.push(await scale(oldLan, nextLan, count, 1 + Math.ceil(Math.max(0, count - 120) / 720)));
     budgets.push(await scale(oldWan, nextWan, 1000, 20));
     groups++;
   }

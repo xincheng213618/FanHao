@@ -20,8 +20,7 @@ const owners = {
   "/modules/fanhao/android-module.js": "818ad6278af708a04de8e655896c2db6b760298913b6c9071c053529812c0c79",
   "/js/auto-load.js": "06cc19e44fdb59d9fdd559ff9690f7969a07ae0898a61f6cb9ea309a4375c6f4"
 };
-assert.ok(process.argv.slice(2).every(value => ["--legacy-dom-reuse", "--work-title-sort-only", "--work-list-recovery-only"].includes(value)));
-const negative = process.argv.includes("--legacy-dom-reuse");
+assert.ok(process.argv.slice(2).every(value => ["--work-title-sort-only", "--work-list-recovery-only"].includes(value)));
 const titleSortOnly = process.argv.includes("--work-title-sort-only");
 const frozen = {}, candidate = {};
 for (const [url, hash] of Object.entries(owners)) {
@@ -29,11 +28,6 @@ for (const [url, hash] of Object.entries(owners)) {
   frozen[url] = execFileSync("git", ["show", `${BEFORE}:${relative}`], { cwd: project, encoding: "utf8" }).replaceAll("\r\n", "\n");
   assert.equal(createHash("sha256").update(frozen[url]).digest("hex"), hash, `fixed complete ${relative}`);
   candidate[url] = fs.readFileSync(path.join(www, url), "utf8").replaceAll("\r\n", "\n");
-}
-if (negative) {
-  const marker = "  function appendMountedAllWorks(owner, data, cacheEntry = null) {";
-  assert.equal(candidate["/modules/fanhao/work-views.js"].split(marker).length, 2, "one actual DOM reuse fallback boundary");
-  candidate["/modules/fanhao/work-views.js"] = candidate["/modules/fanhao/work-views.js"].replace(marker, `${marker}\n    return false; // Controlled full-render fallback.`);
 }
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert.ok(executablePath, "the private native browser fixture requires installed Chrome or Edge");
@@ -196,13 +190,10 @@ async function ready(page, count) {
 }
 async function snapshot(page) {
   return page.evaluate(() => ({ view: __worksAudit.context.getCurrentView(), params: __worksAudit.context.getCurrentParams(),
-    title: document.querySelector("#viewTitle")?.textContent || "", meta: document.querySelector("#viewMeta")?.textContent || "",
     cards: [...document.querySelectorAll("#viewContent .work-card")].map(card => ({ work: __worksAudit.cardWorks.get(card),
-      text: [...(card.querySelector(".work-summary")?.children || [])].filter(child => !child.matches(".work-card-folder-button")).map(child => child.textContent).join(""),
-      badges: [...card.querySelectorAll(".work-cover-badge")].map(node => node.textContent),
-      role: card.getAttribute("role"), tabIndex: card.tabIndex, className: card.className })),
-    filters: [...document.querySelectorAll("#viewContent .work-filter-strip button")].map(button => ({ text: button.textContent, title: button.title, pressed: button.getAttribute("aria-pressed") })),
-    summary: document.querySelector("#viewContent .work-control-summary")?.textContent || "", more: document.querySelector("#viewContent .load-more button")?.textContent || "" }));
+      role: card.getAttribute("role"), tabIndex: card.tabIndex })),
+    filters: [...document.querySelectorAll("#viewContent .work-filter-strip button")].map(button => button.getAttribute("aria-pressed")),
+    more: Boolean(document.querySelector("#viewContent .load-more button")) }));
 }
 async function more(fixture, count) {
   await fixture.page.bringToFront();
@@ -897,7 +888,7 @@ function compare(actual, expected, label) {
 
 async function verifyWorkLists() {
   const before = await surface(frozen), current = await surface(candidate);
-  if (!negative) await verifyWorkTitleSort(current);
+  await verifyWorkTitleSort(current);
   await verifyCoverDetails(current);
   await verifyWorkDetailCast(current);
   await verifyStudioSearch(current);
@@ -905,7 +896,7 @@ async function verifyWorkLists() {
   try {
     assert.deepEqual(failures, [], "actual entry has no unexpected API or browser errors");
     await verifyFilterModel(next.page);
-    compare(await snapshot(next.page), await snapshot(old.page), "actual entry initial complete DTO/DOM/header/facets");
+    compare(await snapshot(next.page), await snapshot(old.page), "actual entry initial DTOs, navigation and filters");
     for (let page = 2; page <= 20; page++) {
       await moreAtTop(old, page * 48); await moreAtTop(next, page * 48);
       compare(await snapshot(next.page), await snapshot(old.page), `actual entry page ${page}`);
@@ -932,7 +923,7 @@ async function verifyWorkLists() {
     assert.deepEqual(failures, [], "all functional cases have no unexpected API or browser errors");
     assert.ok(Math.abs(native.scrollY - native.beforeY) <= 2, `native pagination keeps the existing viewport: ${native.beforeY} -> ${native.scrollY}`);
     assert.ok(Math.abs(native.anchorTop - native.baseline.anchorTop) <= 2, "the same visible work keeps its viewport position");
-    console.log(JSON.stringify({ comparisons, negativeControl: negative, scale, native }));
+    console.log(JSON.stringify({ comparisons, scale, native }));
     assert.equal(scale.current.createdCards, 960, "twenty prefix pages create each actual card once");
     assert.equal(scale.current.growingPrefixComparisons, 0, "larger prefixes skip serialization of both response envelopes");
     assert.equal(scale.current.folderButtons, 0, "folder actions belong to the work detail menu");

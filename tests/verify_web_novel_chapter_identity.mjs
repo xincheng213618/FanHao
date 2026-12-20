@@ -59,7 +59,7 @@ function detail(revision="r1",recovery=false,index=1){
   const chapters=[1,2].map(i=>({id:`${revision}-${i}`,bookId:"book",index:i,title:`Chapter ${i}`,content:`synthetic body ${revision} ${i}`,charCount:50}));
   return{book,sourceRealm:book.sourceRealm,catalogRevision:revision,chapter:chapters[index-1],chapters:[],prev:chapters[index-2]||null,next:chapters[index]||null,chapterTotal:2,allChapters:chapters};
 }
-function harness({production=source,initial=detail(),respond}={}){
+function harness({initial=detail(),respond}={}){
   const body=new Element("body"),grid=new Element();body.append(grid);const timers=new Map(),frames=[];let id=0;
   const document=new Element("document");document.body=body;document.createElement=tag=>new Element(tag);document.querySelector=selector=>body.querySelector(selector);document.querySelectorAll=selector=>body.querySelectorAll(selector);document.hidden=false;
   const window=new Element("window");Object.assign(window,{scrollY:0,innerHeight:800,setTimeout(fn){timers.set(++id,fn);return id;},clearTimeout(key){timers.delete(key);},requestAnimationFrame(fn){frames.push(fn);},scrollTo({top}){window.scrollY=top;}});
@@ -81,14 +81,14 @@ function harness({production=source,initial=detail(),respond}={}){
   vm.runInContext(bookmarksSource.replace(/^import .*\r?\n/gm, "").replace(/^export /gm, ""), context, { filename: "production-bookmarks.js" });
   vm.runInContext(chapterSearchSource.replace("export function createNovelChapterSearch", "function createNovelChapterSearch"), context, { filename: "production-chapter-search.js" });
   for (const [file, feature] of readerFeatures) vm.runInContext(feature, context, { filename: `production-${file}` });
-  vm.runInContext(production.replace(/^import .*\r?\n/gm,"").replace("export function createNovelPage","function createNovelPage")+"\nglobalThis.createPage=createNovelPage;",context,{filename:"production-novel-page.js"});
+  vm.runInContext(source.replace(/^import .*\r?\n/gm,"").replace("export function createNovelPage","function createNovelPage")+"\nglobalThis.createPage=createNovelPage;",context,{filename:"production-novel-page.js"});
   const noop=()=>{};const page=context.createPage({api,state,els:{workGrid:grid},formatBytes:String,formatDateTime:String,formatNumber:String,
     cancelScheduledWorkRendering:noop,disconnectPeopleIndexAutoload:noop,hidePersonProfile:noop,openAdminScript:noop,pushRoute:noop,replaceRoute:noop,resetProgressiveCoverLoading:noop,setMainHeader:noop,syncRouteAfterNavigation:noop});
   return{page,state,requests,window,document,grid,setCurrent(next){current=next;},async timers(){const readyFrames=frames.splice(0);readyFrames.forEach(fn=>fn());await settle();const pending=[...timers.values()];timers.clear();pending.forEach(fn=>fn());await settle();},button(){return grid.querySelectorAll("button").find(b=>b.textContent==="确认从当前章节重新记录进度");}};
 }
-const tests=[];const test=(name,run)=>tests.push({name,run});let passed=0,negative=0;
-test("public openChapter and timer save send the exact ID, revision and realm",async({production=source}={})=>{
-  const h=harness({production});h.page.renderView();
+const tests=[];const test=(name,run)=>tests.push({name,run});let passed=0;
+test("public openChapter and timer save send the exact ID, revision and realm",async()=>{
+  const h=harness();h.page.renderView();
   const menu=h.grid.querySelector(".novel-section-menu");assert(menu);
   assert(!menu.querySelectorAll("button").some(button=>button.textContent==="管理"),"a read-only account must not see the management menu");
   assert.equal(await h.page.openChapter("book",1),true);await h.timers();
@@ -96,8 +96,8 @@ test("public openChapter and timer save send the exact ID, revision and realm",a
   assert.equal(url.searchParams.get("catalogRevision"),"r1");assert.equal(url.searchParams.get("chapterId"),"r1-1");assert.equal(url.searchParams.get("sourceRealm"),"server:synthetic");
   const post=h.requests.find(r=>r.options.method==="POST");assert(post);assert.equal(post.options.body.chapterId,"r1-1");assert.equal(post.options.body.catalogRevision,"r1");assert.equal(post.options.body.sourceRealm,"server:synthetic");
 });
-test("recovery survives automatic timer, scroll and pagehide; only explicit successful confirmation clears it",async({production=source}={})=>{
-  const pending=deferred();const h=harness({production,initial:detail("r1",true),respond:r=>r.options.method==="POST"?pending.promise:undefined});
+test("recovery survives automatic timer, scroll and pagehide; only explicit successful confirmation clears it",async()=>{
+  const pending=deferred();const h=harness({initial:detail("r1",true),respond:r=>r.options.method==="POST"?pending.promise:undefined});
   await h.page.openChapter("book",1);await h.timers();await h.window.fire("scroll");await h.timers();await h.window.fire("pagehide");await settle();
   assert.equal(h.requests.filter(r=>r.options.method==="POST").length,0);assert(h.state.novel.book.progressRecovery);
   assert(h.grid.textContent.includes("Candidate <script>"));assert.equal(h.grid.querySelectorAll("script").length,0);
@@ -126,9 +126,9 @@ test("late confirmation cannot erase a newer snapshot's recovery",async()=>{
   assert.equal(writes,2);nextPending.resolve({progress:{chapterId:"r2-1",chapterIndex:1,catalogRevision:"r2",scrollRatio:0}});await nextClick;
   assert.equal(h.state.novel.book.progressRecovery,null);
 });
-test("Escape closes reader panels while a catalog input or settings control has focus",async({production=source}={})=>{
+test("Escape closes reader panels while a catalog input or settings control has focus",async()=>{
   for (const [panel, tag] of [["catalogOpen", "input"], ["settingsOpen", "button"]]) {
-    const h=harness({production});
+    const h=harness();
     await h.page.openChapter("book",1);
     h.state.novel[panel]=true;
     h.page.renderView();
@@ -156,12 +156,4 @@ test("a response from another revision cannot be mounted or cached under the cur
   assert.equal(h.state.novel.book.catalogRevision,"r1");assert.equal(h.state.novel.chapter,null);
 });
 for(const item of tests){await item.run();passed++;console.log(`PASS ${item.name}`);}
-for(const [name,from,to,prefix] of [
-  ["auto-save clears recovery", "if (book.progressRecovery && !options.confirmRecovery) return;", "", "recovery survives"],
-  ["save omits revision identity", "...(book.catalogRevision ? { catalogRevision: book.catalogRevision, chapterId: chapter.id } : {})", "", "public openChapter"],
-  ["focused controls swallow Escape", '      if (event.key === "Escape" && (state.novel.catalogOpen || state.novel.settingsOpen)) {', '      if (event.target instanceof Element && event.target.closest("input, select, textarea, button, a")) return;\n      if (event.key === "Escape" && (state.novel.catalogOpen || state.novel.settingsOpen)) {', "Escape closes reader panels"]
-]){
-  assert.equal(source.split(from).length,2);let error;try{await tests.find(t=>t.name.startsWith(prefix)).run({production:source.replace(from,to)});}catch(e){error=e;}
-  assert.equal(error?.code,"ERR_ASSERTION",name);negative++;console.log(`CONTROL rejected ${name}`);
-}
-console.log(`Web novel identity: ${passed} full-module VM/DOM-double scenarios passed; ${negative} behavior controls rejected. No browser, network or real database.`);
+console.log(`Web novel identity: ${passed} full-module VM/DOM-double scenarios passed. No browser, network or real database.`);

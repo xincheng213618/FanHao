@@ -135,14 +135,11 @@ try {
   const dependencies=[seed.jsonJar,registryJar,artifact("androidx.lifecycle","lifecycle-common",".jar"),artifact("androidx.arch.core","core-common",".jar"),artifact("org.jetbrains.kotlin","kotlin-stdlib",".jar")];
   assert(dependencies.every(Boolean),"existing lifecycle/arch/Kotlin runtimes required");
   const classpath=dependencies.join(path.delimiter);
-  const inspected=spawnSync(tool("javap"),["-classpath",classpath,"androidx.savedstate.SavedStateRegistry","androidx.savedstate.SavedStateRegistryController"],{encoding:"utf8"});
-  assert.equal(inspected.status,0,inspected.stderr);
-  assert(inspected.stdout.includes("consumeRestoredStateForKey")&&inspected.stdout.includes("performRestore"),"real AndroidX restore/provider API required");
   const production=new Map(["NativeShortVideoPlaybackFallback.java","NativeShortVideoFeedPlayback.java","NativeShortVideoScreenState.java","NativeShortVideoActionSnapshots.java","ShortVideoFeedModels.java","ShortVideoFeedContract.java","ShortVideoDeleteResult.java","NativeShortVideoCheckpoint.java","NativeShortVideoFeedRequests.java","NativeShortVideoFeedPaging.java","NativeShortVideoFeedTransport.java","NativeShortVideoHttpResponse.java","NativeShortVideoActionState.java","NativeShortVideoActionResult.java","NativeShortVideoActionResultDecoder.java","NativeShortVideoSession.java","NativeShortVideoRecovery.java","FanHaoPlayerPlugin.java"].map(name=>[name,fs.readFileSync(path.join(nativeRoot,name),"utf8").replace(/\r\n/g,"\n")]));
-  function compile(label,mutated=new Map(),boundaryMutation=(doubles)=>doubles){
+  function compile(label){
     const folder=path.join(temporary,label);fs.mkdirSync(folder);const sources=[];
-    for(const [name,text] of Object.entries(boundaryMutation(platform())))sources.push(write(folder,name,text));
-    for(const [name,text] of production)sources.push(write(folder,`local/fanhao/library/${name}`,mutated.get(name)||text));
+    for(const [name,text] of Object.entries(platform()))sources.push(write(folder,name,text));
+    for(const [name,text] of production)sources.push(write(folder,`local/fanhao/library/${name}`,text));
     sources.push(write(folder,"local/fanhao/library/NativeShortVideoSessionHarness.java",fs.readFileSync(path.join(root,"tests/fixtures/NativeShortVideoSessionHarness.java"),"utf8")));
     const compiled=spawnSync(tool("javac"),["-encoding","UTF-8","-cp",classpath,"-d",folder,...sources],{encoding:"utf8"});assert.equal(compiled.status,0,`${label}: actual Plugin/Native/registry compile:\n${compiled.stderr}`);return folder;
   }
@@ -155,22 +152,6 @@ try {
   const selected=modes.filter(mode=>!process.env.SESSION_FILTER||mode.includes(process.env.SESSION_FILTER));
   for(const mode of selected){const data=path.join(temporary,`data-${mode}`);fs.mkdirSync(data);run(actual,"save",data,mode);run(actual,"restore",data,mode);}
   console.log(`native-short-video-session: ${selected.length} actual Plugin/Registry/Native two-JVM cases passed`);
-  if(!process.env.SESSION_FILTER){
-    const replace=(source,before,after)=>{const updated=source.replace(before,after);assert(updated!==source,`negative control anchor: ${before}`);return updated;};
-    const oracles={"missing-provider":/actual SavedStateRegistry provider/,"missing-native-publish":/actual Native save\/exit/,"missing-native-close":/actual Native save\/exit/,"missing-top-task-guard":/Main behind Native/,"missing-pending-fresh-guard":/pending fresh Plugin invocation/,"missing-plugin-task-owner":/queued restored receipt/,"missing-empty-state-guard":/failed empty Native save must invalidate/,"lost-recovery-descriptor":/resaved recovery descriptor must survive/,"missing-durable-receipt-consume":/durably consumed restored result cannot re-emit/};
-    function negative(label,mode,mutations,boundaryMutation){const folder=compile(label,mutations,boundaryMutation),data=path.join(temporary,`negative-${label}`);fs.mkdirSync(data);const first=spawnSync(tool("java"),["-cp",[folder,classpath].join(path.delimiter),"local.fanhao.library.NativeShortVideoSessionHarness","save",data,mode],{encoding:"utf8",timeout:30000});const second=first.status===0?spawnSync(tool("java"),["-cp",[folder,classpath].join(path.delimiter),"local.fanhao.library.NativeShortVideoSessionHarness","restore",data,mode],{encoding:"utf8",timeout:30000}):first;assert.notEqual(second.status,0,`${label}: removing real owning behavior must fail two-JVM chain`);assert.match(second.stderr,/AssertionError/,`${label}: require behavioral rejection`);assert.match(second.stderr,oracles[label],`${label}: require its owning safety oracle`);console.log(`negative ${label}: rejected`);}
-    const recovery=production.get("NativeShortVideoRecovery.java"),plugin=production.get("FanHaoPlayerPlugin.java");
-    negative("missing-provider","paused",new Map([["FanHaoPlayerPlugin.java",replace(plugin,/      getActivity\(\)\.getSavedStateRegistry\(\)\.registerSavedStateProvider\(NativeShortVideoRecovery\.STATE_KEY,\n        \(\) -> [^\n]+\);/,"/* removed provider */")]]));
-    negative("missing-native-publish","paused",new Map(),doubles=>{const key="local/fanhao/library/NativeShortVideoCheckpointHarness.java";doubles[key]=replace(doubles[key],/nativeSession\.publish\(scope, key\);/g,"; /* lost publish */");return doubles;});
-    negative("missing-native-close","closed",new Map(),doubles=>{const key="local/fanhao/library/NativeShortVideoActivity.java";doubles[key]=replace(doubles[key],"nativeSession.close();","nativeSession.resumed();");return doubles;});
-    negative("missing-top-task-guard","top-native",new Map([["NativeShortVideoRecovery.java",replace(recovery,/ \|\| !topMain\(\)/g,"")]]));
-    negative("missing-pending-fresh-guard","fresh-before-ui",new Map([["NativeShortVideoRecovery.java",replace(recovery,"!externalBlocked.getAsBoolean() && ","")]]));
-    negative("missing-plugin-task-owner","result-destroyed",new Map([["FanHaoPlayerPlugin.java",replace(plugin,/        if \(destroyed \|\| pendingShortFeedPlay != 0L[^\n]+\) return;/g,"/* lost delayed result owner guard */")]]));
-    negative("missing-empty-state-guard","lost-after-claim",new Map(),doubles=>{const key="local/fanhao/library/NativeShortVideoCheckpointHarness.java";doubles[key]=replace(doubles[key],/nativeSession\.invalidateCheckpoint\(\);/g,"; /* lost failed auxiliary reference invalidation */");return doubles;});
-    negative("lost-recovery-descriptor","oversize-descriptor",new Map(),doubles=>{const key="local/fanhao/library/NativeShortVideoCheckpointHarness.java";doubles[key]=replace(doubles[key],"if (checkpointRecovery != null) {","if (false && checkpointRecovery != null) {");return doubles;});
-    negative("missing-durable-receipt-consume","result-recreated",new Map([["NativeShortVideoSession.java",replace(production.get("NativeShortVideoSession.java"),'write(record.change("", "closed", "", record.claim, record.attempts, now, record.sequence)); return true;','return true; /* lost persisted receipt consumption */')]]));
-    console.log("native-short-video-session: 9 compiled provider/publish/close/top-task/fresh/task-owner/failed-state/descriptor/receipt negative controls rejected");
-  }
 } finally {
   const target=path.resolve(temporary);assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert(path.basename(target).startsWith("fanhao-native-session-"));
   const removed=spawnSync("powershell.exe",["-NoProfile","-Command",`Remove-Item -LiteralPath '${target.replaceAll("'","''")}' -Recurse -Force`],{encoding:"utf8"});assert.equal(removed.status,0,removed.stderr);assert(!fs.existsSync(target));

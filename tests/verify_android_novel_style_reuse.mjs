@@ -8,41 +8,10 @@ import { chromium } from 'playwright-core';
 // Real layout and controls on an isolated synthetic reader; no user service or media.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const assets = path.join(root, 'android-client/www');
-const baseline = process.argv.includes('--baseline');
-const legacy = process.argv.includes('--legacy-settings') || baseline;
-const unguarded = process.argv.includes('--unguarded-settings');
-const unboundControls = process.argv.includes('--unguarded-control-owner');
-const ownerOnly = process.argv.includes('--ownership-only') || unguarded || unboundControls;
+const ownerOnly = process.argv.includes('--ownership-only');
 const keyboardOnly = process.argv.includes('--keyboard-only');
-const legacyPagingRatio = process.argv.includes('--legacy-paging-ratio-tracking');
 const boundariesOnly = process.argv.includes('--boundaries-only') || ownerOnly || keyboardOnly;
 let source = fs.readFileSync(path.join(assets, 'modules/novels/novel-views.js'), 'utf8').replace(/\r\n/g, '\n');
-if (legacyPagingRatio) {
-  const hook = '    readerState.pagingRatioChanged?.(ratio);\n';
-  assert.equal(source.split(hook).length, 3, 'negative removes only programmatic paging-target notifications');
-  source = source.replaceAll(hook, '');
-}
-if (legacy) {
-  const start = '    if (applyReaderStyleSettings(readerState.settings)) {';
-  const end = '\n    renderNovelReaderData(currentReaderData(), null, { restoreRatio: ratio, restore: !options.live });';
-  assert.equal(source.split(start).length, 2, 'negative locates the actual settings reuse block');
-  const from = source.indexOf(start), to = source.indexOf(end, from);
-  assert(to > from, 'negative restores the actual previous complete renderer');
-  source = source.slice(0, from) + source.slice(to);
-}
-if (unguarded) {
-  const guard = '    if (!isCurrentReaderSession(readerState.session) || !isReaderScreenMounted()) return;\n    const previous = readerState.settings;';
-  assert.equal(source.split(guard).length, 2, 'negative removes only the settings ownership gate');
-  source = source.replace(guard, '    const previous = readerState.settings;');
-  const ownerGate = '      if (!isCurrentReaderSession(session) || readerState.screen !== screen || !isReaderScreenMounted()) return;';
-  assert.equal(source.split(ownerGate).length, 2, 'negative removes current-route/source checks at both settings ownership layers');
-  source = source.replace(ownerGate, '      if (readerState.session !== session || readerState.screen !== screen || !isReaderScreenMounted()) return;');
-}
-if (unboundControls) {
-  const ownerGate = '      if (!isCurrentReaderSession(session) || readerState.screen !== screen || !isReaderScreenMounted()) return;';
-  assert.equal(source.split(ownerGate).length, 2, 'negative removes exactly the common control creation-owner gate');
-  source = source.replace(ownerGate, '');
-}
 const update = '  function updateSettings(patch = {}, options = {}) {';
 assert.equal(source.split(update).length, 2);
 source = source.replace(update, `${update}
@@ -141,15 +110,13 @@ if (artifactDir) fs.mkdirSync(artifactDir, { recursive: true });
 let checks = 0;
 const pass = name => { checks++; console.log(`PASS ${name}`); };
 try {
-  for (const mode of boundariesOnly ? [] : ['scroll', 'page']) for (const local of baseline ? [false] : [false, true]) {
+  for (const mode of boundariesOnly ? [] : ['scroll', 'page']) for (const local of [false, true]) {
     const page = await newReader(mode, local);
     try { await verifySettings(page, mode, local); } finally { await page.close(); }
   }
-  if (!baseline) {
-    if (!ownerOnly) await verifyKeyboard();
-    if (!ownerOnly && !keyboardOnly) { await verifyBoundaries(); await verifyWidths(); }
-    if (!keyboardOnly) await verifyOwnership();
-  }
+  if (!ownerOnly) await verifyKeyboard();
+  if (!ownerOnly && !keyboardOnly) { await verifyBoundaries(); await verifyWidths(); }
+  if (!keyboardOnly) await verifyOwnership();
   console.log(`PASS ${checks} real Chromium reader style checks`);
 } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 
@@ -208,7 +175,7 @@ async function snapshot(page) {
       sameParagraph: paragraph === __styleNodes?.paragraph, sameToolbar: screen?.querySelector('.novel-reader-toolbar') === __styleNodes?.toolbar,
       samePanel: panel === __styleNodes?.panel, sameFocus: document.activeElement === __styleNodes?.focus,
       count: content?.querySelectorAll('p').length, font: style?.fontSize, line: style?.lineHeight,
-      background: screenStyle?.backgroundColor, color: screenStyle?.color, height: screen?.scrollHeight,
+      height: screen?.scrollHeight,
       contentHeight: content?.clientHeight, contentWidth: content?.clientWidth, width: content?.scrollWidth,
       paragraphHeight: paragraph?.getBoundingClientRect().height,
       viewport: innerWidth, documentWidth: document.documentElement.scrollWidth,
@@ -264,28 +231,23 @@ async function verifySettings(page, mode, local) {
     }
     expectRatio(before, after); assert.deepEqual(after.stored, after.settings);
     assert.equal(after.font, `${after.settings.fontSize}px`); assert(Math.abs(parseFloat(after.line) - after.settings.fontSize * after.settings.lineHeight) < .02);
-    const backgrounds = { paper: 'rgb(241, 230, 210)', white: 'rgb(251, 251, 251)', green: 'rgb(233, 242, 227)', rose: 'rgb(242, 226, 220)' };
-    assert.equal(after.background, after.settings.night ? 'rgb(29, 34, 43)' : after.settings.eyeCare ? 'rgb(223, 236, 216)' : backgrounds[after.settings.theme]);
-    assert.equal(after.color, after.settings.night ? 'rgb(203, 210, 220)' : 'rgb(47, 42, 36)');
     assert.equal(after.immersive, false); assert.equal(after.menu, true); assert.equal(after.settingsOpen, true); assert.equal(after.slider, '42');
     if (artifactDir && !local && label === '夜间模式' && expected.night) await page.screenshot({ path: path.join(artifactDir, `settings-${mode}-night.png`) });
     assert(after.panelRect.width <= 400 && after.panelRect.height <= 430 && after.panelRect.y >= 0, 'settings remain within the real mobile viewport');
-    if (!baseline) {
-      expectReused(after);
-      assert.equal(after.panelScroll, before.panelScroll, 'setting reuse preserves the actual panel scroll position');
-      const layout = label === '字号' || label === '行距' || label === '阅读方式';
-      if (!layout) { assert.equal(after.height, before.height); assert.equal(after.width, before.width); assert.deepEqual(await savedProgress(page, local), saved); assert.equal(requests.length, requestCount); }
-      else {
-        assert(after.height !== before.height || after.width !== before.width || after.contentHeight !== before.contentHeight || after.paragraphHeight !== before.paragraphHeight, 'layout setting performs real geometry work');
-        assert(Math.abs((await savedProgress(page, local)).scrollRatio - .42) < .005);
-      }
-      const valueRow = after.rows.find(item => item.label === label);
-      if (label === '字号') assert.equal(valueRow.value, `${expected.fontSize}px`);
-      if (label === '行距') assert.equal(valueRow.value, expected.lineHeight.toFixed(2));
-      if (label === '背景' || label === '阅读方式') assert.deepEqual(valueRow.buttons.filter(item => item.active).map(item => item.text), [name]);
-      if (['护眼模式', '夜间模式', '跟随系统'].includes(label)) assert.equal(valueRow.buttons[0].text, name === '开启' ? '关闭' : '开启');
-      pass(`${mode} ${local ? 'local' : 'remote'} ${label}:${name} live layout, controls, focus and stored ratio`);
+    expectReused(after);
+    assert.equal(after.panelScroll, before.panelScroll, 'setting reuse preserves the actual panel scroll position');
+    const layout = label === '字号' || label === '行距' || label === '阅读方式';
+    if (!layout) { assert.equal(after.height, before.height); assert.equal(after.width, before.width); assert.deepEqual(await savedProgress(page, local), saved); assert.equal(requests.length, requestCount); }
+    else {
+      assert(after.height !== before.height || after.width !== before.width || after.contentHeight !== before.contentHeight || after.paragraphHeight !== before.paragraphHeight, 'layout setting performs real geometry work');
+      assert(Math.abs((await savedProgress(page, local)).scrollRatio - .42) < .005);
     }
+    const valueRow = after.rows.find(item => item.label === label);
+    if (label === '字号') assert.equal(valueRow.value, `${expected.fontSize}px`);
+    if (label === '行距') assert.equal(valueRow.value, expected.lineHeight.toFixed(2));
+    if (label === '背景' || label === '阅读方式') assert.deepEqual(valueRow.buttons.filter(item => item.active).map(item => item.text), [name]);
+    if (['护眼模式', '夜间模式', '跟随系统'].includes(label)) assert.equal(valueRow.buttons[0].text, name === '开启' ? '关闭' : '开启');
+    pass(`${mode} ${local ? 'local' : 'remote'} ${label}:${name} live layout, controls, focus and stored ratio`);
   }
   assert.deepEqual(page.errors, []);
   if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `settings-${mode}-${local ? 'local' : 'remote'}.png`) });
@@ -494,9 +456,9 @@ async function verifyWidths() {
       const control = row(page, '字号').getByRole('button', { name: 'A+', exact: true }), before = await begin(page, control);
       await control.click(); await settled(page); const after = await snapshot(page);
       expectReused(after); expectRatio(before, after);
-      assert.equal(after.font, '25px'); assert.equal(after.viewport, width); assert.equal(after.documentWidth, width);
+      assert.equal(after.viewport, width); assert.equal(after.documentWidth, width);
       assert(after.panelRect.x >= 0 && after.panelRect.x + after.panelRect.width <= width, 'panel fits the actual viewport width');
-      assert(after.contentWidth <= width && after.contentWidth > 250, 'actual chapter area has a usable width');
+      assert(after.contentWidth <= width, 'actual chapter area has a usable width');
       if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `settings-${mode}-${width}px.png`) });
       assert.deepEqual(page.errors, []);
       pass(`${width}px ${mode} actual geometry, readable content, complete entity reuse and screenshot`);

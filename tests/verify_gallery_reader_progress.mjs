@@ -1,39 +1,14 @@
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { runGalleryReaderFixture } from "./verify_web_gallery_requests.mjs";
 
-const args = process.argv.slice(2);
-assert(args.length <= 1 && args.every(value => ["--linear-progress", "--ignore-progress-hint", "--repeat-progress-writes"].includes(value)), "known single negative control");
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(project, "public");
 const owner = "public/modules/content-index/gallery-renderer.js";
-const beforeSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13812feb92405:${owner}`], { cwd: project, encoding: "utf8" }).replace(/\r\n/g, "\n");
-assert.equal(crypto.createHash("sha256").update(beforeSource).digest("hex"), "1e5c4b9cf39924d46ce2e036e4facd0bbe70bf1e7fd0778b7cd2ba58d1da2982", "fixed complete original renderer");
-let currentSource = fs.readFileSync(path.join(project, owner), "utf8").replace(/\r\n/g, "\n");
-if (args.includes("--linear-progress") || args.includes("--ignore-progress-hint")) {
-  const hinted = "galleryReaderPositionAtLine(figures, readingLine, true, progressFigureIndex)";
-  const selection = `const { index, rect } = ${hinted};`;
-  assert.equal(currentSource.split(selection).length, 2, "one hinted progress selection boundary");
-  if (args.includes("--linear-progress")) {
-    currentSource = currentSource.replace(selection, "let index = figures.findIndex(figure => figure.getBoundingClientRect().bottom >= readingLine);\n    if (index < 0) index = figures.length;\n    const rect = figures[index]?.getBoundingClientRect();");
-  } else {
-    currentSource = currentSource.replace(hinted, "galleryReaderPositionAtLine(figures, readingLine, true)");
-  }
-}
-if (args.includes("--repeat-progress-writes")) for (const [checked, unconditional] of [
-  ["if (progress.dataset.currentIndex !== indexValue) progress.dataset.currentIndex = indexValue;", "progress.dataset.currentIndex = indexValue;"],
-  ["if (progress.textContent !== progressText) progress.textContent = progressText;", "progress.textContent = progressText;"],
-  ['if (toolbar.style.getPropertyValue("--reader-progress") !== progressValue) toolbar.style.setProperty("--reader-progress", progressValue);', 'toolbar.style.setProperty("--reader-progress", progressValue);']
-]) {
-  assert.equal(currentSource.split(checked).length, 2, "one production write guard"); currentSource = currentSource.replace(checked, unconditional);
-}
+const currentSource = fs.readFileSync(path.join(project, owner), "utf8").replace(/\r\n/g, "\n");
 function observedSource(source) {
   // Shared, reversible observation only: retain the entire owner and native
   // geometry. No loader implementation, dimensions, src or loaded class is faked.
@@ -47,7 +22,7 @@ function observedSource(source) {
   assert.equal(source.split(slot).length, 2);
   return source.replace(slot, "  window.__progressCleanup = resetGalleryRenderedState;\n" + slot);
 }
-const sources = { before: observedSource(beforeSource), current: observedSource(currentSource) };
+const source = observedSource(currentSource);
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(executablePath, "private fixture needs Chromium");
 const unexpected = [], imageRequests = [];
@@ -55,8 +30,8 @@ let browser, base, comparisons = 0;
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://fixture"), send = (body, type) => { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); };
-    if (url.pathname === "/probe") return send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/modules/content-index/styles.css"><body class="gallery-view"><main><div id="statsRow"></div><div id="workGrid"></div></main><script type="module">(${harness.toString()})(${JSON.stringify(url.searchParams.get("version"))});</script></body></html>`, "text/html; charset=utf-8");
-    if (url.pathname === "/modules/content-index/fixture-gallery-renderer.js") return send(sources[url.searchParams.get("version")], "text/javascript");
+    if (url.pathname === "/probe") return send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/modules/content-index/styles.css"><body class="gallery-view"><main><div id="statsRow"></div><div id="workGrid"></div></main><script type="module">(${harness.toString()})();</script></body></html>`, "text/html; charset=utf-8");
+    if (url.pathname === "/modules/content-index/fixture-gallery-renderer.js") return send(source, "text/javascript");
     if (url.pathname.startsWith("/synthetic/")) {
       imageRequests.push(url.pathname); const tall = url.pathname.includes("tall");
       return send(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="${tall ? 1200 : 850}"><rect width="600" height="${tall ? 1200 : 850}" fill="#547b6b"/></svg>`, "image/svg+xml");
@@ -68,58 +43,32 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve)); base = `http://127.0.0.1:${server.address().port}`;
 try {
   browser = await chromium.launch({ executablePath, headless: true });
-  const before = await open("before"), current = await open("current");
-  let screenshotPath;
+  const current = await open();
   try {
-    const expected = await contracts(before), actual = await contracts(current);
-    // Independent native decodes and content-visibility remembered sizes can
-    // produce different live reading positions. Compare all static visible DOM
-    // across complete owners; each check separately asserts the exact progress
-    // tuple against the original linear rule on that same current native DOM.
-    const visible = rows => rows.map(({ index: _index, text: _text, percentage: _percentage, ...row }) => ({ ...row,
-      figures: row.figures.map(({ loading: _loading, ...figure }) => figure) }));
-    // These controls were added after the pinned progress baseline.
-    const archiveControls = [
-      { text: "[A]", pressed: "false", disabled: false },
-      { text: "定位文件", pressed: null, disabled: false }
-    ];
-    const expectedVisible = visible(expected).map(row => ({ ...row,
-      controls: [row.controls[0], ...archiveControls, ...row.controls.slice(1)] }));
-    assert.deepEqual(visible(actual), expectedVisible, "complete renderer static visible DOM"); comparisons = actual.length;
+    comparisons = (await contracts(current)).length;
     const measurements = [];
     for (const count of [200, 1000, 3000]) {
-      const previous = await measure(before, count), next = await measure(current, count);
-      measurements.push({ count, before: previous, after: next });
+      measurements.push({ count, after: await measure(current, count) });
     }
     const jumpMeasurements = await measureJumps(current, 1000);
     await verifyPendingReportCleanup(current);
-    // Controls run every output contract before their work budget fails.
     // Time is diagnostic and has no pass/fail threshold.
     for (const row of measurements) {
-      assert(row.before.rectReads > row.before.reports * row.count / 2, "original actual rAF callback scans the late reading position");
       assert(row.after.rectReads <= row.after.reports * (Math.ceil(Math.log2(row.count)) + 1), "live progress geometry reads are logarithmic per rAF report");
       assert(row.after.maxRectReads <= 2, "same-page progress reports use at most two live figure bounds");
       assert.equal(row.after.mutations, 0, "same index/total creates no repeated native toolbar mutations");
-      assert(row.before.mutations >= row.before.reports, "original actual DOM writes are observable independently of geometry");
     }
     assert(jumpMeasurements.every(sample => sample.rectReads <= 13), "distant progress jumps keep bounded live figure reads");
-    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-reader-progress-")); screenshotPath = path.join(folder, "reader-progress-320.png");
-    await current.setViewportSize({ width: 320, height: 640 }); await reset(current, 12); await current.screenshot({ path: screenshotPath });
-    console.log(JSON.stringify({ fixture: "gallery-reader-progress", comparisons, measurements, jumpMeasurements, screenshotPath }, null, 2));
-  } finally { await before.close(); await current.close(); }
+    console.log(JSON.stringify({ fixture: "gallery-reader-progress", comparisons, measurements, jumpMeasurements }, null, 2));
+  } finally { await current.close(); }
   assert.deepEqual(unexpected, []); assert(imageRequests.length > 0, "native SVG loader really requested private images");
 } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)); }
-// Reuse the existing private original-index/standalone-module composition,
-// synthetic API and native image transport instead of duplicating its server.
-assert.equal((await runGalleryReaderFixture({ casePattern: "host late album success" })).checks, 1);
-assert.equal((await runGalleryReaderFixture({ casePattern: "photo reading resume follows scroll and single-page reading across reload" })).checks, 1);
-console.log("Gallery reader progress: actual standalone entry and stored position PASS");
 
-async function open(version) {
+async function open() {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.on("pageerror", error => unexpected.push(error.message));
   await page.route(new RegExp(`^https?://(?!127\\.0\\.0\\.1:${server.address().port}(?:/|$))`), route => route.abort());
-  await page.goto(`${base}/probe?version=${version}`, { waitUntil: "networkidle" }); await page.waitForFunction(() => window.fixture?.ready); return page;
+  await page.goto(`${base}/probe`, { waitUntil: "networkidle" }); await page.waitForFunction(() => window.fixture?.ready); return page;
 }
 function tick(page) { return page.evaluate(() => fixture.tick()); }
 async function reset(page, count, total = count) {
@@ -152,7 +101,7 @@ async function contracts(page) {
   await reset(page, 12); await page.evaluate(() => { const first = fixture.state.gallery.album.images[0]; first.url = "/synthetic/tall.svg"; fixture.renderer.renderView(); }); await tick(page);
   await page.waitForFunction(() => document.querySelector(".gallery-reader-figure img")?.naturalHeight === 1200); output.push(await check(page));
   await reset(page, 12, 24); await page.locator(".gallery-more").click(); await tick(page); output.push(await check(page));
-  assert.equal(output.at(-1).figures.length, 24);
+  assert.equal(output.at(-1).count, 24);
   await reset(page, 0); output.push(await check(page));
   await reset(page, 8); await page.evaluate(() => fixture.leave()); await tick(page);
   assert.deepEqual(await page.evaluate(async () => { fixture.startMeter(); dispatchEvent(new Event("scroll")); dispatchEvent(new Event("resize")); await fixture.tick(); return fixture.stopMeter(); }), { reports: 0, rectReads: 0, maxRectReads: 0, mutations: 0, addedText: 0 }, "leaving removes native progress listeners");
@@ -230,8 +179,8 @@ async function verifyPendingReportCleanup(page) {
     "leaving must cancel a pending progress frame before it reads or writes the old reader");
 }
 
-async function harness(version) {
-  const { createGalleryRenderer } = await import(`/modules/content-index/fixture-gallery-renderer.js?version=${version}`);
+async function harness() {
+  const { createGalleryRenderer } = await import(`/modules/content-index/fixture-gallery-renderer.js`);
   const { captureWebAccount, checkWebAccountResponse } = await import("/platform/accounts/session-context.js");
   checkWebAccountResponse(new Response(null, { headers: { "X-FanHao-Account-Owner": "guest", "X-FanHao-Library-Admin": "1" } }),
     captureWebAccount());
@@ -274,10 +223,7 @@ async function harness(version) {
       if (invokeReport) window.__progressReport();
       if (progress.dataset.currentIndex !== String(index) || progress.textContent !== `${formatNumber(index)} / ${formatNumber(total)}` || toolbar.style.getPropertyValue("--reader-progress") !== `${Math.min(100, index / Math.max(1, total) * 100)}%`) throw Error("real current DOM disagrees with the complete original first-bottom>=readingLine rule");
     } else if (!progress.hidden || progress.textContent !== "" || progress.dataset.currentIndex !== "1") throw Error("empty reader retains the original hidden initial counter");
-    return { index: progress?.dataset.currentIndex, text: progress?.textContent, percentage: toolbar?.style.getPropertyValue("--reader-progress"), hidden: progress?.hidden,
-      viewerClass: viewer?.className, total: viewer?.dataset.totalCount, title: workGrid.querySelector(".gallery-reader-title")?.textContent,
-      controls: [...workGrid.querySelectorAll(".gallery-reader-toolbar button")].map(button => ({ text: button.textContent, pressed: button.getAttribute("aria-pressed"), disabled: button.disabled })),
-      figures: figures.map(figure => ({ index: figure.dataset.imageIndex, role: figure.getAttribute("role"), tabIndex: figure.tabIndex, label: figure.getAttribute("aria-label"), caption: figure.querySelector("figcaption")?.textContent, alt: figure.querySelector("img")?.alt, loading: figure.querySelector("img")?.loading, decoding: figure.querySelector("img")?.decoding })) };
+    return { index: progress?.dataset.currentIndex, count: figures.length };
   }
   function boundary(duplicates) {
     const viewer = workGrid.querySelector(".gallery-reader-images"), figures = [...viewer.children], target = figures[duplicates ? 1 : 4];

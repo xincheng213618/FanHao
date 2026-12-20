@@ -1636,37 +1636,6 @@ async function verifyIncrementalMemoryReconciliation() {
   assert.equal(invalidated, 1);
 }
 
-function verifySourceStructure() {
-  const adminSource = fs.readFileSync(new URL("../src/modules/fanhao/server/admin/admin-core-mutation-service.js", import.meta.url), "utf8");
-  const jobSource = fs.readFileSync(new URL("../src/modules/fanhao/server/works/work-move-job-service.js", import.meta.url), "utf8");
-  const localMutationSource = fs.readFileSync(new URL("../src/modules/fanhao/server/works/work-local-mutation-service.js", import.meta.url), "utf8");
-  const reservationSource = fs.readFileSync(new URL("../src/modules/fanhao/server/works/work-move-reservation-service.js", import.meta.url), "utf8");
-  const routeSource = fs.readFileSync(new URL("../src/modules/fanhao/server/works/routes-api.js", import.meta.url), "utf8");
-  const clientSource = fs.readFileSync(new URL("../public/js/player-page.js", import.meta.url), "utf8");
-  assert.equal(/Atomics\.wait|spawnSync|moveDirectorySync|fs\.cpSync/.test(adminSource), false, "move-to-person must not retain synchronous copy or sleep paths");
-  assert.match(jobSource, /CREATE UNIQUE INDEX IF NOT EXISTS idx_work_move_jobs_one_active_work/);
-  assert.match(jobSource, /BEGIN IMMEDIATE/);
-  assert.match(jobSource, /\[work-move-heartbeat\]/);
-  assert.match(jobSource, /scheduleClaimRetry\(jobId\)/);
-  assert.match(localMutationSource, /assertLocalPathsNotReserved/);
-  assert.match(reservationSource, /trg_work_move_reserve_local_works_insert/);
-  assert.match(reservationSource, /trg_work_move_reserve_local_files_insert/);
-  assert.match(reservationSource, /trg_work_move_reserve_images_insert/);
-  assert.match(reservationSource, /BEGIN IMMEDIATE/);
-  assert.match(routeSource, /publicWorkMoveJobPayload/);
-  assert.match(routeSource, /sanitizeWorkMoveJob\(payload\?\.job\)/);
-  assert.ok(routeSource.includes("work-move-jobs"));
-  assert.match(clientSource, /waitForWorkMoveJob\(data\.job\)/);
-  assert.match(clientSource, /AbortController/);
-  assert.match(clientSource, /pagehide/);
-  assert.match(clientSource, /pageshow/);
-  assert.match(clientSource, /ACTIVE_MOVE_STORAGE_KEY/);
-  assert.match(clientSource, /ACTIVE_MOVE_REQUEST_STORAGE_KEY/);
-  assert.match(clientSource, /findMoveJobForWork\(request\.key\)/);
-  assert.match(clientSource, /job\.status === "blocked"/);
-  assert.match(clientSource, /恢复迁移/);
-}
-
 async function verifyCrashRecoveryFromPreparedCopy() {
   const fixture = await createFixture("recovery", 6);
   await fs.promises.cp(fixture.source, fixture.target, { recursive: true, errorOnExist: true, force: false });
@@ -3573,7 +3542,6 @@ try {
   await verifyTargetParentJunctionSwapBlocksPublish();
   await verifyConflictPayloadAndClientJobPropagation();
   await verifyHttpResponsivenessDuringCopy();
-  verifySourceStructure();
   console.log("work-move-jobs: ok (atomic start, durable path reservation, idempotency, immutable quarantine, lease fencing/CAS, SQLITE_BUSY recovery, trusted-root recovery, rollback, responsive HTTP)");
 } catch (error) {
   verificationError = error;

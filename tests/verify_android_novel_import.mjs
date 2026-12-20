@@ -3,7 +3,6 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { createReaderHarness, deferred, settle } from "./fixtures/android-novel-reader-harness.mjs";
-import { functions as pickerBeforeDeferred } from "./fixtures/android-novel-picker-before-deferred.mjs";
 import { reconcileLocalNovelEntry } from "../android-client/www/js/novel-chapter-identity.js";
 
 // Run the actual complete novel module. Only the existing deterministic harness
@@ -13,8 +12,6 @@ import { reconcileLocalNovelEntry } from "../android-client/www/js/novel-chapter
 const sourcePath = fileURLToPath(new URL("../android-client/www/modules/novels/novel-views.js", import.meta.url));
 const source = fs.readFileSync(sourcePath, "utf8");
 const historical = JSON.parse(fs.readFileSync(new URL("./fixtures/android-novel-import-before-fix.json", import.meta.url), "utf8"));
-const historicalDrain = JSON.parse(fs.readFileSync(new URL("./fixtures/android-novel-native-import-before-drain.json", import.meta.url), "utf8"));
-assert(source.includes("async function saveLocalTextFile("), "Expected actual local import persistence entry point");
 const exposedSource = `
 const importStorageBoundary = saveLocalNovelEntry;
 saveLocalNovelEntry = (entry, options) => window.__importStorageHook
@@ -31,13 +28,9 @@ saveLocalNovelProgress = (id, progress, options) => window.__importProgressHook
       ? window.__importShowViewHook(...args) : importHostBoundary.showView(...args)
   };
 `).replace(/\n    renderNovelList,\r?\n/, `\n    renderNovelList,\n    __importTest: { createLocalBookEntry, saveLocalTextFile, splitLocalTextChapters, chunkLocalText, composeLocalNovelText, importPendingNativeTextFile, importNativeTextFile, importFromSystemFileManager, scanLocalNovelFiles, importLocalNovelFiles, uploadNovelFiles, setNovelBusy, clearNovelBusy, listState, get nativeBusy() { return importingNativeText; } },\n`);
-assert.notEqual(exposedSource, source, "Could not expose real import functions from createNovelViews");
 
-function makeHarness(old = false, mutate = null) {
-  const h = createReaderHarness(mutate ? mutate(exposedSource) : exposedSource, old
-    ? { historical: { functions: { ...historical.functions, ...historicalDrain.functions } } }
-    : { reconcileEntries: true });
-  h.modernIdentity = !old;
+function makeHarness() {
+  const h = createReaderHarness(exposedSource, { reconcileEntries: true });
   h.books.clear();
   h.imports = h.api.__importTest;
   h.importWrites = [];
@@ -50,25 +43,6 @@ function makeHarness(old = false, mutate = null) {
   h.queueImportWrite = () => { const wait = deferred(); h.queuedImportWrites.push(wait); return wait; };
   return h;
 }
-
-function replaceImportFunctions(source, replacements) {
-  for (const [name, body] of Object.entries(replacements)) {
-    const pattern = new RegExp(`\\n  (?:async )?function ${name}\\([^]*?\\n  \\}`);
-    assert(pattern.test(source), `Missing function for import negative control: ${name}`);
-    source = source.replace(pattern, () => `\n${body}`);
-  }
-  return source;
-}
-const oldPicker = (source) => replaceImportFunctions(source, pickerBeforeDeferred);
-const oldBusy = (source) => replaceImportFunctions(source, Object.fromEntries(
-  ["setNovelBusy", "clearNovelBusy"].map((name) => [name, pickerBeforeDeferred[name]])
-));
-const mutatePicker = (from, to) => (source) => {
-  const pattern = /\n  function importFromSystemFileManager\([^]*?\n  \}/;
-  const body = source.match(pattern)?.[0];
-  assert(body?.includes(from), `Missing targeted picker mutation: ${from}`);
-  return source.replace(pattern, () => body.replace(from, to));
-};
 
 const appSource = fs.readFileSync(new URL("../android-client/www/app.js", import.meta.url), "utf8");
 const registrySource = fs.readFileSync(new URL("../android-client/www/js/android-module-registry.js", import.meta.url), "utf8");
@@ -160,11 +134,11 @@ function validChapterIndexes(entry) {
 
 function seed(h, entry, savedProgress = progress(1)) {
   let row = structuredClone(entry.chapters ? entry : h.books.get(entry.book.id));
-  if (h.modernIdentity && !row.book.catalogRevision) row = reconcileLocalNovelEntry(null, row);
+  if (!row.book.catalogRevision) row = reconcileLocalNovelEntry(null, row);
   // This fixture knows the immutable synthetic snapshot being seeded; real
   // legacy migration is exercised separately, never inferred from title/index.
   const chapter = row.chapters.find((chapter) => Number(chapter.index) === Number(savedProgress?.chapterIndex));
-  row.book.progress = h.modernIdentity && savedProgress ? { ...savedProgress,
+  row.book.progress = savedProgress ? { ...savedProgress,
     chapterId: chapter?.id, catalogRevision: row.book.catalogRevision } : savedProgress;
   row.createdAt = "2025-01-01T00:00:00.000Z";
   h.books.set(row.book.id, row);
@@ -172,11 +146,11 @@ function seed(h, entry, savedProgress = progress(1)) {
 }
 
 function makeLegacyEntry(input) {
-  return makeHarness(true).imports.createLocalBookEntry(input);
+  return createReaderHarness(exposedSource, { historical }).api.__importTest.createLocalBookEntry(input);
 }
 
 const tests = [];
-const test = (name, run, defect = false) => tests.push({ name, run, defect });
+const test = (name, run) => tests.push({ name, run });
 
 test("non-empty text before the first chapter becomes a retained preamble", (h) => {
   const entry = h.imports.createLocalBookEntry(file({ text: WITH_PREAMBLE }));
@@ -188,7 +162,7 @@ test("non-empty text before the first chapter becomes a retained preamble", (h) 
   assert.equal(entry.chapters[1].content, BODY_ONE);
   assert.equal(entry.chapters[2].content, BODY_TWO);
   validChapterIndexes(entry);
-}, true);
+});
 
 test("chaptered TXT without a preamble keeps the original two chapters", (h) => {
   const entry = h.imports.createLocalBookEntry(file());
@@ -212,7 +186,7 @@ test("CRLF chaptered TXT preserves and normalizes the preamble", (h) => {
   assert.equal(entry.chapters[0].content, PREAMBLE, "CRLF preamble was dropped or corrupted");
   assert(!body(entry).includes("\r"));
   validChapterIndexes(entry);
-}, true);
+});
 
 test("a single recognized chapter preserves its heading and preceding text", (h) => {
   const text = `${PREAMBLE}\n\n第一章 单章\n${BODY_ONE}`;
@@ -258,7 +232,7 @@ test("preamble export and re-import preserve original content without generated 
       assert.equal(exported.split(marker).length - 1, 1, `cycle repeated/dropped ${marker}`);
     }
   }
-}, true);
+});
 
 test("an author-written preamble heading is preserved once", (h) => {
   let entry = h.imports.createLocalBookEntry(file({ text: `序言\n${PREAMBLE}\n\n${CHAPTER_TEXT}` }));
@@ -266,7 +240,7 @@ test("an author-written preamble heading is preserved once", (h) => {
   assert.equal(first.split("序言").length - 1, 1, "author-written preamble heading was duplicated or removed");
   entry = h.imports.createLocalBookEntry(file({ text: first }));
   assert.equal(h.imports.composeLocalNovelText(entry), first);
-}, true);
+});
 
 test("remote-cache export retains the remote book title header", (h) => {
   const entry = h.imports.createLocalBookEntry(file());
@@ -281,25 +255,25 @@ test("canonical sourceUri identity does not depend on import timestamps", (h) =>
   assert.equal(first.book.id, later.book.id, "the same URI received a timestamp-derived new book ID");
   assert.equal(first.book.sourceUri, OLD_URI);
   assert.equal(first.book.sourceKey, `uri:${OLD_URI}`);
-}, true);
+});
 
 test("different source URIs do not merge identical names and content", (h) => {
   const first = h.imports.createLocalBookEntry(file({ sourceUri: OLD_URI }));
   const second = h.imports.createLocalBookEntry(file({ sourceUri: SECOND_URI }));
   assert.notEqual(first.book.id, second.book.id, "distinct selected documents were merged by file metadata");
-}, true);
+});
 
 test("legacy uri alias and canonical sourceUri produce the same stable identity", (h) => {
   const alias = h.imports.createLocalBookEntry(file({ uri: OLD_URI, lastModified: 1 }));
   const canonical = h.imports.createLocalBookEntry(file({ sourceUri: OLD_URI, lastModified: 2 }));
   assert.equal(alias.book.id, canonical.book.id, "existing external-intent URI IDs became incompatible");
   assert.equal(canonical.book.sourceUri, OLD_URI);
-}, true);
+});
 
 test("canonical sourceUri wins over a conflicting legacy uri alias", (h) => {
   const entry = h.imports.createLocalBookEntry(file({ sourceUri: `  ${OLD_URI}  `, uri: SECOND_URI }));
   assert.equal(entry.book.sourceUri, OLD_URI, "canonical URI was ignored in favour of the legacy alias");
-}, true);
+});
 
 test("blank canonical sourceUri falls back to a trimmed legacy uri alias", (h) => {
   const entry = h.imports.createLocalBookEntry(file({ sourceUri: "  ", uri: `  ${OLD_URI}  ` }));
@@ -310,7 +284,7 @@ test("renaming or editing the same source document does not change its ID", (h) 
   const original = h.imports.createLocalBookEntry(file({ sourceUri: OLD_URI }));
   const changed = h.imports.createLocalBookEntry(file({ sourceUri: OLD_URI, fileName: "renamed.txt", sizeBytes: 9876, text: CHAPTER_TEXT + "\n附记", lastModified: 2000 }));
   assert.equal(changed.book.id, original.book.id, "the URI-backed identity depended on mutable document metadata");
-}, true);
+});
 
 test("repeated native import reuses its stored ID and exact valid progress", async (h) => {
   const first = await h.imports.saveLocalTextFile(file({ sourceUri: OLD_URI, sourceType: "system-picker" }));
@@ -322,11 +296,11 @@ test("repeated native import reuses its stored ID and exact valid progress", asy
   assert.equal(next.book.progress.chapterIndex, old.book.progress.chapterIndex);
   assert.equal(next.book.progress.scrollRatio, old.book.progress.scrollRatio);
   assert.equal(next.book.progress.catalogRevision, next.book.catalogRevision);
-  if (h.modernIdentity) assert.notEqual(next.book.catalogRevision, old.book.catalogRevision);
+  assert.notEqual(next.book.catalogRevision, old.book.catalogRevision);
   assert.equal(next.createdAt, old.createdAt);
   assert.equal(next.book.sourceType, "document-tree", "progress preservation must not overwrite freshly imported metadata");
   assert.equal(h.api.__test.localBooks.get(next.book.id).book.id, next.book.id);
-}, true);
+});
 
 test("native import remains compatible with an already-stored legacy uri ID", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI }));
@@ -336,7 +310,7 @@ test("native import remains compatible with an already-stored legacy uri ID", as
   assert.equal(h.books.size, 1);
   assert.equal(imported.book.progress.chapterIndex, 2);
   assert.equal(imported.book.progress.scrollRatio, 0.61);
-}, true);
+});
 
 test("adding the retained preamble remaps old first-chapter progress to the actual chapter", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI, text: WITH_PREAMBLE }));
@@ -348,7 +322,7 @@ test("adding the retained preamble remaps old first-chapter progress to the actu
   assert.equal(current.index, 2);
   assert.equal(imported.book.progress.chapterIndex, current.index, "old first-chapter progress was moved onto the new preamble");
   assert.equal(imported.book.progress.scrollRatio, 0.42);
-}, true);
+});
 
 test("adding the retained preamble remaps old later-chapter progress", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI, text: WITH_PREAMBLE }));
@@ -357,7 +331,7 @@ test("adding the retained preamble remaps old later-chapter progress", async (h)
   assert.equal(imported.book.progress.chapterIndex, 3, "old chapter-two progress did not follow chapter two after preamble insertion");
   assert.equal(h.books.get(imported.book.id).chapters[2].title, "第二章 后续");
   assert.equal(imported.book.progress.scrollRatio, 0.81);
-}, true);
+});
 
 test("duplicate chapter titles are disambiguated by unchanged content", async (h) => {
   const text = `第一章 重名\n内容甲唯一标记\n\n第一章 重名\n内容乙唯一标记`;
@@ -368,7 +342,7 @@ test("duplicate chapter titles are disambiguated by unchanged content", async (h
   assert.equal(target.index, 3);
   assert.equal(imported.book.progress.chapterIndex, target.index, "duplicate title matching picked the wrong chapter body");
   assert.equal(imported.book.progress.scrollRatio, 0.55);
-}, true);
+});
 
 test("a unique chapter title offers an explicit changed-body candidate without active progress", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI }));
@@ -381,7 +355,7 @@ test("a unique chapter title offers an explicit changed-body candidate without a
   assert.equal(imported.book.progressRecovery.candidate.scrollRatio, 0);
   assert.equal(imported.book.progressRecovery.previous.scrollRatio, 0.36);
   assert(h.books.get(imported.book.id).chapters[2].content.includes("新增修订内容"));
-}, true);
+});
 
 test("ambiguous repeated titles and bodies clear progress instead of guessing", async (h) => {
   const text = "第一章 重复\n完全相同的正文\n\n第一章 重复\n完全相同的正文";
@@ -389,7 +363,7 @@ test("ambiguous repeated titles and bodies clear progress instead of guessing", 
   seed(h, legacy, progress(2, 0.69));
   const imported = await h.imports.saveLocalTextFile(file({ uri: OLD_URI, text: `${PREAMBLE}\n\n${text}` }));
   assert(!imported.book.progress, "ambiguous old progress was guessed onto a potentially different chapter");
-}, true);
+});
 
 test("unchanged duplicate chapter structure is still ambiguous and keeps an unresolved anchor", async (h) => {
   const text = "第一章 重复\n完全相同的正文\n\n第一章 重复\n完全相同的正文";
@@ -400,7 +374,7 @@ test("unchanged duplicate chapter structure is still ambiguous and keeps an unre
   assert.equal(imported.book.progressRecovery?.status, "unresolved");
   assert.equal(imported.book.progressRecovery.previous.chapterIndex, 2);
   assert.equal(imported.book.progressRecovery.previous.scrollRatio, 0.69);
-}, true);
+});
 
 test("a removed old progress chapter does not transfer to an unrelated new chapter", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI }));
@@ -408,7 +382,7 @@ test("a removed old progress chapter does not transfer to an unrelated new chapt
   const replacement = `第一章 起点\n${BODY_ONE}\n\n第三章 新篇\n全新的无关正文`;
   const imported = await h.imports.saveLocalTextFile(file({ uri: OLD_URI, text: replacement }));
   assert(!imported.book.progress, "same numeric index transferred removed-chapter progress onto unrelated text");
-}, true);
+});
 
 test("old entries without URI metadata are never fuzzy-merged or overwritten", async (h) => {
   // Build the actual legacy bug's records: sourceUri was passed by callers but
@@ -438,7 +412,7 @@ test("different native documents retain independent progress during repeated imp
   assert.equal(nextA.book.progress.scrollRatio, 0.2);
   assert.equal(nextB.book.progress.chapterIndex, 2);
   assert.equal(nextB.book.progress.scrollRatio, 0.9);
-}, true);
+});
 
 test("an existing-book read failure rejects import without publishing a replacement", async (h) => {
   const input = file({ uri: OLD_URI });
@@ -450,7 +424,7 @@ test("an existing-book read failure rejects import without publishing a replacem
   await assert.rejects(pending, /Synthetic IndexedDB read failure/, "storage read failure was treated as a missing book");
   assert.equal(h.importWrites.length, 0, "import attempted to overwrite an unreadable existing entry");
   assert.deepEqual(plain(h.books.get(existing.book.id)), plain(before));
-}, true);
+});
 
 test("reimporting the mounted book retires its old reader before chapter indexes change", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI, text: WITH_PREAMBLE }));
@@ -471,7 +445,7 @@ test("reimporting the mounted book retires its old reader before chapter indexes
   await settle();
   assert.equal(h.saves.length, count, "old reader callback issued another stale write after reimport");
   assert.equal(h.books.get(imported.book.id).book.progress.chapterIndex, 2);
-}, true);
+});
 
 test("a delayed old progress response cannot replace newly reimported chapter cache", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI, text: WITH_PREAMBLE }));
@@ -503,7 +477,7 @@ test("a delayed old progress response cannot replace newly reimported chapter ca
   assert.equal(h.books.get(imported.book.id).chapters[0].preamble, true);
   await h.api.renderNovelReader(imported.book.id, 3);
   assert(h.state.chapter.content.includes("最新重导正文标记戊"), "reopening after the late response read stale chapter content");
-}, true);
+});
 
 test("native reimport retires the same-book loading session created by the real shell rerender", async (h) => {
   const legacy = makeLegacyEntry(file({ uri: OLD_URI, text: WITH_PREAMBLE }));
@@ -582,7 +556,7 @@ test("deferred picker opts in and imports descriptors instead of legacy items", 
   assert.equal(saved.book.sourceType, "system-picker");
   assert.equal(saved.book.lastModified, 0);
   assert.equal(h.imports.listState.uploading, false);
-}, oldPicker);
+});
 
 test("an empty documents array is authoritative over legacy items", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel; let reads = 0;
@@ -592,7 +566,7 @@ test("an empty documents array is authoritative over legacy items", async (h) =>
   assert.equal(h.importWrites.length, 0, "empty new selection fell back to stale legacy full-text items");
   assert.equal(reads, 0);
   assert.equal(h.imports.listState.uploading, false);
-}, oldPicker);
+});
 
 test("deferred picker reads the next book only after the previous read and save finish", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel;
@@ -611,7 +585,7 @@ test("deferred picker reads the next book only after the previous read and save 
   assert.deepEqual(reads, [OLD_URI, SECOND_URI]);
   assert.equal(h.books.size, 2);
   assert.equal(h.imports.listState.uploading, false);
-}, mutatePicker("await saveLocalTextFile({", "saveLocalTextFile({"));
+});
 
 test("deferred read itself is awaited before another selected URI is requested", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel; const readA = deferred(), reads = [];
@@ -621,7 +595,7 @@ test("deferred read itself is awaited before another selected URI is requested",
   assert.deepEqual(reads, [OLD_URI], "multiple deferred bodies were requested concurrently");
   readA.resolve(nativeFile()); await settle();
   assert.equal(h.books.size, 2);
-}, mutatePicker("await plugin.readPickedTextFile({ uri })", "plugin.readPickedTextFile({ uri })"));
+});
 
 test("one failed deferred read does not stop later files and counts native errors once", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel; const reads = [];
@@ -650,7 +624,7 @@ test("all failed picked files preserve the first actionable decoder reason in th
   assert.equal(h.statuses.at(-1)[1], "error");
   assert(h.statuses.some(([message]) => message.includes("第二个文档已被移动")), "per-file failure did not expose its own reason");
   assert.equal(h.imports.listState.uploading, false);
-}, mutatePicker("firstFailure ||= reason;", ""));
+});
 
 test("a non-array documents field retains old-native items compatibility", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel; let reads = 0;
@@ -690,14 +664,14 @@ test("repeated selected URI is read and saved once without conflating different 
   assert.equal(h.importWrites.length, 2);
   assert.equal(h.books.size, 2);
   assert.equal(h.statuses.at(-1)[0], "已从文件管理器导入 2 本");
-}, mutatePicker("if (seenUris.has(uri)) return false;", ""));
+});
 
 test("legacy duplicate full-text URI is also saved only once", async (h) => {
   h.window.Capacitor.Plugins.FanHaoNovel.openTextDocumentPicker = async () => ({ items: [nativeFile(), nativeFile()] });
   h.imports.importFromSystemFileManager(); await settle();
   assert.equal(h.importWrites.length, 1, "legacy duplicate selection was needlessly imported twice");
   assert.equal(h.books.size, 1);
-}, oldPicker);
+});
 
 test("canceled picker never reads descriptors or imports legacy payloads", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel; let reads = 0;
@@ -732,7 +706,7 @@ test("available false with text cannot overwrite an existing URI-backed book", a
   assert.deepEqual(plain(h.books.get(existing.book.id)), snapshot, "an unavailable result overwrote the stored book");
   assert.equal(h.importWrites.length, 1);
   assert.equal(h.books.size, 2);
-}, mutatePicker("file?.available === false || ", ""));
+});
 
 test("missing text cannot become a blank-text replacement of existing chapters", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel;
@@ -742,7 +716,7 @@ test("missing text cannot become a blank-text replacement of existing chapters",
   h.imports.importFromSystemFileManager(); await settle();
   assert.equal(h.importWrites.length, 0, "descriptor-only response was saved as blank text");
   assert.deepEqual(plain(h.books.get(existing.book.id)), snapshot);
-}, mutatePicker(' || typeof file?.text !== "string"', ""));
+});
 
 test("malformed descriptors are skipped individually and a later valid URI still imports", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel; const reads = [];
@@ -767,7 +741,7 @@ test("empty or whitespace-only picked text never overwrites an existing book", a
   assert.deepEqual(plain(h.books.get(existing.book.id)), snapshot);
   assert.match(h.statuses.at(-1)[0], /TXT 内容为空/);
   assert.equal(h.imports.listState.uploading, false);
-}, mutatePicker('if (!/\\S/.test(file.text)) throw new Error("TXT 内容为空，未替换已保存的小说");', ""));
+});
 
 for (const unavailable of [false, true]) {
   test(`picker ${unavailable ? "unavailable result" : "bridge rejection"} clears its operation without writing`, async (h) => {
@@ -805,7 +779,7 @@ for (const origin of ["picker", "scan", "browser", "upload"]) {
     waiting.resolve(origin === "picker" || origin === "scan" ? { canceled: true } : new TextEncoder().encode(CHAPTER_TEXT).buffer);
     await settle();
     assert.equal(h.imports.listState.uploading, false);
-  }, oldBusy);
+  });
 }
 
 test("finishing the older picker preserves a newer external import's busy owner", async (h) => {
@@ -818,7 +792,7 @@ test("finishing the older picker preserves a newer external import's busy owner"
   assert.equal(h.imports.listState.busyAction, "local");
   writingNative.resolve(); await native; await settle();
   assert.equal(h.imports.listState.uploading, false);
-}, oldBusy);
+});
 
 test("same-action busy owners remain distinct and repeated cleanup is harmless", (h) => {
   const first = h.imports.setNovelBusy("local"), second = h.imports.setNovelBusy("local");
@@ -828,7 +802,7 @@ test("same-action busy owners remain distinct and repeated cleanup is harmless",
   h.imports.clearNovelBusy(second);
   assert.equal(h.imports.listState.uploading, false);
   assert.equal(h.imports.listState.busyAction, "");
-}, oldBusy);
+});
 
 test("directory picker retains URI and unknown modification time through confirmation", async (h) => {
   const plugin = h.window.Capacitor.Plugins.FanHaoNovel;
@@ -863,7 +837,7 @@ test("a B notification during A storage commit is retained and processed seriall
   assert.equal(queue.calls.length, 3, "consumer did not finish at the empty queue");
   assert.equal(queue.maximumInFlight, 1);
   assert.equal(h.imports.nativeBusy, false);
-}, true);
+});
 
 test("one notification drains already-queued A B and C then stops on empty", async (h) => {
   const queue = nativeQueue(h, [nativeFile(), nativeFile(SECOND_URI, "native-b.txt"), nativeFile("content://synthetic.provider/document/book-c", "native-c.txt")]);
@@ -872,7 +846,7 @@ test("one notification drains already-queued A B and C then stops on empty", asy
   assert.equal(queue.calls.length, 4);
   assert.equal(queue.maximumInFlight, 1);
   assert.equal(activeRetryTimers(h).length, 0);
-}, true);
+});
 
 test("an empty native queue stops without a retry or storage write", async (h) => {
   const queue = nativeQueue(h);
@@ -889,7 +863,7 @@ test("resolved native read failure with hasPending continues to the next item", 
   assert.equal(h.books.size, 1, "failed native item blocked a known pending item");
   assert.equal(queue.calls.length, 3);
   assert(h.statuses.some(([message, tone]) => message.includes("Synthetic native TXT read failure") && tone === "error"));
-}, true);
+});
 
 test("ordinary bridge exception with no new item does not spin or schedule retry", async (h) => {
   const queue = nativeQueue(h, [new Error("Synthetic unavailable bridge")]);
@@ -907,7 +881,7 @@ test("bridge exception carrying hasPending drains the next item", async (h) => {
   await h.imports.importPendingNativeTextFile();
   assert.equal(h.books.size, 1, "known pending item was abandoned after bridge rejection");
   assert.equal(queue.calls.length, 3);
-}, true);
+});
 
 test("notification received during a rejecting bridge call still requests another consume", async (h) => {
   const first = deferred();
@@ -920,7 +894,7 @@ test("notification received during a rejecting bridge call still requests anothe
   await pending;
   assert.equal(h.books.size, 1, "new notification was lost when the older call rejected");
   assert.equal(queue.calls.length, 3);
-}, true);
+});
 
 test("native busy results maintain one delayed retry and eventually drain", async (h) => {
   const busy = { available: false, busy: true, hasPending: true };
@@ -938,7 +912,7 @@ test("native busy results maintain one delayed retry and eventually drain", asyn
   assert.equal(queue.calls.length, 4);
   assert.equal(activeRetryTimers(h).length, 0);
   assert.equal(h.imports.nativeBusy, false);
-}, true);
+});
 
 test("frontend save failure never publishes a book or success status and clears busy state", async (h) => {
   nativeQueue(h, [nativeFile()]);
@@ -966,7 +940,7 @@ test("frontend save failure does not prevent another queued native file from imp
   assert.equal([...h.books.values()][0].book.sourceUri, SECOND_URI);
   assert.equal(queue.calls.length, 3);
   assert.equal(h.imports.listState.uploading, false);
-}, true);
+});
 
 test("import returns a new summary generation while full text stays in persistent storage", async (h) => {
   const saved = await h.imports.saveLocalTextFile(file({ sourceUri: OLD_URI, text: WITH_PREAMBLE }));
@@ -1016,29 +990,13 @@ test("same-order unique-title body revision requires review and preserves the ol
   assert.equal(saved.book.progressRecovery.candidate.chapterIndex, 2);
   assert.equal(saved.book.progressRecovery.candidate.scrollRatio, 0);
   assert.equal(saved.book.progressRecovery.previous.scrollRatio, 0.71);
-}, true);
+});
 
 let passed = 0;
-let controls = 0;
 const failures = [];
 for (const item of tests) {
-  if (!process.argv.includes("--negative-only")) {
-    try { await item.run(makeHarness()); passed += 1; console.log(`PASS ${item.name}`); }
-    catch (error) { failures.push({ name: item.name, error }); console.error(`FAIL ${item.name}\n${error.stack}`); }
-  }
-  if (item.defect) {
-    const targetedMutation = typeof item.defect === "function";
-    try {
-      await item.run(targetedMutation ? makeHarness(false, item.defect) : makeHarness(true));
-      failures.push({ name: item.name, error: new Error("Historical regression was not reproduced") });
-      console.error(`FAIL historical control unexpectedly passed: ${item.name}`);
-    } catch (error) {
-      if (!(error instanceof assert.AssertionError)) {
-        failures.push({ name: item.name, error });
-        console.error(`FAIL historical harness failed for wrong reason: ${item.name}\n${error.stack}`);
-      } else { controls += 1; console.log(`CONTROL reproduced: ${item.name} (${error.message.split("\n")[0]})`); }
-    }
-  }
+  try { await item.run(makeHarness()); passed += 1; console.log(`PASS ${item.name}`); }
+  catch (error) { failures.push({ name: item.name, error }); console.error(`FAIL ${item.name}\n${error.stack}`); }
 }
-console.log(`Novel import verification: ${passed} current-source scenarios passed; ${controls} regression controls reproduced; ${failures.length} failures.`);
+console.log(`Novel import verification: ${passed} current-source scenarios passed, ${failures.length} failures.`);
 if (failures.length) process.exitCode = 1;

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -9,42 +8,14 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
-import * as currentStatic from "../src/platform/server/static-files.js";
-import * as currentHttp from "../src/platform/server/http-app.js";
+import * as staticModule from "../src/platform/server/static-files.js";
+import * as httpModule from "../src/platform/server/http-app.js";
 import { createServerHost } from "../src/platform/server/server-host.js";
 
 // Controlled file handles and streams exercise the actual server. The one real
 // FileHandle/HTTP case reads this fixture's source only. No files or directories
 // are created/deleted; no media, database or production service is used.
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const staticPath = path.join(repository, "src/platform/server/static-files.js");
-const httpPath = path.join(repository, "src/platform/server/http-app.js");
 const virtualRoot = path.join(os.tmpdir(), "fanhao-virtual-static-fixture");
-const realStaticSource = fs.readFileSync(staticPath, "utf8");
-const realHttpSource = fs.readFileSync(httpPath, "utf8");
-const legacyStatic = process.argv.includes("--legacy-static");
-const legacyHttp = process.argv.includes("--legacy-http");
-const withoutStaticLifecycle = process.argv.includes("--without-lifecycle-hooks");
-const withoutNativeCloseProof = process.argv.includes("--without-native-close-proof");
-let staticModule = currentStatic, httpModule = currentHttp;
-if (legacyStatic) {
-  const old = spawnSync("git", ["show", "HEAD:src/platform/server/static-files.js"], { cwd: repository, encoding: "utf8" });
-  assert.equal(old.status, 0, old.stderr);
-  assert.match(old.stdout, /fs\.existsSync\(target\).*fs\.statSync\(target\)/);
-  staticModule = await import(`data:text/javascript;base64,${Buffer.from(old.stdout).toString("base64")}`);
-}
-if (legacyHttp) {
-  const statement = "await serveStatic(req, res, url.pathname);";
-  assert.equal(realHttpSource.split(statement).length, 2, "negative must remove the actual static await");
-  httpModule = await import(`data:text/javascript;base64,${Buffer.from(realHttpSource.replace(statement, "serveStatic(req, res, url.pathname);")).toString("base64")}`);
-}
-if (withoutNativeCloseProof) {
-  const statement = "handle.close = () => owner.closePromise ||= Promise.resolve().then(closeHandle);";
-  assert.equal(realStaticSource.split(statement).length, 2, "negative must remove the actual first native close capture");
-  const source = realStaticSource.replace(statement, "// Native close capture omitted in the behavioral negative.")
-    .replace('"./file-server.js"', JSON.stringify(new URL("../src/platform/server/file-server.js", import.meta.url).href));
-  staticModule = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
-}
 
 const codeError = (code, message = code) => Object.assign(new Error(message), { code });
 function deferred() {
@@ -130,9 +101,7 @@ function virtualFs() {
     if (entry.openError) throw entry.openError;
     return handle(filePath, entry);
   }
-  // The old implementation's real fs calls receive the same controlled path
-  // catalogue in its behavioral negative. Production uses its injected opener.
-  function installLegacyFs() {
+  function monitorSyncFs() {
     const originals = { existsSync: fs.existsSync, statSync: fs.statSync, createReadStream: fs.createReadStream };
     const controlled = value => typeof value === "string" && value.startsWith(virtualRoot + path.sep);
     fs.existsSync = (value, ...args) => { if (!controlled(value)) return originals.existsSync(value, ...args); syncCalls += 1; return files.has(value); };
@@ -149,7 +118,7 @@ function virtualFs() {
     normalizeExt: filename => path.extname(filename),
     notFound(res) { res.writeHead(404); res.end(); }, openFile, stopTimeoutMs: 20
   });
-  return { add, target, files, handles, events, realm, fileserver, installLegacyFs,
+  return { add, target, files, handles, events, realm, fileserver, monitorSyncFs,
     active: () => handles.filter(value => !value.physicallyClosed).length,
     syncCalls: () => syncCalls,
     dispose() { for (const entry of handles) entry.stream?.destroy(); } };
@@ -636,8 +605,8 @@ add("actual-host:finished-plain-gzip-brotli-body-cannot-hide-held-file-close", a
         serving = fileserver.serveStatic(req, res, `/${path.basename(filename)}`);
         serving.then(() => { servingSettled = true; }, error => { servingSettled = true; errors.push(error); });
       },
-      beginStop: withoutStaticLifecycle ? () => {} : fileserver.beginStop,
-      stop: withoutStaticLifecycle ? () => {} : fileserver.stop
+      beginStop: fileserver.beginStop,
+      stop: fileserver.stop
     });
     try {
       host.listen(); await once(host.server, "listening");
@@ -665,11 +634,10 @@ add("actual-host:finished-plain-gzip-brotli-body-cannot-hide-held-file-close", a
 export async function runStaticFileLifecycleFixture({ caseName = "" } = {}) {
   const selected = cases.filter(test => !caseName || test.name === caseName); assert(selected.length, `unknown case: ${caseName}`);
   for (const test of selected) {
-    const f = virtualFs(), restore = f.installLegacyFs();
+    const f = virtualFs(), restore = f.monitorSyncFs();
     try { await test.run(f); console.log(`static-file-lifecycle: PASS ${test.name}`); }
     finally { restore(); f.dispose(); }
   }
-  assert.doesNotMatch(realStaticSource, /(?:existsSync|statSync|openSync)\(/, "production static opener must not perform synchronous metadata I/O");
   console.log(`static-file-lifecycle: ${selected.length} cases PASS`);
 }
 

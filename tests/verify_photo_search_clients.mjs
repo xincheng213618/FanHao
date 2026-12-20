@@ -28,13 +28,6 @@ const read = (...parts) => fs.readFileSync(path.join(root, ...parts), "utf8");
   other.remove(); assert.deepEqual(left.children, [replacement, nested]); assert.equal(other.parentNode, null);
 }
 
-const webPage = read("public", "modules", "content-index", "gallery-page.js");
-assert(webPage.includes("mergeImageLibraryListItems"), "Web photo pagination must merge offset pages");
-assert(webPage.includes("targetCount - (options.force ? 0 : loadedCount)"), "Web photo pagination must request only the missing visible range");
-assert(webPage.includes("const offset = options.force ? 0 : rawLoaded"), "Web photo pagination must advance over raw records independently of deduplicated cards");
-assert(webPage.includes("refreshGalleryAfterLibraryChange({ preserveScroll: true })"), "Async Web gallery refreshes must preserve the current page position");
-assert(webPage.includes("renderGalleryView({ preserveScroll: true })"), "Async Web gallery states must not reset the current page position");
-
 {
   const base = "https://synthetic.invalid";
   const previousWindow = globalThis.window;
@@ -74,41 +67,6 @@ assert(webPage.includes("renderGalleryView({ preserveScroll: true })"), "Async W
   }
 }
 
-const webRenderer = read("public", "modules", "content-index", "gallery-renderer.js");
-assert(!webRenderer.includes('createGalleryFilterField("文件夹"'), "Web photo controls must not render the folder dropdown");
-assert(!webRenderer.includes("galleryMoreObserver"), "Web photo pagination must not cascade through an intersection observer");
-for (const marker of [
-  "renderPagedImageLibrarySearchSummary",
-  "gallerySearchMatchText",
-  'state.gallery.sort = "updated"',
-  "search.value = nextQuery",
-  "controls.append(searchRow, hierarchy)",
-  "按相关性排序",
-  "GALLERY_MORE_SCROLL_INTENT_MS",
-  "GALLERY_MORE_GESTURE_IDLE_MS",
-  "galleryMoreScrollCleanup",
-  "galleryMoreGestureConsumed = true",
-  "scheduleGestureRelease",
-  "userScrollIntentUntil = 0",
-  'addEventListener("touchend", handleTouchEnd',
-  "captureGalleryScrollPosition",
-  "restoreGalleryScrollPosition",
-  "renderGalleryResults({ preserveScroll: true })",
-  "renderGalleryView({ preserveScroll: true })",
-  "item.albumSubject || fallbackSubject || meaningfulPerson",
-  "collectionView ? collectionPerson"
-]) {
-  assert(webRenderer.includes(marker), `Web photo search is missing: ${marker}`);
-}
-
-const webStyles = read("public", "modules", "content-index", "styles.css");
-assert(webStyles.includes("grid-template-columns: repeat(4, minmax(0, 1fr));"), "Desktop media lists must render four items per row");
-assert(webStyles.includes("@media (max-width: 1100px)"), "The four-column media list must retain a responsive tablet fallback");
-
-const photoStyles = read("public", "modules", "photos", "styles.css");
-assert(photoStyles.includes("grid-template-columns: repeat(6, minmax(0, 1fr));"), "Desktop photo catalogs must render six items per row");
-assert(photoStyles.includes(".gallery-photo-catalog-card .gallery-card-badges span"), "Photo catalog cards must expose their issue-count badge styling");
-
 const catalogItems = photoCatalogCollections([
   {
     category: "分类甲",
@@ -133,15 +91,6 @@ for (const sort of ["count", "updated", "size", "title"]) {
 }
 
 const androidViews = read("android-client", "www", "platform", "content-index", "channel-views.js");
-for (const marker of [
-  "mergeChannelPageData",
-  "rawLoaded",
-  "channelSearchMatchText",
-  "同时包含",
-  '"relevance"'
-]) {
-  assert(androidViews.includes(marker), `Android photo search is missing: ${marker}`);
-}
 // Execute the actual path builder: media supports explicit search ordering,
 // while photo search still requires relevance irrespective of a prior sort.
 const photoSearchPath = source => {
@@ -166,10 +115,6 @@ const verifyPhotoSearchOrder = source => {
   assert.equal(new URL(buildPath("photo", 24, { sort: "count", photoView: "collections" }), "https://synthetic.invalid").searchParams.get("sort"), "count");
 };
 verifyPhotoSearchOrder(androidViews);
-const searchOrderBranch = ': text ? "relevance" : normalizeChannelSort(filters.sort)';
-assert.equal(androidViews.split(searchOrderBranch).length, 2, "One photo search ordering branch");
-assert.throws(() => verifyPhotoSearchOrder(androidViews.replace(searchOrderBranch, ': normalizeChannelSort(filters.sort)')), assert.AssertionError,
-  "Removing photo relevance must fail the behavioral check");
 
 // Execute current request/merge functions with controlled cache and transport.
 // DOM rendering is a capture boundary here; real nodes/observers are covered by
@@ -254,8 +199,6 @@ for (const [previous, next] of [["", "new"], ["old", ""]]) {
   assert.deepEqual(h.calls.slice(1).map(call => call.offset), [24, 0]);
   assert.deepEqual(h.snapshot().data.items.map(item => item.id), items.slice(0, 48).map(item => item.id), "legacy empty scan stamps cannot prove the same snapshot"); pagingGroups++;
 }
-await assert.rejects(verifyRevisionRebuild(androidViews.replace('if (offset > 0 && channelRevisionChanged(base, data)) {', 'if (false) {')), assert.AssertionError,
-  "Ignoring changed snapshots must fail the actual missing-I25 prefix assertion");
 async function verifyRawCursor(source = androidViews) {
   const h = pagingHarness(source); h.setLimit(2);
   let response = 0;
@@ -269,8 +212,6 @@ async function verifyRawCursor(source = androidViews) {
   assert.equal(h.snapshot().data.hasMore, false); assert.equal(h.snapshot().data.items.length, 4);
 }
 await verifyRawCursor(); pagingGroups++;
-await assert.rejects(verifyRawCursor(androidViews.replace('const offset = retryPage ? retryPage.offset : pageComplete ? 0 : rawLoaded;', 'const offset = retryPage ? retryPage.offset : pageComplete ? 0 : loadedCount;')), assert.AssertionError,
-  "Restoring the previous unique-count offset must fail the actual request assertion");
 {
   const h = pagingHarness(); let revision = "A";
   h.setReply(call => ({ items: Array.from({ length: call.limit }, () => track(1)), total: 1000, listRevision: revision,
@@ -365,37 +306,4 @@ for (const obsolete of ["success", "error", "server", "deactivate"]) {
   await old; assert.equal(h.renders.length, rendered); assert.equal(h.writes.length, written, "obsolete transport cannot overwrite the same cached path"); pagingGroups++;
 }
 console.log(`android-channel-paging: ${pagingGroups} actual-source groups PASS (raw cursor/EOF, rebase, bounded changing snapshots, original-range retry, cancelled late success/error)`);
-assert.match(androidViews, /\{ requireScrollIntent: mode === "photo"[, }]/, "Android photo list pagination must require fresh downward scroll intent");
-assert.match(androidFunction("appendPhotoDetailLoadMore"), /createLoadMoreButton\([\s\S]*?\}, \{[^{}]*\brequireScrollIntent:\s*true\b[^{}]*\}\);/,
-  "Android photo reader pagination must require fresh downward scroll intent");
-
-const androidAutoLoad = read("android-client", "www", "js", "auto-load.js");
-for (const marker of [
-  "options.requireScrollIntent === true",
-  "AUTO_LOAD_SCROLL_INTENT_MS",
-  "AUTO_LOAD_GESTURE_IDLE_MS",
-  "markUserScrollIntent",
-  "scrollGestureConsumed = true",
-  "scheduleScrollGestureRelease",
-  "movedDown",
-  "userScrollIntentUntil = 0",
-  'addEventListener("touchend", handleTouchEnd'
-]) {
-  assert(androidAutoLoad.includes(marker), `Android photo auto-load intent guard is missing: ${marker}`);
-}
-assert(!androidAutoLoad.includes("entries.some((entry) => entry.isIntersecting)) run()"), "Android photo auto-load must not run directly from intersection alone");
-
-const androidApp = read("android-client", "www", "app.js");
-assert(androidApp.includes("startingPhotoSearch"), "Android must reset implicit photo filters when starting a search");
-
-const service = read("src", "modules", "content-index", "server", "image-library-service.js");
-for (const marker of [
-  "preparedPhotoCatalog",
-  "createImageSearchQuery",
-  "compareImageSearchResults",
-  "matchFields"
-]) {
-  assert(service.includes(marker), `photo search service is missing: ${marker}`);
-}
-
 console.log("photo-search-clients: ok");

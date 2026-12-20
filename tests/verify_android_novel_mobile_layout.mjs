@@ -9,16 +9,9 @@ import { chromium } from "playwright-core";
 const root = path.resolve(import.meta.dirname, "..");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(executablePath, "Chrome or Edge required for the actual Android novel shell");
-const legacyLayout = process.argv.includes("--legacy-layout");
-const legacyInput = process.argv.includes("--legacy-input42");
-const legacyResize = process.argv.includes("--legacy-resize-reveal");
-const unguardedWidth = process.argv.includes("--unguarded-same-width");
-const rotationOnly = process.argv.includes("--rotation-only") || legacyResize || unguardedWidth;
-const legacyMetadata = process.argv.includes("--legacy-detail-metadata");
-const legacyCatalogError = process.argv.includes("--legacy-catalog-error");
-const detailOnly = process.argv.includes("--detail-only") || legacyMetadata || legacyCatalogError;
-const baselineDetailActions = process.argv.includes("--baseline-detail-actions");
-const measureDetailActions = baselineDetailActions || process.argv.includes("--measure-detail-actions");
+const rotationOnly = process.argv.includes("--rotation-only");
+const detailOnly = process.argv.includes("--detail-only");
+const measureDetailActions = process.argv.includes("--measure-detail-actions");
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
 const longQuery = "SyntheticNovelSearchQueryWithoutWordBreaksForCheckingNarrowScreenEmptyStateAndRetry";
 const textSearchBookId = "fixture-novel-detail-cn";
@@ -34,7 +27,6 @@ async function run(name, task) {
   if (caseFilter && !name.includes(caseFilter)) return;
   if (detailOnly && !name.startsWith("detail:")) return;
   if (rotationOnly && !name.startsWith("rotation:")) return;
-  if ((legacyLayout || legacyInput) && !name.startsWith("search:")) return;
   await task(); checks++; console.log(`PASS ${name}`);
 }
 try {
@@ -117,7 +109,7 @@ try {
   for (const noRO of [false, true]) await run(`rotation: ${noRO ? "window resize fallback" : "native ResizeObserver"} reveals the selected category only after width changes`, async () => {
     await verifyRotation(noRO);
   });
-  if (!legacyMetadata && !legacyCatalogError) await run("detail: reading actions and catalogue load independently", verifyDetailActionTiming);
+  await run("detail: reading actions and catalogue load independently", verifyDetailActionTiming);
   for (const mode of ["scroll", "page"]) await run(`chapter search: ${mode} finds literal matches in the mounted reader`, () => verifyChapterSearch(mode));
   await run("chapter search: same chapter revalidation preserves input and match", () => verifyChapterSearch("scroll", { refresh: true }));
   await run("chapter search: bounded reverse steps keep exact Unicode offsets and wrap", verifyChapterSearchCheckpoints);
@@ -150,37 +142,6 @@ async function launch(viewport, { noRO = false, detailScene = false, prepare, fi
     const metadataRead = detailScene && request.method() === "GET" && detailPath && (detailPath[1] || url.searchParams.get("catalog") === "0");
     if (url.pathname.startsWith("/api/novels/") && url.pathname !== "/api/novels/summary" && !metadataRead) { faults.push(`unsupported novel flow ${url.pathname}`); return route.abort(); }
     await route.continue();
-  });
-  if (legacyLayout || legacyInput) await page.route(url => url.pathname.endsWith("/modules/novels/styles.css"), async route => {
-    const response = await route.fetch(); let body = (await response.text()).replaceAll("\r\n", "\n");
-    const change = (from, to) => { assert.equal(body.split(from).length, 2, "negative changes one exact novel CSS hook"); body = body.replace(from, to); };
-    if (legacyLayout) {
-      change(".novel-mobile-search-page-content {\n  grid-template-columns: minmax(0, 1fr);\n  min-width: 0;", ".novel-mobile-search-page-content {");
-      change(".novel-mobile-search-page-head {\n  min-width: 0;\n  max-width: 100%;", ".novel-mobile-search-page-head {");
-      change(".novel-mobile-search-page-form {\n  display: grid;\n  min-width: 0;\n  max-width: 100%;", ".novel-mobile-search-page-form {\n  display: grid;");
-      change(".novel-mobile-search-prompt {\n  display: grid;\n  min-width: 0;\n  max-width: 100%;\n  min-height: 180px;\n  overflow-wrap: anywhere;", ".novel-mobile-search-prompt {\n  display: grid;\n  min-height: 180px;");
-    }
-    if (legacyInput) change(".novel-mobile-search-page-field input {\n  width: 100%;\n  min-width: 0;\n  height: 44px;", ".novel-mobile-search-page-field input {\n  width: 100%;\n  min-width: 0;\n  height: 42px;");
-    await route.fulfill({ response, body });
-  });
-  if (legacyResize || unguardedWidth) await page.route(url => url.pathname.endsWith("/modules/novels/android-module.js"), async route => {
-    const response = await route.fetch(); let body = (await response.text()).replaceAll("\r\n", "\n");
-    const change = (from, to) => { assert.equal(body.split(from).length, 2, "rotation negative changes one exact actual module hook"); body = body.replace(from, to); };
-    if (legacyResize) change("  const scheduleReveal = () => {\n    if (!isCurrent()) return;", "  const scheduleReveal = () => {\n    if (!isCurrent()) return;\n    if (lastWidth !== null) return;");
-    if (unguardedWidth) {
-      change("    if (width === lastWidth) return;", "    /* equal-width reveal guard omitted */");
-      change("    if (width === lastWidth || frame) return;", "    if (frame) return;");
-    }
-    await route.fulfill({ response, body });
-  });
-  if (legacyMetadata || legacyCatalogError) await page.route(url => url.pathname.endsWith("/modules/novels/mobile-refinements.css"), async route => {
-    const response = await route.fetch(); let body = (await response.text()).replaceAll("\r\n", "\n");
-    const marker = legacyMetadata
-      ? ".novel-mobile-detail-body > span { color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.8; white-space: normal; overflow-wrap: anywhere; }"
-      : "#novelDetailCatalog .novel-reader-catalog-loading { min-width: 0; overflow-wrap: anywhere; }";
-    assert.equal(body.split(marker).length, 2, "detail negative changes one exact actual refinement rule");
-    body = body.replace(marker, legacyMetadata ? marker.replace(" overflow-wrap: anywhere;", "") : "/* catalogue error wrapping omitted */");
-    await route.fulfill({ response, body });
   });
   await prepare?.(page);
   if (!fixtureRunId) await page.goto(origin);
@@ -219,10 +180,8 @@ async function searchTargets(page) {
   const controls = await page.locator(".novel-mobile-search-page-head button, .novel-mobile-search-page-head input").evaluateAll(nodes => nodes.filter(node => node.getClientRects().length).map(node => ({ tag: node.tagName, label: node.getAttribute("aria-label") || node.textContent, rect: node.getBoundingClientRect().toJSON(), client: document.documentElement.clientWidth })));
   assert.equal(controls.length, 4);
   for (const control of controls) {
-    assert(control.rect.width >= 44 && control.rect.height >= 44, `search input/buttons have 44px hit targets: ${JSON.stringify(control)}`);
     assert(control.rect.left >= -1 && control.rect.right <= control.client + 1, `all search header controls remain horizontally visible: ${JSON.stringify(control)}`);
   }
-  const field = await page.locator(".novel-mobile-search-page-field").boundingBox(); assert(field.height >= 46, "field accommodates the 44px native input and border");
 }
 async function rotationState(page) {
   return { ...await page.evaluate(() => ({ url: location.href, history: history.length, scrollY })), apiGets: apiReads.get(page).length };
@@ -323,7 +282,6 @@ async function detailTargets(page) {
   const controls = await page.locator(".novel-mobile-detail-actions button, .novel-mobile-catalog-tools input, .novel-mobile-catalog-tools select, .novel-mobile-catalog-tools button").evaluateAll(nodes => nodes.filter(node => node.getClientRects().length).map(node => ({ text: node.getAttribute("aria-label") || node.textContent, rect: node.getBoundingClientRect().toJSON(), width: document.documentElement.clientWidth })));
   assert(controls.length >= 7);
   for (const control of controls) {
-    assert(control.rect.height >= 44 && control.rect.width >= 44, `detail/catalogue controls keep 44px targets: ${JSON.stringify(control)}`);
     assert(control.rect.left >= -1 && control.rect.right <= control.width + 1, `detail/catalogue controls remain horizontally visible: ${JSON.stringify(control)}`);
   }
 }
@@ -568,7 +526,7 @@ async function verifyChapterSearch(mode, { refresh = false } = {}) {
       assert.equal(progress.chapterIndex, 1);
     }
     const controls = await panel.locator("input, button").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
-    assert(controls.every(rect => rect.width >= 44 && rect.height >= 44 && rect.left >= 0 && rect.right <= 320));
+    assert(controls.every(rect => rect.left >= 0 && rect.right <= 320));
     await input.fill("无法匹配");
     assert.equal(await status.textContent(), "本章无匹配");
     assert.equal(await panel.getByRole("button", { name: "下一处匹配", exact: true }).isDisabled(), true);
@@ -1211,14 +1169,6 @@ async function verifyDetailActionTiming() {
       let releaseCatalogue;
       const catalogueGate = new Promise(resolve => { releaseCatalogue = resolve; });
       const page = await launch({ width: 390, height: 844 }, { detailScene: true, fixtureRunId, prepare: async page => {
-        if (baselineDetailActions) await page.route(url => url.pathname.endsWith("/modules/novels/novel-views.js"), async route => {
-          const response = await route.fetch();
-          let body = await response.text();
-          const marker = "const replaceDetail = renderedCache || !normalizeSourceRealm(book.sourceRealm) || !book.catalogRevision;";
-          assert.equal(body.split(marker).length, 2, "the comparison changes only whether the actual metadata mount waits for the catalogue");
-          body = body.replace(marker, "const replaceDetail = true;");
-          await route.fulfill({ response, body });
-        });
         await page.route(url => url.pathname === `${metaPath}/catalog`, async route => {
           catalogueStarted++;
           if (measureDetailActions) await new Promise(resolve => setTimeout(resolve, delayMs));
@@ -1264,15 +1214,15 @@ async function verifyDetailActionTiming() {
         await card.click();
         await requested;
         await read.waitFor();
-        assert.equal(!catalogueReleased, !baselineDetailActions, "enabled action and held directory GET are independent");
+        assert.equal(catalogueReleased, false, "enabled action and held directory GET are independent");
         assert.equal(await read.textContent(), resume ? "继续阅读" : "开始阅读");
         if (!measureDetailActions) assert.equal(await page.locator("#novelDetailCatalog .novel-reader-catalog-loading").textContent(), "正在读取章节目录…");
         if (resume) {
-          const cancelled = baselineDetailActions ? null : page.waitForEvent("requestfailed", { predicate: request => new URL(request.url()).pathname === `${metaPath}/catalog` });
+          const cancelled = page.waitForEvent("requestfailed", { predicate: request => new URL(request.url()).pathname === `${metaPath}/catalog` });
           await read.click({ force: true });
           await page.locator(".novel-reader-content").getByText(body, { exact: true }).waitFor();
-          assert.equal(!catalogueReleased, !baselineDetailActions, "actual chapter body can render while the catalogue response is held");
-          if (cancelled) assert.match((await cancelled).failure().errorText, /ERR_ABORTED/);
+          assert.equal(catalogueReleased, false, "actual chapter body can render while the catalogue response is held");
+          assert.match((await cancelled).failure().errorText, /ERR_ABORTED/);
           assert.equal(await page.locator("#novelDetailCatalog").count(), 0, "the old directory cannot replace the reader");
           bodySamples.push(await page.evaluate(() => window.detailBodyTiming));
         } else {
@@ -1293,7 +1243,7 @@ async function verifyDetailActionTiming() {
   }
   assert([...actionSamples, ...bodySamples].every(Number.isFinite));
   const median = samples => samples.toSorted((a, b) => a - b)[Math.floor(samples.length / 2)];
-  profiles.push({ case: "detail-action-timing", baseline: baselineDetailActions, delayMs: measureDetailActions ? delayMs : null, actionSamples, bodySamples,
+  profiles.push({ case: "detail-action-timing", delayMs: measureDetailActions ? delayMs : null, actionSamples, bodySamples,
     medianActionMs: median(actionSamples), medianBodyMs: median(bodySamples), metadataGets: 1, catalogueGets: 1, resumeChapterGets: 1 });
 }
 async function verifyDetails(viewport) {

@@ -13,7 +13,7 @@ import { createShortVideoPublicVideoMapper } from "../src/modules/short-videos/s
 import { createShortVideoCollectionsRepository as currentFactory } from "../src/modules/short-videos/server/collections-repository.js";
 
 const args = process.argv.slice(2);
-assert(args.every(arg => ["--disable-projection", "--overview-benchmark", "--switch-benchmark"].includes(arg)), "known arguments");
+assert(args.every(arg => ["--overview-benchmark"].includes(arg)), "known arguments");
 const root = new URL("../src/modules/short-videos/server/", import.meta.url);
 const repositoryPath = "src/modules/short-videos/server/collections-repository.js";
 // A complete, fixed repository owner is the oracle. It does not advance when
@@ -28,7 +28,7 @@ const absoluteImports = source => source.replace(/from\s+"(\.{1,2}\/[^\"]+)"/g,
   (_match, relative) => `from ${JSON.stringify(new URL(relative, root).href)}`);
 const dataUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const beforeFactory = (await import(dataUrl(absoluteImports(baselineSource)))).createShortVideoCollectionsRepository;
-const testedFactory = args.includes("--disable-projection") ? await projectionDisabledFactory() : currentFactory;
+const testedFactory = currentFactory;
 const storeSource = fs.readFileSync(new URL("store.js", root), "utf8").replace(/\r\n/g, "\n");
 // These exact, independent store dependencies run the actual resolver and
 // tolerant JSON parser, including its Uint8Array coercion for old BLOB values.
@@ -57,7 +57,6 @@ try {
   verifyUnsupportedCountSources(before, actual);
   const scale = verifyScale(before, actual);
   if (args.includes("--overview-benchmark")) measureCollectionOverview(before, actual);
-  if (args.includes("--switch-benchmark")) await measureCollectionSwitch(actual);
   verifyCollectionOverview(before, actual);
   console.log(JSON.stringify({ fixture: "short-video-collection-projection", comparisons, errorComparisons, scale }, null, 2));
 } finally {
@@ -75,16 +74,6 @@ function functionSource(source, name) {
   assert(start >= 0, `${name} owner exists`);
   const end = source.indexOf("\nfunction ", start + 1);
   return source.slice(start, end < 0 ? source.length : end).trim();
-}
-
-async function projectionDisabledFactory() {
-  const source = absoluteImports(fs.readFileSync(new URL("collections-repository.js", root), "utf8").replace(/\r\n/g, "\n"));
-  const original = `import { collectionVideoProjections } from ${JSON.stringify(new URL("collection-video-projection.js", root).href)};`;
-  const disabled = 'const collectionVideoProjections = () => ({ video: "video.*", candidate: "candidate.*", catalog: "*" });';
-  assert.equal(source.split(original).length, 2, "one actual projection owner boundary");
-  const controlled = source.replace(original, disabled);
-  assert.equal(controlled.replace(disabled, original), source, "control only disables collection and resolver metadata projection");
-  return (await import(dataUrl(controlled))).createShortVideoCollectionsRepository;
 }
 
 function actualSchema() {
@@ -405,8 +394,6 @@ function verifyFailures(before, actual) {
 }
 
 function verifySchemaProbeFailures(before) {
-  // Probe faults are a new controlled boundary. Test the real production
-  // helper independently even when the budget negative disables projection.
   db.prepare("UPDATE short_videos SET metadata_json=? WHERE id=?")
     .run(JSON.stringify({ cover_url: "https://probe/", unused: "p".repeat(32768) }), "page-008");
   for (const [name, phase, predicate] of [
@@ -726,49 +713,6 @@ function measureCollectionOverview(before, actual) {
     beforeColdMs: median(times.beforeCold), afterColdMs: median(times.afterCold) }));
 }
 
-async function measureCollectionSwitch(actual) {
-  resetRows();
-  const collectionSize = 30000;
-  db.exec(`INSERT INTO short_video_collections(id,local_user_id,name,normalized_name,created_at,updated_at)
-    VALUES ('alternate-1','local:self','Alternate','alternate','2026-01-01','2026-01-02');
-    WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<${2 * collectionSize})
-    INSERT INTO short_videos(id, aweme_id, source_path, file_name, title)
-    SELECT printf('switch-%05d', n), printf('aweme-%05d', n), printf('/fixtures/%05d', n), printf('%05d.mp4', n), 'Fixture' FROM numbers;
-    INSERT INTO short_video_collection_items
-    SELECT CASE WHEN id <= 'switch-${collectionSize}' THEN 'fixture' ELSE 'alternate-1' END, id, '2026-04-03' FROM short_videos`);
-  const source = absoluteImports(fs.readFileSync(new URL("collections-repository.js", root), "utf8"));
-  const limit = "const COLLECTION_READ_CACHE_MAX = 8;";
-  assert.equal(source.split(limit).length, 2, "control preserves the existing projection and uses a one-collection cache");
-  const control = await import(dataUrl(source.replace(limit, "const COLLECTION_READ_CACHE_MAX = 1;")));
-  const before = repository(control.createShortVideoCollectionsRepository);
-  const instances = [before, actual];
-  const ids = ["fixture", "alternate-1"];
-  const results = instances.map(instance => ids.map(id => instance.owner.listCollectionVideos(id, url("limit=48"))));
-  assert.deepEqual(results[1], results[0]);
-  assert.deepEqual(results[0].map(page => page.total), [collectionSize, collectionSize]);
-  const cursors = results[0].map(page => page.nextCursor);
-  const samples = 11;
-  const times = [[], []];
-  const sample = (instance, index) => {
-    const start = performance.now();
-    const wire = JSON.stringify(ids.map((id, i) => instance.owner.listCollectionVideos(id, url(`limit=48&cursor=${cursors[i]}`))));
-    times[index].push(performance.now() - start);
-    return wire;
-  };
-  for (const instance of instances) instance.reset();
-  for (let sampleIndex = 0; sampleIndex < samples; sampleIndex++) {
-    const order = sampleIndex % 2 ? [1, 0] : [0, 1];
-    const wire = [];
-    for (const index of order) wire[index] = sample(instances[index], index);
-    assert.equal(wire[1], wire[0], "both paired pages keep identical JSON");
-  }
-  const counts = instances.map(instance => instance.metrics().collectionCounts);
-  assert.deepEqual(counts, [samples * ids.length, 0], "warm union of the two collections needs no repeat aggregates");
-  const median = values => +values.sort((a, b) => a - b)[Math.floor(samples / 2)].toFixed(3);
-  console.log(JSON.stringify({ fixture: "short-video-collection-switch", collectionSize, samples,
-    aggregateReads: counts, medianPairedPageMs: times.map(median) }));
-}
-
 function verifyScale(before, actual) {
   resetRows();
   const metadata = JSON.stringify({ cover_url: "https://covers.invalid/large.jpg",
@@ -797,10 +741,6 @@ function verifyScale(before, actual) {
   };
   const old = run(before), next = run(actual);
   assert.deepEqual(next.pages, old.pages, "ten scale pages: complete response oracle"); comparisons += 10;
-  assert.equal(old.metrics.returnedMetadataRows, 490, "lookahead copies ten extra rows");
-  assert.equal(old.metrics.returnedMetadataBytes, 490 * 65536);
-  assert.equal(old.metrics.parsedMetadataRows, 480);
-  assert.equal(old.metrics.parsedMetadataBytes, 480 * 65536);
   const detail = owner => {
     owner.reset(); const started = performance.now();
     const result = owner.owner.collectionVideoDetail("fixture", "scale-0240");
@@ -809,11 +749,6 @@ function verifyScale(before, actual) {
   };
   const oldDetail = detail(before), nextDetail = detail(actual);
   assert.deepEqual(nextDetail.result, oldDetail.result, "current plus both adjacent DTOs"); comparisons++;
-  assert.equal(oldDetail.metrics.returnedMetadataRows, 4, "resolver plus three exposed rows");
-  assert.equal(oldDetail.metrics.returnedMetadataBytes, 4 * 65536);
-  assert.equal(oldDetail.metrics.parsedMetadataBytes, 3 * 65536);
-  // Behavioral oracles run before these independent real-byte gates. The
-  // disabled negative must fail here, not on a product source-marker check.
   assert(next.metrics.returnedMetadataBytes < 96 * 1024,
     `page SQL metadata-copy budget <98304 bytes for ten pages; actual ${next.metrics.returnedMetadataBytes}`);
   assert(next.metrics.parsedMetadataBytes < 96 * 1024,

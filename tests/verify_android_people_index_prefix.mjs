@@ -6,9 +6,6 @@ import { chromium } from "playwright-core";
 const chrome = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(chrome, "Chrome or Edge required for Android people fixture");
-assert(process.argv.slice(2).length <= 1 && process.argv.slice(2).every(value => ["--baseline", "--uncached-revisits"].includes(value)), "known fixture arguments");
-const baseline = process.argv.includes("--baseline");
-const uncachedRevisits = process.argv.includes("--uncached-revisits");
 const count = 24000;
 const people = Array.from({ length: count }, (_, index) => ({
   id: `synthetic-person-${index}`, name: `合成人物 ${(index * 7919) % count}`,
@@ -70,11 +67,6 @@ try {
             assert.equal(source.split(marker).length, 2, `observe exactly one actual people module hook: ${marker}`);
             source = source.replace(marker, result);
           };
-          if (baseline) {
-            const marker = "const rankUntil = createPeopleRanker(people, compare, validCounts ? limit + PEOPLE_PAGE_SIZE : people.length);";
-            replace(marker, "people.sort(compare); const rankUntil = () => people;");
-          }
-          if (baseline || uncachedRevisits) replace("const cached = rankings.get(key);", "const cached = null;");
           replace("import { createFallbackCover, portraitUrlForPerson } from ",
             "import { createFallbackCover, portraitUrlForPerson as readPersonPortrait } from ");
           replace("const PEOPLE_SORT_STORAGE_KEY =", `function portraitUrlForPerson(person) {
@@ -127,17 +119,14 @@ const PEOPLE_SORT_STORAGE_KEY =`);
         const revisit = await page.evaluate(start => peopleIndexSamples.slice(start).map(({ ms, comparisons }) => ({ ms, comparisons })), visitStart);
         assert.equal(revisit.length, 2);
         if (iteration > 0) revisits.push(revisit);
-        if (!baseline && !uncachedRevisits) assert.deepEqual(revisit.map(({ comparisons }) => comparisons), [0, 0],
+        assert.deepEqual(revisit.map(({ comparisons }) => comparisons), [0, 0],
           "returning to two ranked views on the same snapshot must not compare the catalogue again");
-        if (uncachedRevisits) assert(revisit.every(({ comparisons }) => comparisons > count), "uncached revisits must rebuild both rankings");
         if (iteration === 0 && rate === 1) {
           const derivation = metrics.map(({ eligibilityChecks, portraitReads }) => ({ eligibilityChecks, portraitReads }));
-          console.log(JSON.stringify({ catalogueDerivation: derivation, baseline }));
-          if (!baseline) {
-            assert.equal(derivation[0].eligibilityChecks, count, "classify the snapshot once");
-            assert.deepEqual(derivation.slice(1), [{ eligibilityChecks: 0, portraitReads: 64 }, { eligibilityChecks: 0, portraitReads: 64 }],
-              "local filter and sort reuse eligibility and portrait information, apart from painting the visible cards");
-          }
+          console.log(JSON.stringify({ catalogueDerivation: derivation }));
+          assert.equal(derivation[0].eligibilityChecks, count, "classify the snapshot once");
+          assert.deepEqual(derivation.slice(1), [{ eligibilityChecks: 0, portraitReads: 64 }, { eligibilityChecks: 0, portraitReads: 64 }],
+            "local filter and sort reuse eligibility and portrait information, apart from painting the visible cards");
           const first = await cards.first().elementHandle();
           const extension = [];
           const append = () => page.getByRole("button", { name: /^向下滑动继续加载/ }).evaluate(button => {
@@ -154,53 +143,49 @@ const PEOPLE_SORT_STORAGE_KEY =`);
           }
           assert.equal(await first.evaluate(card => card.isConnected), true, "continuation retains the existing mounted cards");
           assert.equal(extension[0].comparisons, 0, "first continuation never repeats ranking");
-          if (!baseline) {
-            const pageBound = 64 * 2 * Math.ceil(Math.log2(count));
-            assert(extension.slice(1).every(row => row.comparisons > 0 && row.comparisons <= pageBound),
-              "a deeper continuation extracts only one bounded page");
-          }
-          console.log(JSON.stringify({ continuation: extension, baseline }));
-          if (!baseline) {
-            await page.waitForFunction(async () => {
-              const { readCachedJson } = await import(new URL("./js/cache.js", location.href));
-              return Boolean((await readCachedJson(location.origin, "/api/library"))?.payload?.people?.length);
-            });
-            offline = true;
-            await page.reload(); await cards.first().waitFor();
-            assert.deepEqual(await ids(), expected("all", "name", 64), "offline reload uses the same real cached snapshot and persisted filter/sort");
-            await page.evaluate(async () => {
-              const { setAccountOwner } = await import(new URL("./js/account-owner.js", location.href));
-              setAccountOwner(location.origin, "pending");
-            });
-            assert.equal(await cards.count(), 0, "an account transition retires the mounted ranking");
-            assert.deepEqual(errors, []);
-            console.log("PASS actual IndexedDB offline reload and account invalidation");
+          const pageBound = 64 * 2 * Math.ceil(Math.log2(count));
+          assert(extension.slice(1).every(row => row.comparisons > 0 && row.comparisons <= pageBound),
+            "a deeper continuation extracts only one bounded page");
+          console.log(JSON.stringify({ continuation: extension }));
+          await page.waitForFunction(async () => {
+            const { readCachedJson } = await import(new URL("./js/cache.js", location.href));
+            return Boolean((await readCachedJson(location.origin, "/api/library"))?.payload?.people?.length);
+          });
+          offline = true;
+          await page.reload(); await cards.first().waitFor();
+          assert.deepEqual(await ids(), expected("all", "name", 64), "offline reload uses the same real cached snapshot and persisted filter/sort");
+          await page.evaluate(async () => {
+            const { setAccountOwner } = await import(new URL("./js/account-owner.js", location.href));
+            setAccountOwner(location.origin, "pending");
+          });
+          assert.equal(await cards.count(), 0, "an account transition retires the mounted ranking");
+          assert.deepEqual(errors, []);
+          console.log("PASS actual IndexedDB offline reload and account invalidation");
 
-            offline = false;
-            legacyCounts = true;
-            await page.reload();
-            await page.waitForFunction(() => document.getElementById("viewMeta")?.textContent.startsWith("900 位演员"));
-            await page.locator('#moduleChrome button[aria-label^="排序"]').click();
-            await page.getByRole("button", { name: /^推荐排序/ }).click();
-            const oldOrder = await page.evaluate(people => {
-              const name = person => person.actorProfile.displayName || person.name;
-              return people.sort((a, b) => Number(Boolean(b.actorProfile.avatarUrl)) - Number(Boolean(a.actorProfile.avatarUrl))
-                || b.workCount - a.workCount || b.sourceCount - a.sourceCount || name(a).localeCompare(name(b), "zh-Hans-CN"))
-                .map(person => person.id);
-            }, legacyPeople);
-            assert.deepEqual(await ids(), oldOrder.slice(0, 64));
-            assert.equal((await append()).comparisons, 0);
-            assert.equal((await append()).comparisons, 0, "an old non-numeric count uses the complete original sort, not a heap");
-            assert.deepEqual(await ids(), oldOrder.slice(0, 192));
-            console.log("PASS historical non-numeric counts keep exact Chromium full-sort order");
-          }
+          offline = false;
+          legacyCounts = true;
+          await page.reload();
+          await page.waitForFunction(() => document.getElementById("viewMeta")?.textContent.startsWith("900 位演员"));
+          await page.locator('#moduleChrome button[aria-label^="排序"]').click();
+          await page.getByRole("button", { name: /^推荐排序/ }).click();
+          const oldOrder = await page.evaluate(people => {
+            const name = person => person.actorProfile.displayName || person.name;
+            return people.sort((a, b) => Number(Boolean(b.actorProfile.avatarUrl)) - Number(Boolean(a.actorProfile.avatarUrl))
+              || b.workCount - a.workCount || b.sourceCount - a.sourceCount || name(a).localeCompare(name(b), "zh-Hans-CN"))
+              .map(person => person.id);
+          }, legacyPeople);
+          assert.deepEqual(await ids(), oldOrder.slice(0, 64));
+          assert.equal((await append()).comparisons, 0);
+          assert.equal((await append()).comparisons, 0, "an old non-numeric count uses the complete original sort, not a heap");
+          assert.deepEqual(await ids(), oldOrder.slice(0, 192));
+          console.log("PASS historical non-numeric counts keep exact Chromium full-sort order");
         }
       } finally { await page.close(); }
     }
     const actions = ["initial recommended", "filter all", "sort by name"];
     const revisitMedians = [0, 1].map(index => ({ ms: median(revisits.map(sample => sample[index].ms)),
       comparisons: median(revisits.map(sample => sample[index].comparisons)) }));
-    console.log(JSON.stringify({ baseline, uncachedRevisits, rate, count, actions, samples, revisitMedians,
+    console.log(JSON.stringify({ rate, count, actions, samples, revisitMedians,
       medians: actions.map((_name, index) => ({ ms: median(samples.map(sample => sample[index].ms)), visibleMs: median(samples.map(sample => sample[index].visibleMs)),
         comparisons: median(samples.map(sample => sample[index].comparisons)) })) }));
   }

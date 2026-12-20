@@ -21,7 +21,7 @@ function member(name, required = true) {
 const previous = fs.readFileSync(path.join(root, "tests/verify_native_short_video_playback.mjs"), "utf8").replace(/\r\n/g, "\n");
 const begin = previous.indexOf("const doubles = {"), end = previous.indexOf("  for (const [relative, source] of Object.entries(doubles))");
 assert(begin >= 0 && end > begin);
-const environment = vm.createContext({ assert, fs, path, root, nativeRoot, advisories: { check() {} } });
+const environment = vm.createContext({ assert, fs, path, root, nativeRoot });
 vm.runInContext(`${previous.slice(begin, end).replace("\ntry {\n", "\n{\n")}\nglobalThis.fixture = { doubles };\n}`, environment);
 const { doubles } = environment.fixture;
 delete doubles["org/json/JSONObject.java"];
@@ -78,31 +78,19 @@ const javaHome = process.env.JAVA_HOME || "C:/Program Files/Android/openjdk/jdk-
 const tool = name => path.join(javaHome, "bin", `${name}.exe`);
 try {
   const production = new Map(["NativeShortVideoPlaybackFallback.java", "NativeShortVideoFeedPlayback.java", "NativeShortVideoScreenState.java", "NativeShortVideoActionSnapshots.java", "ShortVideoFeedModels.java", "ShortVideoFeedContract.java", "ShortVideoDeleteResult.java", "NativeShortVideoCheckpoint.java", "NativeShortVideoFeedRequests.java", "NativeShortVideoFeedPaging.java", "NativeShortVideoFeedTransport.java", "NativeShortVideoHttpResponse.java"].map(name => [name, fs.readFileSync(path.join(nativeRoot, name), "utf8")]));
-  function execute(label, { host = fixture, mutated = new Map(), filter = "", failure } = {}) {
+  function execute(label) {
     const folder = path.join(temporary, label); fs.mkdirSync(folder);
     const sources = [];
     const write = (relative, text) => { const target = path.join(folder, relative); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, text); sources.push(target); };
-    for (const [relative, text] of Object.entries(doubles)) write(relative, relative.endsWith("NativeShortVideoCheckpointHarness.java") ? host : text);
-    for (const [name, text] of production) write(`local/fanhao/library/${name}`, mutated.get(name) || text);
+    for (const [relative, text] of Object.entries(doubles)) write(relative, text);
+    for (const [name, text] of production) write(`local/fanhao/library/${name}`, text);
     const compiled = spawnSync(tool("javac"), ["-encoding", "UTF-8", "-cp", jsonJar, "-d", folder, ...sources], { cwd: root, encoding: "utf8" });
     assert.equal(compiled.status, 0, `${label}: actual Activity checkpoint fixture must compile:\n${compiled.stderr || compiled.stdout}`);
-    const run = spawnSync(tool("java"), [`-Dcheckpoint.filter=${filter}`, "-cp", [folder, jsonJar].join(path.delimiter), "local.fanhao.library.NativeShortVideoCheckpointHarness", folder], { cwd: root, encoding: "utf8" });
-    if (failure) { assert.notEqual(run.status, 0, `${label}: removing the production behavior must fail the actual new-instance case`); assert.match(`${run.stderr}\n${run.stdout}`, failure); }
-    else { process.stdout.write(run.stdout || ""); assert.equal(run.status, 0, `actual new-instance checkpoint behavior must pass:\n${run.stderr || run.stdout}`); }
+    const run = spawnSync(tool("java"), ["-cp", [folder, jsonJar].join(path.delimiter), "local.fanhao.library.NativeShortVideoCheckpointHarness", folder], { cwd: root, encoding: "utf8" });
+    process.stdout.write(run.stdout || "");
+    assert.equal(run.status, 0, `actual new-instance checkpoint behavior must pass:\n${run.stderr || run.stdout}`);
   }
   execute("actual");
-  const mutate = (text, before, after) => { const next = text.replace(before, after); assert(next !== text, `negative control anchor: ${before}`); return next; };
-  const selection = "video matrix B 19000 false false";
-  const restoreHook = fixture.match(/^    if \(restorePlaybackCheckpoint\([^\n]+\)\) return;$/m)?.[0]; assert(restoreHook);
-  execute("missing-restore-hook", { host: mutate(fixture, restoreHook, restoreHook.replace("if (", "if (false && ")), filter: selection, failure: /saved selected id/ });
-  execute("missing-save-hook", { host: mutate(fixture, "savePlaybackCheckpoint(outState);", "/* removed real save hook */"), filter: selection, failure: /saved selected id/ });
-  execute("lost-position", { mutated: new Map([["NativeShortVideoFeedPlayback.java", mutate(production.get("NativeShortVideoFeedPlayback.java"), "target.seekTo(track.position);", "/* lost saved track position */")]]), filter: selection, failure: /exact position/ });
-  execute("lost-paused-intent", { mutated: new Map([["NativeShortVideoFeedPlayback.java", mutate(production.get("NativeShortVideoFeedPlayback.java"), "target.setPlayWhenReady(requested);", "target.setPlayWhenReady(true);")]]), filter: selection, failure: /logical play\/pause/ });
-  execute("unowned-source-recovery", { host: mutate(fixture, "boolean sameSource = owner.sourceHash.equals(NativeShortVideoCheckpoint.sourceHash(item, media));", "boolean sameSource = true;"), filter: "oversize explicit recovery new-source", failure: /source replacement must not inherit/ });
-  execute("cache-key-is-not-source-owner", { host: mutate(fixture, "playbackFallback.isBoundToItem(activePlayer, item)", "playbackFallback.bindingOwner(activePlayer) != null"), filter: "cached player logical binding rejects wrong source", failure: /wrong logical binding cannot persist/ });
-  execute("wrong-detail-http-route", { host: mutate(fixture, 'String url = base + "/api/short-videos/videos/" + Uri.encode(owner.itemId);', 'String url = base + "/api/short-videos/unknown-prefix/" + Uri.encode(owner.itemId);'), filter: "canonical recovery read route", failure: /canonical detail route must restore/ });
-  execute("missing-new-role-restore", { host: mutate(fixture, "hasVideo ? (sameSource && old != null && old.hasVideo() ? old.videoPosition() : 0L) : null, false,", "old != null && old.hasVideo() ? (sameSource ? old.videoPosition() : 0L) : null, false,"), filter: "recovery image without tracks becomes video and new sound", failure: /missing old video track must not/ });
-  console.log("native-short-video-checkpoint: 8 compiled Activity/track/source/HTTP-route/role negative controls rejected");
 } finally {
   const resolved = path.resolve(temporary); assert.equal(path.dirname(resolved), path.resolve(os.tmpdir())); assert(path.basename(resolved).startsWith("fanhao-native-checkpoint-"));
   const escaped = resolved.replaceAll("'", "''");

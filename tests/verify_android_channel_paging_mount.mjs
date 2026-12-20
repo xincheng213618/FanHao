@@ -23,16 +23,9 @@ for (const [url, hash] of Object.entries(hashes)) {
   assert.equal(createHash("sha256").update(oldSources[url]).digest("hex"), hash);
   currentSources[url] = fs.readFileSync(path.join(www, url), "utf8").replaceAll("\r\n", "\n");
 }
-assert.ok(process.argv.slice(2).every(value => ["--legacy-host-reset", "--media-normalization-only", "--measure-media-normalization"].includes(value)));
-const negative = process.argv.includes("--legacy-host-reset");
+assert.ok(process.argv.slice(2).every(value => ["--media-normalization-only", "--measure-media-normalization"].includes(value)));
 const measureNormalization = process.argv.includes("--measure-media-normalization");
 const normalizationOnly = measureNormalization || process.argv.includes("--media-normalization-only");
-if (negative) {
-  const condition = "!preserveShortVideoHome && !preserveMangaLibraryActions && !preserveChannelList";
-  assert.equal(currentSources["/app.js"].split(condition).length, 3);
-  // Keep request/mount/focus ownership; disable only the host DOM retention.
-  currentSources["/app.js"] = currentSources["/app.js"].replaceAll(condition, "!preserveShortVideoHome && !preserveMangaLibraryActions");
-}
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert.ok(executablePath, "installed Chrome or Edge required");
 let browser, sequence = 0, comparisons = 0;
@@ -341,7 +334,7 @@ async function verifyMediaNormalization(surface) {
 try {
   browser = await chromium.launch({ executablePath, headless: true });
   const oldSurface = await surface(oldSources), nextSurface = await surface(currentSources);
-  if (!negative) await verifyMediaNormalization(nextSurface);
+  await verifyMediaNormalization(nextSurface);
   if (normalizationOnly) {
     assert.deepEqual(failures, []);
   } else {
@@ -353,7 +346,7 @@ try {
         watchlistReads: __channelAudit.watchlistReads }))), api: f.requests.filter(value => value.path === "/api/image-library/items") });
       const scale = { before: await stats(old), current: await stats(next) };
       compare(scale.current.api, scale.before.api, "network retains true offset page requests");
-      console.log(JSON.stringify({ comparisons, negativeControl: negative, scale }));
+      console.log(JSON.stringify({ comparisons, scale }));
       assert.equal(scale.before.cards, 39600); assert.equal(scale.current.cards, 7200, "actual host creates only each new page's cards");
       assert.equal(scale.current.watchlistReads, 10, "the initial page and nine appends read watchlist storage once per batch");
       assert.equal(await next.page.locator("#viewContent .media-watch-entry").count(), 1);

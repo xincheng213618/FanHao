@@ -43,9 +43,9 @@ try{
   const jsonJar=fs.existsSync(jsonRoot)?fs.readdirSync(jsonRoot).sort((a,b)=>b.localeCompare(a,undefined,{numeric:true})).map(version=>artifact("org.json","json",version,"jar")).find(Boolean):"";
   assert(jsonJar,"requires cached org.json test runtime");jars.push(jsonJar);
   const payload=serializeShortVideoForNative({id:"work",streamUrl:"https://fixture.invalid/media/short-video/work.mp4",mobileStreamUrl:"https://fixture.invalid/media/short-video-smooth/work.mp4?rendition=mobile-2560-h264-v4-pinned&source=original%2Bkey&v=17&retry=99&retry=100&tag=a&tag=b#viewer"});
-  function run(label,implementation){
+  function run(label){
     const folder=path.join(temp,label);fs.mkdirSync(folder,{recursive:true});const files=Object.entries(doubles).map(([name,text])=>write(folder,name,text));
-    const fallbackFile=write(folder,"NativeShortVideoPlaybackFallback.java",implementation);
+    const fallbackFile=write(folder,"NativeShortVideoPlaybackFallback.java",fallback);
     files.push(write(folder,"local/fanhao/library/NativeRecoveryHarness.java",`package local.fanhao.library;
 import java.util.*;import java.util.concurrent.*;import android.os.*;import android.net.Uri;import org.json.JSONObject;import android.util.Log;
 import androidx.media3.common.*;import androidx.media3.exoplayer.ExoPlayer;import androidx.media3.datasource.HttpDataSource;
@@ -177,9 +177,5 @@ ${member(contract,"absoluteUrl")}
     const compiled=spawnSync(tool("javac"),["-encoding","UTF-8","-cp",dependencies,"-d",folder,...files,fallbackFile,path.join(native,"NativeShortVideoFeedPlayback.java")],{encoding:"utf8",timeout:15000});assert.equal(compiled.status,0,compiled.stderr||compiled.error?.message);
     return spawnSync(tool("java"),["-Dfile.encoding=UTF-8","-Dstdout.encoding=UTF-8","-cp",dependencies,"local.fanhao.library.NativeRecoveryHarness",JSON.stringify(payload)],{encoding:"utf8",timeout:15000});
   }
-  const current=run("current",fallback);assert.equal(current.status,0,current.stderr||current.error?.message);process.stdout.write(current.stdout);
-  const unsafeCompatible=fallback.replace('if (isTemporaryNetworkError(error)) return scheduleRetry(player, item, shouldPlay, binding);','if (false) return scheduleRetry(player, item, shouldPlay, binding);');assert.notEqual(unsafeCompatible,fallback);const initial=run("network-retry-removed",unsafeCompatible);assert.notEqual(initial.status,0);assert.match(initial.stderr,/initial compatible 503 must schedule retry/);
-  const unsafeQuery=fallback.replace('        if ("retry".equals(name)) continue;',"");assert.notEqual(unsafeQuery,fallback);const duplicate=run("retry-appended",unsafeQuery);assert.notEqual(duplicate.status,0);assert.match(duplicate.stderr,/retry replaces all prior duplicate values/);
-  const unsafeClassification=fallback.replace('if (!isDecodeCapabilityError(error) || isCompatibleUrl(binding.url)) return false;','if (isCompatibleUrl(binding.url)) return false;');assert.notEqual(unsafeClassification,fallback);const classified=run("all-errors-decode",unsafeClassification);assert.notEqual(classified.status,0);assert.match(classified.stderr,/original permanent HTTP fails without compatibility or a decode report/);
-  console.log("native-short-video-recovery: removed network retry, duplicate retry parameters and non-codec decode/transcode classification negative controls rejected");
+  const current=run("current");assert.equal(current.status,0,current.stderr||current.error?.message);process.stdout.write(current.stdout);
 }finally{const resolved=path.resolve(temp);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});}

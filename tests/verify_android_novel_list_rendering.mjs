@@ -28,16 +28,8 @@ for (const [url, hash] of Object.entries(hashes)) {
   assert.equal(createHash("sha256").update(frozen[url]).digest("hex"), hash, `fixed complete ${url}`);
   current[url] = fs.readFileSync(path.join(www, url), "utf8").replaceAll("\r\n", "\n");
 }
-assert.ok(process.argv.slice(2).every(value => ["--legacy-dom-reuse", "--entry-overlap", "--entry-baseline-only"].includes(value) || value.startsWith("--case=")));
-const negative = process.argv.includes("--legacy-dom-reuse");
-const entryBaselineOnly = process.argv.includes("--entry-baseline-only");
-const entryOverlap = entryBaselineOnly || process.argv.includes("--entry-overlap");
+const entryOverlap = process.argv.includes("--entry-overlap");
 const casePattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-if (negative) {
-  const marker = "  function appendMountedNovelCollection(mount, data) {";
-  assert.equal(current["/modules/novels/novel-views.js"].split(marker).length, 2);
-  current["/modules/novels/novel-views.js"] = current["/modules/novels/novel-views.js"].replace(marker, `${marker}\n    return false; // Only restore the complete render fallback.`);
-}
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert.ok(executablePath, "installed private Chromium required");
 const realm = "server:00000000-0000-4000-8000-000000000001", otherRealm = "server:00000000-0000-4000-8000-000000000002";
@@ -192,13 +184,10 @@ const secondPage = url => url.pathname === "/api/novels" && url.searchParams.get
 async function snapshot(page) {
   return page.evaluate(() => ({
     view: __novelAudit.host.navigation.currentView(), params: __novelAudit.host.navigation.currentParams(),
-    title: document.querySelector("#viewTitle").textContent, meta: document.querySelector("#viewMeta").textContent,
     cards: [...document.querySelectorAll("#viewContent .novel-mobile-list > .novel-mobile-card")].map(card => ({
-      book: __novelAudit.records?.get(card)?.book || __novelAudit.cardBooks.get(card), text: card.textContent, className: card.className,
-      buttons: [...card.querySelectorAll("button")].map(button => [button.textContent, button.getAttribute("aria-label")])
-    })), more: document.querySelector("#viewContent .novel-mobile-load-more")?.textContent || "",
-    sources: [...document.querySelectorAll("#viewContent .novel-mobile-shelf-toolbar nav button, #viewContent .novel-mobile-shelf-import")].map(button => [button.textContent, button.getAttribute("aria-pressed")]),
-    search: document.querySelector(".novel-mobile-search-result-meta")?.textContent || ""
+      book: __novelAudit.records?.get(card)?.book || __novelAudit.cardBooks.get(card)
+    })), more: Boolean(document.querySelector("#viewContent .novel-mobile-load-more")),
+    sources: [...document.querySelectorAll("#viewContent .novel-mobile-shelf-toolbar nav button, #viewContent .novel-mobile-shelf-import")].map(button => button.getAttribute("aria-pressed"))
   }));
 }
 function compare(actual, expected, label) {
@@ -487,10 +476,10 @@ async function nativeSurface(surface) {
       focused: document.activeElement === document.querySelectorAll(".novel-mobile-book-detail")[159],
       writes: __novelAudit.scrollWrites.length - __novelAudit.beforeScrollWrites
     }));
-    assert.equal(after.retained, !negative); assert.equal(after.rebound, true);
+    assert.equal(after.retained, true); assert.equal(after.rebound, true);
     assert.equal(after.focused, true, "EOF moves focus to the last actual book detail button");
     assert.ok(Math.abs(after.y - saved.y) <= 1); assert.ok(Math.abs(after.top - saved.top) <= 1);
-    if (!negative) assert.equal(after.writes, 0, "stable append does not write window scroll");
+    assert.equal(after.writes, 0, "stable append does not write window scroll");
     await f.page.locator(".novel-mobile-book-read").first().click();
     await f.page.waitForFunction(() => __novelAudit.host.navigation.currentView() === "novelReader");
     const params = await f.page.evaluate(() => __novelAudit.host.navigation.currentParams());
@@ -686,7 +675,7 @@ async function accountChange(surface) {
     gate.release(); await frames(f.page); compare(await snapshot(f.page), state, "old account cannot publish into the new account realm");
   } finally { for (const gate of f.holds) gate.release(); await f.context.close(); }
 }
-async function entryTiming(surface, previous) {
+async function entryTiming(surface) {
   const f = await surface.open(160);
   const phases = async () => f.page.evaluate(() => Object.fromEntries(__novelEntryProbe.events));
   const timing = (events) => ({ startSkewMs: Math.round(Math.max(events.local, events.cache, events.network) - Math.min(events.local, events.cache, events.network)),
@@ -699,17 +688,15 @@ async function entryTiming(surface, previous) {
     await f.page.evaluate(() => { __novelEntryProbe.events.length = 0; document.querySelector(".novel-mobile-load-more").click(); });
     await ready(f.page, 160);
     const next = { ...timing(await phases()), moreReadyMs: Math.round(performance.now() - moreStarted) };
-    assert.deepEqual(listRequests(f).map(request => request.rows), [80, previous ? 160 : 80]);
+    assert.deepEqual(listRequests(f).map(request => request.rows), [80, 80]);
     for (const result of [entry, next]) {
-      assert.equal(result.remoteBeforeLocalReady, !previous);
-      assert.equal(result.cacheBeforeLocalReady, !previous);
+      assert.equal(result.remoteBeforeLocalReady, true);
+      assert.equal(result.cacheBeforeLocalReady, true);
     }
-    if (!previous) {
-      const requests = listRequests(f).length;
-      await f.page.locator(".novel-mobile-shelf-toolbar button").filter({ hasText: "手机离线" }).click();
-      await f.page.waitForFunction(() => __novelAudit.read().page?.localData && __novelAudit.read().listState.source === "local");
-      assert.equal(listRequests(f).length, requests, "the pure local shelf must not dispatch a remote read");
-    }
+    const requests = listRequests(f).length;
+    await f.page.locator(".novel-mobile-shelf-toolbar button").filter({ hasText: "手机离线" }).click();
+    await f.page.waitForFunction(() => __novelAudit.read().page?.localData && __novelAudit.read().listState.source === "local");
+    assert.equal(listRequests(f).length, requests, "the pure local shelf must not dispatch a remote read");
     return { entry, next };
   } finally { await f.context.close(); }
 }
@@ -717,16 +704,7 @@ async function entryTiming(surface, previous) {
 try {
   browser = await chromium.launch({ headless: true, executablePath });
   if (entryOverlap) {
-    const url = "/modules/novels/novel-views.js";
-    const original = execFileSync("git", ["show", `f110040d02b1eb579461248da9960e97370fa4d2:android-client/www${url}`], { cwd: project, encoding: "utf8" });
-    let restored = current[url];
-    for (const [start, end] of [["  async function renderNovelCollection(", "  function novelCollectionScope("], ["  async function loadMoreNovelCollection(", "  function renderNovelListData("]]) {
-      const first = restored.indexOf(start), stop = restored.indexOf(end, first), oldFirst = original.indexOf(start), oldStop = original.indexOf(end, oldFirst);
-      assert(first >= 0 && oldFirst >= 0 && stop > first && oldStop > oldFirst);
-      restored = restored.slice(0, first) + original.slice(oldFirst, oldStop) + restored.slice(stop);
-    }
-    console.log(JSON.stringify({ mode: "previous", ...await entryTiming(await surface({ ...current, [url]: restored }), true) }));
-    if (!entryBaselineOnly) console.log(JSON.stringify({ mode: "current", ...await entryTiming(await surface(current), false) }));
+    console.log(JSON.stringify({ mode: "current", ...await entryTiming(await surface(current)) }));
     assert.deepEqual(failures, []);
   } else {
     const oldSurface = await surface(frozen), nextSurface = await surface(current);

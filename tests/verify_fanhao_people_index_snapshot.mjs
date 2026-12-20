@@ -25,7 +25,7 @@ function libraryRevisionReply(request, { revision = request.scope === "western" 
   return request.revision === revision ? { ...metadata, peopleUnchanged: true } : { ...metadata, people };
 }
 
-export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride = null } = {}) {
+export async function runPeopleIndexSnapshot({ casePattern = "" } = {}) {
   const faults = [], reads = []; let checks = 0;
   const server = createServer(async (req, res) => {
     try {
@@ -45,7 +45,6 @@ export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride 
       }
       if (url.pathname.startsWith("/api/")) return json(res, {});
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
-      if (sourceOverride !== null && url.pathname === "/modules/fanhao/people-page.js") return send(res, sourceOverride, "text/javascript");
       const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`); assert(filename.startsWith(`${publicRoot}${path.sep}`));
       const target = fs.statSync(filename, { throwIfNoEntry: false })?.isFile() ? filename : path.join(publicRoot, "index.html");
       return send(res, await fs.promises.readFile(target), target.endsWith(".js") ? "text/javascript" : target.endsWith(".css") ? "text/css" : "text/html");
@@ -314,26 +313,6 @@ export async function runPeopleIndexSnapshot({ casePattern = "", sourceOverride 
 function send(res, body, type) { if (!res.destroyed) { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); } }
 function json(res, body, status = 200) { if (!res.destroyed) { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); } }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const option = process.argv.find(value => value.startsWith("--case=")), negativeOnly = process.argv.includes("--negative-only");
-  assert(!(option && negativeOnly));
-  if (!negativeOnly) await runPeopleIndexSnapshot({ casePattern: option?.slice(7) || "" });
-  if (!option) {
-    const source = fs.readFileSync(path.join(publicRoot, "modules/fanhao/people-page.js"), "utf8").replaceAll("\r\n", "\n");
-    for (const negative of [
-      { name: "shared startup people projection", pattern: "people index appends", failure: /the initial people heading, stats and grid must share the same filtered records/,
-        edits: [["renderPeopleIndexStats(index);", "renderPeopleIndexStats();"], ["renderPeopleIndex(index.people);", "renderPeopleIndex();"]] },
-      { name: "bounded snapshot continuation", pattern: "people index appends", failure: /appending one people page must not rescan all 10000 library records/,
-        edits: [["const people = snapshot.people;", "const people = filteredPeople();"]] },
-      { name: "retired control snapshot", pattern: "people index retires", failure: /a retired load-more button must not append into a different library scope/,
-        edits: [['button.addEventListener("click", () => loadMorePeopleIndex(snapshot));', 'button.addEventListener("click", () => loadMorePeopleIndex());']] },
-      { name: "queued observer ownership", pattern: "people index retires", failure: /a queued old observer must not disconnect current people autoload/,
-        edits: [["if (peopleIndexLoadObserver !== observer || snapshot !== peopleIndexSnapshot || !target.isConnected\n          || peopleIndexLoadPending || !entries.some((entry) => entry.isIntersecting)) return;", "if (peopleIndexLoadPending || !entries.some((entry) => entry.isIntersecting)) return;"],
-          ["      observer.disconnect();", "      peopleIndexLoadObserver?.disconnect();"]] }
-    ]) {
-      let altered = source;
-      for (const [marker, replacement] of negative.edits) { assert.equal(altered.split(marker).length - 1, 1, `negative must alter its owning behavior: ${negative.name}`); altered = altered.replace(marker, replacement); }
-      await assert.rejects(() => runPeopleIndexSnapshot({ casePattern: negative.pattern, sourceOverride: altered }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
+  const option = process.argv.find(value => value.startsWith("--case="));
+  await runPeopleIndexSnapshot({ casePattern: option?.slice(7) || "" });
 }

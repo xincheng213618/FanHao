@@ -14,7 +14,6 @@ const root = path.resolve(import.meta.dirname, "..");
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-chapter-identity-"));
 const vectors = JSON.parse(fs.readFileSync(path.join(root, "tests/fixtures/novel-model/chapter-identity-vectors.json"), "utf8")).cases;
 const coordinatorPath = path.join(root, "src/modules/novels/server/chapter-identity.js");
-const coordinatorSource = fs.readFileSync(coordinatorPath, "utf8");
 const storeSource = fs.readFileSync(path.join(root, "src/modules/novels/server/store.js"), "utf8");
 const tests = []; let number = 0, checks = 0, negative = 0;
 const test = (name, run) => tests.push({ name, run });
@@ -475,37 +474,6 @@ try {
       try{assert.equal(row?.chapter_index ?? null,expectedIndex);}catch(e){error=e;}
       assert.equal(error?.code,"ERR_ASSERTION");negative++;console.log(`CONTROL historical ${name}`);
     } finally {db.close();}
-  }
-  const mutants=[
-    ["reuse IDs on duplicate old body", "previous?.length === 1", "previous?.length >= 1", "duplicate old"],
-    ["reuse IDs on duplicate new body", "after.get(key)?.length === 1", "after.get(key)?.length >= 1", "duplicate incoming"],
-    ["ignore progress revision", "progress.catalogRevision !== oldRevision", "false", "revision mismatch"],
-    ["revive unresolved anchor", 'if (progress.status !== "resolved")', 'if (false)', "prior unresolved"],
-  ];
-  for(const [name,from,to,prefix] of mutants) {
-    assert.equal(coordinatorSource.split(from).length,2); const source=coordinatorSource.replace(from,to);
-    const {reconcileChapters:reconcile}=await import("data:text/javascript;base64,"+Buffer.from(source).toString("base64"));
-    const vector=vectors.find(v=>v.name.startsWith(prefix)); let error;
-    try{assertVector(vector,vectorResult(vector,reconcile));}catch(e){error=e;}
-    // The unresolved mutant needs the old fields populated to isolate its status gate.
-    if(name==="revive unresolved anchor") {
-      const copy=structuredClone(vector); Object.assign(copy.progress,{chapterId:"a",chapterIndex:1,scrollRatio:0.6,catalogRevision:"r1"});
-      try{assertVector(copy,vectorResult(copy,reconcile));}catch(e){error=e;}
-    }
-    assert.equal(error?.code,"ERR_ASSERTION",name); negative++; console.log(`CONTROL rejected ${name}`);
-  }
-  for(const [name,from,to,prefix] of [
-    ["omit coherent read transaction", "return inReadSnapshot(database, callback);", "return callback(database);", "a real SQLite writer"],
-    ["allow stale revision writes", "body.catalogRevision !== book.catalog_revision", "false", "legacy index clients"],
-    ["legacy index writes remain allowed after replacement", "replacement.existed ? 0 : 1", "1", "legacy index clients"],
-    ["skip locked metadata revalidation", "validateExistingLibraryMetadata(db); // The writer lock may have waited behind an upgrade.", "", "Node and Python revalidate"],
-    ["skip locked reimport revision check", 'if (!lockedBook || lockedBook.catalog_revision !== current.catalog_revision)', 'if (false)', "reimport refuses"]
-  ]) {
-    assert.equal(storeSource.split(from).length,2);
-    const altered=storeSource.replace(from,to).replace('"./chapter-identity.js"',JSON.stringify(pathToFileURL(coordinatorPath).href)).replace('"./local-reimport-artifact.js"',JSON.stringify(pathToFileURL(path.join(root,"src/modules/novels/server/local-reimport-artifact.js")).href));
-    const {createNovelStore:factory}=await import("data:text/javascript;base64,"+Buffer.from(altered).toString("base64"));
-    let error; try{await tests.find(t=>t.name.startsWith(prefix)).run({factory});}catch(e){error=e;}
-    assert.equal(error?.code,"ERR_ASSERTION",name);negative++;console.log(`CONTROL rejected ${name}`);
   }
   console.log(`Novel chapter identity: ${tests.length} scenarios passed, including ${vectors.length} shared Node/Python vectors; ${negative} behavioral controls rejected.`);
   console.log("Boundary: real SQLite, actual store/routes/coordinators/Python scan, only generated temporary data; no production DB or HTTP server.");

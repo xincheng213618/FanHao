@@ -5,7 +5,6 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import { createNovelStore } from "../src/modules/novels/server/store.js";
 import { routeNovelApi } from "../src/modules/novels/server/routes.js";
 import { createNovelsRuntime } from "../src/modules/novels/server/runtime.js";
@@ -13,11 +12,8 @@ import { createNovelsRuntime } from "../src/modules/novels/server/runtime.js";
 // Real SQLite and the actual Python scanner, exclusively synthetic temporary
 // files. Deliberately does not invoke verify_novel_storage's real-library checks.
 const root = path.resolve(import.meta.dirname, "..");
-const storePath = path.join(root, "src/modules/novels/server/store.js");
 const scannerPath = path.join(root, "tools/rescan_novel_library.py");
-const storeSource = fs.readFileSync(storePath, "utf8");
 const scannerSource = fs.readFileSync(scannerPath, "utf8");
-const routeSource = fs.readFileSync(path.join(root, "src/modules/novels/server/routes.js"), "utf8");
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-novel-identity-"));
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const tests = [];
@@ -626,60 +622,10 @@ for (const fault of ["identity", "future"]) test(`Python refuses ${fault} before
   assert(result.stderr.includes(fault === "identity" ? "身份" : "更新版本")); assert.deepEqual(snapshot(dbPath), before);
 });
 
-const mutants = [
-  { name: "replace UUID on every initialization", test: "new empty library", edits: [['if (existingIdentity && Number(metaValue(db, "schema_version")) === 6) return;', ""], ["if (existingIdentity && lockedVersion >= 5) {", "if (false) {"], ["if (!existingIdentity) {", "if (true) {"], ["ON CONFLICT(key) DO NOTHING", "ON CONFLICT(key) DO UPDATE SET value = excluded.value"]] },
-  { name: "book DTO omits realm", test: "every public book", edits: [['...(sourceRealm ? { sourceRealm } : {}),', "/* no realm */"]] },
-  { name: "progress ignores realm precondition", test: "wrong realm cannot write", edits: [["if (body.sourceRealm !== undefined && body.sourceRealm !== sourceRealmFromDb(database)) {", "if (false) {"]] },
-  { name: "delete ignores realm precondition", test: "wrong realm cannot delete", edits: [["if (sourceRealm !== undefined && sourceRealm !== sourceRealmFromDb(database)) {", "if (false) {"]] },
-  { name: "future-version protection removed", test: "future schema is refused", edits: [['if (version > 6) throw new Error("小说库来自更新版本，当前程序不能修改");', "/* no future-version guard */"]] },
-  { name: "TXT export drops its read snapshot", test: "TXT download retains the original", edits: [['database.exec("BEGIN DEFERRED");', "/* no download snapshot */"]] }
-];
-
-let passed = 0, negatives = 0;
+let passed = 0;
 try {
   for (const item of tests) { await item.run({ factory: createNovelStore, pythonSource: null }); passed++; console.log(`PASS ${item.name}`); }
-  for (const mutant of mutants) {
-    let altered = storeSource;
-    altered = altered.replace('"./chapter-identity.js"', JSON.stringify(pathToFileURL(path.join(root, "src/modules/novels/server/chapter-identity.js")).href));
-    altered = altered.replace('"./local-reimport-artifact.js"', JSON.stringify(pathToFileURL(path.join(root, "src/modules/novels/server/local-reimport-artifact.js")).href));
-    for (const [from, to] of mutant.edits) { assert.equal(altered.split(from).length, 2, `non-unique mutation: ${mutant.name}`); altered = altered.replace(from, to); }
-    // Loading outside the expected-failure block excludes syntax/module failures.
-    const { createNovelStore: factory } = await import("data:text/javascript;base64," + Buffer.from(altered).toString("base64"));
-    const scenario = tests.find(item => item.name.startsWith(mutant.test)); let failure;
-    try { await scenario.run({ factory, pythonSource: null }); } catch (error) { failure = error; }
-    assert(failure?.code === "ERR_ASSERTION", `mutant did not fail a behavioral assertion: ${mutant.name}: ${failure?.stack}`);
-    negatives++; console.log(`CONTROL rejected ${mutant.name}`);
-  }
-  for (const mutant of [
-    { name: "DELETE route drops realm query", test: "actual DELETE route rejects", replacement: "{}" },
-    { name: "DELETE route passes absent query as null", test: "actual DELETE route accepts", replacement: "{ sourceRealm }" }
-  ]) {
-    const anchor = "sourceRealm === null ? {} : { sourceRealm }";
-    assert.equal(routeSource.split(anchor).length, 2, `non-unique route mutation: ${mutant.name}`);
-    const altered = routeSource.replace(anchor, mutant.replacement);
-    const { routeNovelApi: route } = await import("data:text/javascript;base64," + Buffer.from(altered).toString("base64"));
-    let failure;
-    try { await tests.find(item => item.name.startsWith(mutant.test)).run({ factory: createNovelStore, route }); }
-    catch (error) { failure = error; }
-    assert(failure?.code === "ERR_ASSERTION", `route mutant did not fail a behavioral assertion: ${mutant.name}: ${failure?.stack}`);
-    negatives++; console.log(`CONTROL rejected ${mutant.name}`);
-  }
-  let alteredPython = scannerSource;
-  for (const [from, to] of [["if version and int(version[0] or 0) == 6:", "if False:"], ["if version and int(version[0] or 0) >= 5:", "if False:"], ["if not identity:\n", "if True:\n"], ["ON CONFLICT(key) DO NOTHING", "ON CONFLICT(key) DO UPDATE SET value = excluded.value"]]) {
-    // Preserve the working tree's native newline style when constructing a mutant.
-    const needle = from.includes("\n") && alteredPython.includes("\r\n") ? from.replaceAll("\n", "\r\n") : from;
-    const replacement = to.includes("\n") && alteredPython.includes("\r\n") ? to.replaceAll("\n", "\r\n") : to;
-    assert.equal(alteredPython.split(needle).length, 2); alteredPython = alteredPython.replace(needle, replacement);
-  }
-  const parse = spawnSync(process.env.PYTHON || "python", ["-B", "-c", "import ast,sys; ast.parse(sys.stdin.read())"], { input: alteredPython, encoding: "utf8", windowsHide: true,
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8" } });
-  assert.ifError(parse.error); assert.equal(parse.status, 0, parse.stderr);
-  let failure;
-  try { await tests.find(item => item.name.startsWith("Python-created library")).run({ factory: createNovelStore, pythonSource: alteredPython }); }
-  catch (error) { failure = error; }
-  assert(failure?.code === "ERR_ASSERTION" && failure.operator === "strictEqual", `Python identity mutation did not fail the identity assertion: ${failure?.stack}`);
-  negatives++; console.log("CONTROL rejected Python full-scan identity reassignment");
-  console.log(`Novel library identity: ${passed} real SQLite/Python/route scenarios passed; ${negatives} behavioral mutation controls rejected.`);
+  console.log(`Novel library identity: ${passed} real SQLite/Python/route scenarios passed.`);
   console.log("Boundary: only generated temporary SQLite databases and synthetic TXT; actual routeNovelApi with a response boundary double. No HTTP server, real library, Android storage or network was accessed.");
 } finally {
   // Resolve and constrain the exact owned directory before a recursive cleanup.

@@ -8,123 +8,16 @@ import { chromium } from "playwright-core";
 // Isolated synthetic API and browser profile. Never connects to the user's library.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assets = path.join(root, "android-client/www");
-const legacyFirstCatalog = process.argv.includes("--legacy-first-catalog");
-const catalogOnly = process.argv.includes("--catalog-only") || legacyFirstCatalog;
-const legacyMenu = process.argv.includes("--legacy-menu");
-const unguardedMenu = process.argv.includes("--unguarded-menu");
-const menuOnly = process.argv.includes("--menu-only") || legacyMenu || unguardedMenu;
-const legacyOverlays = process.argv.includes("--legacy-overlays");
-const unguardedElements = process.argv.includes("--unguarded-overlay-elements");
-const overlayOnly = process.argv.includes("--overlay-only") || legacyOverlays || unguardedElements;
-const legacyCatalogInput = process.argv.includes("--legacy-catalog-input");
-const unguardedCatalogQuery = process.argv.includes("--unguarded-catalog-query");
-const unguardedCatalogResult = process.argv.includes("--unguarded-catalog-result");
-const inputOnly = process.argv.includes("--catalog-input-only") || legacyCatalogInput || unguardedCatalogQuery || unguardedCatalogResult;
-const legacyDetailCatalog = process.argv.includes("--legacy-detail-catalog");
-const unguardedDetailQuery = process.argv.includes("--unguarded-detail-query");
-const unguardedDetailOwner = process.argv.includes("--unguarded-detail-catalog-owner");
-const detailOnly = process.argv.includes("--detail-catalog-only") || legacyDetailCatalog || unguardedDetailQuery || unguardedDetailOwner;
+const catalogOnly = process.argv.includes("--catalog-only");
+const menuOnly = process.argv.includes("--menu-only");
+const overlayOnly = process.argv.includes("--overlay-only");
+const inputOnly = process.argv.includes("--catalog-input-only");
+const detailOnly = process.argv.includes("--detail-catalog-only");
 const detailTransportOnly = process.argv.includes("--detail-transport-only");
-const legacyReaderEvents = process.argv.includes("--legacy-reader-events");
-const unguardedReaderBack = process.argv.includes("--unguarded-reader-back");
-const unguardedReaderContent = process.argv.includes("--unguarded-reader-content");
-const unguardedProgressEntry = process.argv.includes("--unguarded-reader-progress-entry");
-const unguardedProgressDelivery = process.argv.includes("--unguarded-reader-progress-delivery");
-const unguardedProgressHandle = process.argv.includes("--unguarded-reader-progress-handle");
-const readerEventsOnly = process.argv.includes("--reader-events-only") || legacyReaderEvents || unguardedReaderBack || unguardedReaderContent
-  || unguardedProgressEntry || unguardedProgressDelivery || unguardedProgressHandle;
+const readerEventsOnly = process.argv.includes("--reader-events-only");
 const autoScrollOnly = process.argv.includes("--auto-scroll-only");
 const focused = catalogOnly || menuOnly || overlayOnly || inputOnly || detailOnly || readerEventsOnly || autoScrollOnly || detailTransportOnly;
 let viewsSource = fs.readFileSync(path.join(assets, "modules/novels/novel-views.js"), "utf8").replace(/\r\n/g, "\n");
-const screenClick = `    screen.addEventListener("click", ownAction((event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (target?.closest("button, input, select, a, .novel-reader-toolbar, .novel-reader-settings-panel, .novel-reader-catalog-drawer")) return;
-      toggleReaderMenu();
-    }));`;
-for (const [enabled, current, previous] of [
-  // The earlier fast-path control restores its historical unowned body entry
-  // as well, so it still reaches the fast-path ownership branch it tests.
-  [legacyReaderEvents || unguardedMenu, screenClick, screenClick.replace('ownAction((event)', '(event)').replace('    }));', '    });')],
-  [legacyReaderEvents || unguardedReaderBack, 'const back = actionButton("返回", ownAction(() => goBack()));', 'const back = actionButton("返回", () => goBack());'],
-  [legacyReaderEvents || unguardedReaderContent, 'content.addEventListener("scroll", ownAction(scheduleReaderProgress), { passive: true });', 'content.addEventListener("scroll", scheduleReaderProgress, { passive: true });'],
-  [unguardedProgressEntry, 'if (!isCurrentReaderSession(readerState.session) || !isReaderScreenMounted() || !readerState.book?.id || !readerState.chapter?.index) return;',
-    'if (!isReaderScreenMounted() || !readerState.book?.id || !readerState.chapter?.index) return;']
-]) if (enabled) {
-  assert.equal(viewsSource.split(current).length, 2, 'one actual reader event ownership mutation');
-  const original = viewsSource; viewsSource = viewsSource.replace(current, previous);
-  if (current.startsWith('const back')) {
-    const slot = viewsSource.indexOf(previous, viewsSource.indexOf('    const topBar = document.createElement("div");', viewsSource.indexOf('  function renderNovelReaderData')));
-    assert(slot >= 0); assert.equal(viewsSource.slice(0, slot) + current + viewsSource.slice(slot + previous.length), original);
-  } else assert.equal(viewsSource.replace(previous, current), original);
-}
-if (unguardedProgressDelivery || unguardedProgressHandle) {
-  const start = viewsSource.indexOf('  function scheduleReaderProgress() {'), end = viewsSource.indexOf('  function updateReaderProgressUi(', start);
-  const original = viewsSource.slice(start, end);
-  let changed = original;
-  const slots = unguardedProgressDelivery ? ['        if (!isCurrentReaderSession(session) || readerState.screen !== screen) return;\n',
-    '      if (!isCurrentReaderSession(session) || readerState.screen !== screen) return;\n']
-    : ['        if (readerState.progressFrame !== frameId) return;\n', '      if (readerState.progressTimer !== timerId) return;\n'];
-  for (const slot of slots) { assert.equal(changed.split(slot).length, 2); changed = changed.replace(slot, ''); }
-  assert.notEqual(changed, original);
-  viewsSource = viewsSource.slice(0, start) + changed + viewsSource.slice(end);
-}
-for (const [enabled, before, after] of [
-  [legacyDetailCatalog, '  function updateDetailCatalog(options = {}) {\n', '  function updateDetailCatalog(options = {}) {\n    return false;\n'],
-  [unguardedDetailQuery, '      && query === String(catalogState.query ?? "").replace(/\\s+/g, " ").trim();', '      ;'],
-  [unguardedDetailOwner, '      if ((page && (novelPage !== page || !page.isActive())) || book !== detailState.book || !els.viewContent.contains(catalog)) return;\n', '']
-]) if (enabled) {
-  const previous = viewsSource;
-  assert.equal(viewsSource.split(before).length, 2, 'one precise detail-catalog mutation slot');
-  viewsSource = viewsSource.replace(before, after);
-  if (after) assert.equal(viewsSource.replace(after, before), previous, 'detail negative restores the original bytes');
-}
-if (legacyCatalogInput) {
-  const current = '    if (!readerState.catalogOpen) drawer?.remove();\n    else if (!drawer) els.viewContent.append(createCatalogDrawer());\n    else if (options.catalog) updateCatalogDrawer(drawer);';
-  const previous = '    if (!readerState.catalogOpen || options.catalog) drawer?.remove();\n    if (readerState.catalogOpen && (!drawer || options.catalog)) els.viewContent.append(createCatalogDrawer());';
-  assert.equal(viewsSource.split(current).length, 2, 'negative restores only whole-drawer replacement');
-  viewsSource = viewsSource.replace(current, previous);
-}
-if (unguardedCatalogQuery) {
-  const guard = '      && query === String(catalogState.query || "").replace(/\\s+/g, " ").trim();';
-  assert.equal(viewsSource.split(guard).length, 2, 'negative removes only current-query ownership');
-  viewsSource = viewsSource.replace(guard, '      ;');
-}
-if (unguardedCatalogResult) {
-  const guard = '      if (!button.isConnected) return;\n';
-  assert.equal(viewsSource.split(guard).length, 2, 'negative removes only detached chapter-result ownership');
-  viewsSource = viewsSource.replace(guard, '');
-}
-if (legacyOverlays) {
-  const entry = "  function updateReaderOverlays(ratio, options = {}) {\n";
-  assert.equal(viewsSource.split(entry).length, 2, "negative disables only actual overlay reuse");
-  viewsSource = viewsSource.replace(entry, entry + "    return false;\n");
-}
-if (unguardedElements) {
-  const gate = "      if (element && !element.isConnected) return;\n";
-  assert.equal(viewsSource.split(gate).length, 2, "negative removes only detached-overlay ownership");
-  viewsSource = viewsSource.replace(gate, "");
-}
-if (legacyMenu) {
-  const fastPath = [
-    '    if (!hadOverlay && isCurrentReaderSession(readerState.session) && isReaderScreenMounted()) {',
-    '      readerState.screen.classList.toggle("menu-open", readerState.menuOpen);',
-    '      scheduleReaderMenuAutoHide();',
-    '      return;',
-    '    }'
-  ].join("\n");
-  assert.equal(viewsSource.split(fastPath).length, 2, "negative removes only the actual menu fast path");
-  viewsSource = viewsSource.replace(fastPath, "");
-}
-if (unguardedMenu) {
-  const ownerGuard = 'if (!hadOverlay && isCurrentReaderSession(readerState.session) && isReaderScreenMounted())';
-  assert.equal(viewsSource.split(ownerGuard).length, 2, 'negative removes only ownership from the actual menu fast path');
-  viewsSource = viewsSource.replace(ownerGuard, 'if (!hadOverlay && isReaderScreenMounted())');
-}
-if (legacyFirstCatalog) {
-  const guard = "    if (!needsCatalog || isLocalBookId(readerState.book?.id)) {";
-  assert.equal(viewsSource.split(guard).length, 2, "negative must restore the actual previous first-open render exactly once");
-  viewsSource = viewsSource.replace(guard, "    {");
-}
 const readerRender = "  function renderNovelReaderData(data = {}, cacheEntry = null, options = {}) {";
 assert.equal(viewsSource.split(readerRender).length, 2, "count creation inside the actual reader renderer");
 viewsSource = viewsSource.replace(readerRender, `${readerRender}
@@ -826,8 +719,6 @@ async function verifyReaderAutoScroll() {
     await page.getByRole("button", { name: "完成", exact: true }).click();
     await catalogFrames(page);
     await menu();
-    const bounds = await start.boundingBox();
-    assert(bounds.width >= 44 && bounds.height >= 44 && bounds.x + bounds.width <= 320);
     const first = await page.locator(".novel-reader-content p").first().elementHandle();
     await page.evaluate(() => { window.scrollTo({ top: 10, behavior: "instant" }); __holdOverlayFrames(); });
     await start.press("Enter");

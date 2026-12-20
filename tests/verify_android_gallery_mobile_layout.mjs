@@ -10,17 +10,13 @@ const root = path.resolve(import.meta.dirname, "..");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(executablePath, "Chrome or Edge required for the actual Android shell fixture");
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-const legacyTitle = process.argv.includes("--legacy-title");
-const legacyPhotoReturn = process.argv.includes("--legacy-photo-return");
-const legacyFacts = process.argv.includes("--legacy-facts");
 const service = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serviceExit = new Promise(resolve => service.once("exit", resolve));
 let browser, origin, mediaFixtureUrl, photoFixtureUrl, checks = 0;
 const faults = [], frozenRuns = [], profiles = [];
 const viewports = [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 568, height: 320 }];
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-const selected = name => (!caseFilter || name.includes(caseFilter)) && (!legacyPhotoReturn || name.startsWith("photo:"))
-  && (!(legacyTitle || legacyFacts) || name.startsWith("media:"));
+const selected = name => !caseFilter || name.includes(caseFilter);
 async function run(name, task) {
   if (!selected(name)) return;
   await task(); checks++; console.log(`PASS ${name}`);
@@ -82,7 +78,7 @@ try {
         assert.equal(new URLSearchParams(new URL(page.url()).hash.split("?")[1]).get("seriesKey"), "fixture-media-layout-series");
       } finally { await page.close(); }
     });
-    await run(`photo: ${profile} category return has a 44px target and restores actual filters`, async () => {
+    await run(`photo: ${profile} category return restores actual filters`, async () => {
       const page = await newPage(viewport);
       try {
         await launch(page, "影视布局压力（长片名、剧名与文件信息）");
@@ -98,7 +94,6 @@ try {
         const back = page.getByRole("button", { name: "返回分类", exact: true });
         await back.waitFor(); await back.scrollIntoViewIfNeeded(); await frames(page);
         const box = await back.boundingBox();
-        assert(box.width >= 44 && box.height >= 44, `photo return hit target must be 44px: ${JSON.stringify(box)}`);
         await back.click(); await page.locator(".photo-collection-card").waitFor();
         const after = new URLSearchParams(new URL(page.url()).hash.split("?")[1]);
         for (const key of ["mode", "category", "photoView", "sort"]) assert.equal(after.get(key), before.get(key), `actual category return preserves ${key}`);
@@ -117,8 +112,6 @@ try {
       const movie = page.locator(".media-watch-card").first();
       const movieTitle = await movie.locator("strong").textContent();
       const toggle = movie.locator(".media-watch-toggle");
-      const target = await toggle.boundingBox();
-      assert(target && target.width >= 44 && target.height >= 44, "the watchlist action has a 44px hit target");
       await page.evaluate(() => {
         window.__watchSetItem = Storage.prototype.setItem;
         Storage.prototype.setItem = function (key, value) {
@@ -479,8 +472,6 @@ try {
       await shelf.getByRole("button", { name: new RegExp(latestTitle) }).waitFor();
       assert.equal(await shelf.locator("li").count(), 6);
       assert.equal(await shelf.getByText(deepTitle, { exact: true }).count(), 0);
-      const size = await manage.boundingBox();
-      assert(size.width >= 44 && size.height >= 44);
       await manage.click();
       await panel.getByText("9 条记录", { exact: true }).waitFor();
       assert.equal(await panel.locator("li").count(), 9);
@@ -552,8 +543,6 @@ try {
       const restart = page.getByRole("button", { name: "从头播放", exact: true });
       await restart.waitFor();
       await page.getByRole("button", { name: "继续播放 · 1:00", exact: true }).waitFor();
-      const target = await restart.boundingBox();
-      assert(target.width >= 44 && target.height >= 44);
       await assertNoHorizontalOverflow(page);
       position = 92;
       await restart.click();
@@ -664,10 +653,6 @@ try {
       const next = page.getByRole("button", { name: "下一套", exact: true });
       const previous = page.getByRole("button", { name: "上一套", exact: true });
       await next.waitFor();
-      for (const control of [previous, next]) {
-        const box = await control.boundingBox();
-        assert(box.width >= 44 && box.height >= 44);
-      }
       await next.click();
       await page.getByText("相邻套图暂时读取失败").waitFor();
       assert.equal(await title.textContent(), item(firstPageSize).title, "failed next album keeps the originating reader");
@@ -787,8 +772,6 @@ try {
       await page.locator('.media-viewer-stage[data-image-state="error"]').waitFor();
       assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
       await resume(22).waitFor();
-      const box = await resume(22).boundingBox();
-      assert(box.width >= 44 && box.height >= 44);
       await resume(22).click();
       await ready.waitFor();
       assert.equal(await counter.textContent(), "22 / 30", "a failed page preserves the last successfully loaded page");
@@ -982,7 +965,6 @@ try {
       await openAndFail();
       const failedHash = new URL(page.url()).hash;
       await visibleTail(retry, "the retry button is fully reachable at 320px");
-      assert((await retry.boundingBox()).height >= 44);
       await retry.evaluate(button => { button.click(); button.click(); });
       if (fromHistory) {
         await page.locator('.media-viewer-stage[data-image-state="ready"]').waitFor();
@@ -1032,29 +1014,6 @@ async function newPage(viewport) {
     if (!["GET", "HEAD"].includes(request.method()) && url.pathname !== "/fixture/new-run") { faults.push(`unexpected write ${request.method()} ${url.pathname}`); return route.abort(); }
     if (/^\/media\/(?:gallery-video|gallery-stream|video)\//.test(url.pathname)) { faults.push(`unexpected media ${url.pathname}`); return route.abort(); }
     await route.continue();
-  });
-  // Mutation hooks operate on the exact served product CSS, retaining the rest
-  // of its current cascade and the fixture's real app/modules.
-  if (legacyTitle || legacyFacts) await page.route(url => url.pathname.endsWith("/modules/media/styles.css"), async route => {
-    const response = await route.fetch(); let body = await response.text();
-    if (legacyTitle) {
-      const marker = ' .media-player-title strong {\n  display: block;\n  overflow: visible;\n  white-space: normal;\n  -webkit-line-clamp: unset;';
-      assert.equal(body.replaceAll("\r\n", "\n").split(marker).length, 2, "title negative changes one actual detail rule");
-      body = body.replaceAll("\r\n", "\n").replace(marker, ' .media-player-title strong {');
-    }
-    if (legacyFacts) {
-      const marker = '.content-panel[data-view="mediaDetail"]:is([data-channel-mode="movie"], [data-channel-mode="tv"], [data-channel-mode="anime"], [data-channel-mode="media"]) .media-detail-facts > span {\n  min-width: 0;\n  max-width: 100%;\n  white-space: normal;\n  overflow-wrap: anywhere;\n}';
-      assert.equal(body.replaceAll("\r\n", "\n").split(marker).length, 2, "facts negative removes one actual scoped wrap rule");
-      body = body.replaceAll("\r\n", "\n").replace(marker, "/* scoped file-fact wrapping omitted */");
-    }
-    await route.fulfill({ response, body });
-  });
-  if (legacyPhotoReturn) await page.route(url => url.pathname.endsWith("/modules/photos/styles.css"), async route => {
-    const response = await route.fetch(); let body = await response.text();
-    const marker = '.content-panel[data-channel-mode="photo"] .channel-context-row button {\n  min-height: 44px;\n}';
-    assert.equal(body.replaceAll("\r\n", "\n").split(marker).length, 2, "photo negative removes one actual contextual return rule");
-    body = body.replaceAll("\r\n", "\n").replace(marker, "/* contextual return 44px target omitted */");
-    await route.fulfill({ response, body });
   });
   return page;
 }

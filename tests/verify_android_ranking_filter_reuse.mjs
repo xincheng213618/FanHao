@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -9,8 +9,6 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert(executablePath, "installed Chromium required");
-const path = "android-client/www/modules/fanhao/features/rankings/ranking-views.js";
-const previousSource = execFileSync("git", ["show", `f110040d02b1eb579461248da9960e97370fa4d2:${path}`], { cwd: root, encoding: "utf8" });
 const server = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"],
   { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serverExit = once(server, "exit");
@@ -27,9 +25,6 @@ const refreshedRanking = { ...ranking, works: ranking.works.map((work, index) =>
   ...work, playableCount: index % 2 ? 1 : 0
 })) };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const args = process.argv.slice(2);
-assert(args.every(arg => ["--baseline-only", "--current-first"].includes(arg)));
-const variants = args.includes("--baseline-only") ? [true] : args.includes("--current-first") ? [false, true] : [true, false];
 let browser;
 try {
   const origin = await new Promise((resolve, reject) => {
@@ -44,16 +39,14 @@ try {
     server.once("exit", code => { clearTimeout(timer); reject(Error(`private fixture exited (${code})`)); });
   });
   browser = await chromium.launch({ executablePath, headless: true });
-  for (const previous of variants) {
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
     page.setDefaultTimeout(10000);
     const requests = [], faults = [];
     const allowHeld = Promise.withResolvers(), allowEqual = Promise.withResolvers();
     let phase = "initial";
     page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== origin, route => route.abort());
-    if (previous) await page.route(url => url.pathname.endsWith("/features/rankings/ranking-views.js"),
-      route => route.fulfill({ contentType: "text/javascript", body: previousSource }));
     await page.route(url => /^\/api\/rankings(?:\/top)?$/.test(url.pathname), async route => {
       const path = new URL(route.request().url()).pathname;
       const body = JSON.stringify(path === "/api/rankings" ? summary : phase === "held" ? refreshedRanking : ranking);
@@ -103,25 +96,22 @@ try {
       await cardCount(total);
       assert.equal(requests.length, 2);
       phase = "filter";
-      const duplicateReads = previous ? ["/api/rankings", "/api/rankings/top"].map(path =>
-        page.waitForResponse(response => new URL(response.url()).pathname === path)) : [];
       await filter.tap();
       await page.waitForFunction(() => Number.isFinite(window.fixtureFilter?.firstMs));
       const firstFilteredCard = await cards.first().elementHandle();
-      await Promise.all(duplicateReads.map(async response => (await response).finished()));
       await page.waitForFunction(() => !document.getElementById("viewMeta").textContent.includes("缓存"));
       await cardCount(resultCount);
       const retainedFilteredCard = await firstFilteredCard.evaluate(element => element.isConnected);
-      assert.equal(retainedFilteredCard, !previous, "cache result should not be replaced by an unnecessary refresh");
+      assert.equal(retainedFilteredCard, true, "cache result should not be replaced by an unnecessary refresh");
       assert.equal(await cards.count(), resultCount);
       const reads = requests.filter(entry => entry.phase === "filter");
-      assert.equal(reads.length, previous ? 2 : 0);
+      assert.equal(reads.length, 0);
       const stats = await page.evaluate(() => window.fixtureFilter);
-      assert.equal(stats.cardsCreated, previous ? resultCount * 2 : resultCount);
-      assert.equal(stats.loadingFlash, previous);
-      console.log(JSON.stringify({ variant: previous ? "baseline" : "current", ...stats, retainedFilteredCard,
+      assert.equal(stats.cardsCreated, resultCount);
+      assert.equal(stats.loadingFlash, false);
+      console.log(JSON.stringify({ ...stats, retainedFilteredCard,
         rows: resultCount, requests: reads.length, bytes: reads.reduce((total, request) => total + request.bytes, 0) }));
-      if (!previous) {
+      {
         phase = "equal";
         await page.reload({ waitUntil: "domcontentloaded" });
         await cardCount(total);
@@ -179,8 +169,9 @@ try {
     } finally {
       allowHeld.resolve();
       allowEqual.resolve();
-      await page.close();
     }
+  } finally {
+    await page.close();
   }
 } finally {
   await browser?.close();

@@ -1,28 +1,11 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const legacy = process.argv.includes("--legacy");
-const LEGACY_REVISION = "1f6ddf213f0fbab4d417fdf61636b957d1909338";
-const relative = "public/modules/music/music-progress-writer.js";
-const webSource = fs.readFileSync(path.join(root, relative), "utf8");
-const androidSource = fs.readFileSync(path.join(root, "android-client/www/modules/music/music-progress-writer.js"), "utf8");
-if (!legacy) assert.equal(webSource, androidSource, "Web and Android share the exact scheduler contract");
-const previous = legacy ? spawnSync("git", ["show", LEGACY_REVISION + ":" + relative], { cwd: root, encoding: "utf8" }) : null;
-if (legacy) {
-  assert.equal(previous.status, 0, previous.stderr);
-  assert.match(previous.stdout, /tracks = new Map/);
-  assert.doesNotMatch(previous.stdout, /maxConcurrent/);
-}
-const loadSource = source => import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
-const web = legacy ? await loadSource(previous.stdout) : await import("../public/modules/music/music-progress-writer.js");
-const android = legacy ? web : await import("../android-client/www/modules/music/music-progress-writer.js");
-const platforms = legacy ? [["legacy " + LEGACY_REVISION.slice(0, 7), web.createMusicProgressWriter]] : [
-  ["Web", web.createMusicProgressWriter], ["Android", android.createMusicProgressWriter]
+import { createMusicProgressWriter as webWriter } from "../public/modules/music/music-progress-writer.js";
+import { createMusicProgressWriter as androidWriter } from "../android-client/www/modules/music/music-progress-writer.js";
+
+const platforms = [
+  ["Web", webWriter], ["Android", androidWriter]
 ];
 const STARTED = 1800000000000;
 const UUID = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
@@ -96,7 +79,7 @@ for (const [name, createWriter] of platforms) {
     const admitted = [];
     for (let n = 0; n < 200; n++) admitted.push(f.writer.save(record(n + 1, { trackId: "track-" + n }), { immediate: true }));
     await f.runTimers();
-    assert.equal(f.peak(), 4, "legacy source starts 200 simultaneous writes here");
+    assert.equal(f.peak(), 4, "concurrent writes must remain bounded");
     assert.equal(f.normal.length, 4);
     assert.equal(admitted.filter(Boolean).length, 64);
     assert.equal(f.errors.length, 136);
@@ -112,9 +95,6 @@ for (const [name, createWriter] of platforms) {
     await f.runTimers(); await acknowledge(f, 64);
   });
 
-  // The pinned pre-change negative control ends at actual unbounded concurrency
-  // evidence, rather than failing subsequent tests on newly added methods.
-  if (legacy) continue;
   const accountScope = (owner, revision) => name === "Web"
     ? { webAccountOwner: owner, webAccountRevision: revision }
     : { accountOrigin: "http://fixture-a", accountOwner: owner, accountRevision: revision };

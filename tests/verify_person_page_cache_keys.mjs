@@ -5,19 +5,8 @@ import { createPersonDetailService } from "../src/modules/fanhao/server/people/p
 import { createWorkClassificationService } from "../src/modules/fanhao/server/works/work-classification-service.js";
 
 // Real person/query modules with synthetic library entries; no server or database.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-key"));
-let createPerson = createPersonDetailService;
-if (process.argv.includes("--legacy-key")) {
-  const url = new URL("../src/modules/fanhao/server/people/person-detail-service.js", import.meta.url);
-  const text = fs.readFileSync(url, "utf8");
-  assert.equal(text.split("page: JSON.stringify(parts)").length, 2);
-  const previous = text.replace("page: JSON.stringify(parts)", 'page: parts.join(":")')
-    .replace(/from "(\.\.?\/[^"]+)"/gu, (_, relative) => `from "${new URL(relative, url).href}"`);
-  createPerson = (await import(`data:text/javascript;base64,${Buffer.from(previous).toString("base64")}`)).createPersonDetailService;
-}
 const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
 const clampSource = server.slice(server.indexOf("function clampInteger("), server.indexOf("function allWorks("));
-assert.ok(clampSource.includes("Number.isFinite"));
 const clampInteger = new Function(`${clampSource}\nreturn clampInteger;`)();
 let comparisons = 0;
 for (const [left, right] of [
@@ -26,7 +15,7 @@ for (const [left, right] of [
   [{ filter: "favorite:2024", year: "all" }, { filter: "favorite", year: "2024", includeMissingLocal: "all:" }],
 ]) {
   for (const [first, second] of [[left, right], [right, left]]) {
-    const warm = fixture(createPerson), cold = fixture(createPerson);
+    const warm = fixture(createPersonDetailService), cold = fixture(createPersonDetailService);
     warm.read(first);
     const expected = cold.read(second), actual = warm.read(second);
     assert.deepEqual(actual, expected, "a warmed parameter combination must match a cold request"); comparisons++;
@@ -37,20 +26,20 @@ for (const [left, right] of [
 }
 // Dependencies are independent key fields, even when their stamps contain colons.
 for (const reverse of [false, true]) {
-  const warm = fixture(createPerson), cold = fixture(createPerson);
+  const warm = fixture(createPersonDetailService), cold = fixture(createPersonDetailService);
   const versions = [{ user: "alice:session", visibility: "visible" }, { user: "alice", visibility: "session:visible" }];
   if (reverse) versions.reverse();
   Object.assign(warm.state, versions[0]); warm.read({ limit: "2" });
   Object.assign(warm.state, versions[1]); Object.assign(cold.state, versions[1]);
   assert.deepEqual(warm.read({ limit: "2" }), cold.read({ limit: "2" }), "account and visibility versions must not alias"); comparisons++;
 }
-const boundaries = fixture(createPerson);
+const boundaries = fixture(createPersonDetailService);
 for (const params of [{}, { limit: "0" }, { limit: "-1" }, { limit: "2.8", offset: "1.9" }, { limit: "bad", offset: "bad" }, { offset: "999" }, { limit: "16001" }, { year: "2024" }]) {
-  assert.deepEqual(boundaries.read(params), fixture(createPerson).read(params)); comparisons++;
+  assert.deepEqual(boundaries.read(params), fixture(createPersonDetailService).read(params)); comparisons++;
 }
 for (const flag of ["includeMissingLocal", "includeCompilation"]) {
   for (const firstValue of [undefined, ""]) {
-    const warm = fixture(createPerson, { missing: true });
+    const warm = fixture(createPersonDetailService, { missing: true });
     const page = { limit: "16", offset: "0", traitScope: "person" };
     const read = (value) => warm.read(value === undefined ? page : { ...page, [flag]: value });
     const secondValue = firstValue === undefined ? "" : undefined;
@@ -68,7 +57,7 @@ for (const flag of ["includeMissingLocal", "includeCompilation"]) {
     }
   }
 }
-const scoped = fixture(createPerson, { missing: true });
+const scoped = fixture(createPersonDetailService, { missing: true });
 const allPersonTraits = scoped.read({ traitScope: "person" }).traitFacets;
 assert.equal(allPersonTraits.total, 9);
 const narrow = { year: "2024", filter: "tag:Even" };

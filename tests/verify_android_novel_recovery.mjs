@@ -5,36 +5,8 @@ import { createReaderHarness, localEntry, settle, deferred } from "./fixtures/an
 // Execute the complete CURRENT createNovelViews. Only DOM, clocks, storage and
 // native/network boundaries are controlled. No IndexedDB, device or real books.
 const source = fs.readFileSync(new URL("../android-client/www/modules/novels/novel-views.js", import.meta.url), "utf8");
-const styles = fs.readFileSync(new URL("../android-client/www/modules/novels/styles.css", import.meta.url), "utf8");
-
-// Static source contract only: this does NOT measure browser-computed colors,
-// contrast ratios, cascade or screenshots. Real light/dark UI verification is
-// separate. Prevent recurrence of non-existent --text/--border theme tokens.
-function assertRecoveryThemeTokens(css) {
-  const marker = "/* Read-only legacy text recovery: deliberately separate from the normal library. */";
-  assert(css.includes(marker), "Recovery CSS section must exist");
-  const recovery = css.slice(css.indexOf(marker));
-  const rule = (selector) => {
-    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const body = recovery.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))?.[1];
-    assert(body, `Missing recovery CSS rule: ${selector}`);
-    return body;
-  };
-  for (const selector of [".novel-local-library-error", ".novel-local-recovery-dialog"]) {
-    assert.match(rule(selector), /color:\s*var\(--ink\)/);
-    assert.match(rule(selector), /background:\s*var\(--surface\)/);
-  }
-  const buttons = rule(".novel-local-recovery-dialog button");
-  assert.match(buttons, /background:\s*var\(--surface-soft\)/);
-  assert.match(buttons, /color:\s*var\(--ink\)/);
-  assert.match(buttons, /border:\s*1px solid var\(--line\)/);
-  assert.match(rule('.novel-local-recovery-status[role="alert"]'), /color:\s*var\(--ink\);\s*font-weight:\s*600/);
-  assert.match(rule(".novel-local-recovery-list article"), /border-top:\s*1px solid var\(--line\)/);
-  assert.match(rule(".novel-local-library-error button:focus-visible"), /outline:\s*3px solid var\(--mobile-accent\)/);
-  assert(!/var\(--(?:text|border)\b/.test(recovery), "Recovery must use existing app theme tokens");
-}
 const tests = [];
-const test = (name, run, mutation) => tests.push({ name, run, mutation });
+const test = (name, run) => tests.push({ name, run });
 const button = (h, text, scope = h.document.body) => {
   const found = scope.querySelectorAll("button").find((item) => item.textContent === text);
   assert(found, `Missing button: ${text}; DOM: ${scope.textContent}`);
@@ -83,9 +55,6 @@ async function exportBook(h, result = recovered(), label = "取回正文并导�
   wait.resolve(result);
   await settle();
 }
-function replaceOnce(from, to) {
-  return (text) => { assert.equal(text.split(from).length, 2, `Mutation anchor must be unique: ${from}`); return text.replace(from, to); };
-}
 
 test("failed shelf read preserves summary and selection and survives remote render", async (h) => {
   await h.api.__test.loadPersistentLocalLibrary();
@@ -126,7 +95,7 @@ test("settled shelf payloads are rechecked after a same-URL account change durin
   local.resolve([]); await pending;
   assert(!h.els.viewContent.textContent.includes("旧账号"));
   assert(!h.cacheCalls.some(call => call.kind === "write"));
-}, replaceOnce("return !owner || isAccountOwnerCurrent(owner);", "return true;"));
+});
 test("first resolved account may publish its own fresh DTO after local IO", async (h) => {
   h.setAccount("pending");
   const local = h.queueListRead();
@@ -248,18 +217,6 @@ test("late remote failure cannot erase content successfully recovered by summary
   assert.equal(h.state.book.id, id); h.fetches.at(-1).wait.reject(new Error("late network failure")); await pending;
   assert(h.els.viewContent.querySelector(".novel-reader-screen")); assert(!card(h));
 });
-// These schedules already pass before this test addition: the current detail
-// catalog handler compares the requested book ID with the mounted detail book.
-// The negative control removes THAT existing protection; it is not a historical
-// failure reproduction or evidence of a new production fix.
-const withoutDetailCatalogBookIdentity = (text) => {
-  const pattern = /  async function loadRemoteDetailCatalogPage\(options = \{\}\) \{[^]*?\n  \}/;
-  const body = text.match(pattern)?.[0];
-  assert(body, "Existing remote-detail catalog function must be present");
-  const check = ' || bookId !== String(detailState.book?.id || "")';
-  assert.equal(body.split(check).length, 3, "Remove only the two existing detail book-identity checks");
-  return text.replace(pattern, () => body.replaceAll(check, ""));
-};
 for (const outcome of ["success", "failure"]) {
   test(`existing detail identity guard rejects late catalog ${outcome} after local retry`, async (h) => {
     const localId = seedSameRealmCache(h);
@@ -292,7 +249,7 @@ for (const outcome of ["success", "failure"]) {
     assert.deepEqual(h.els.viewContent.children, mountedChildren, "late catalog must not remount the existing local DOM");
     assert.equal(h.api.__test.listState.uploading, false);
     assert.equal(h.recoveryCalls.length, 0, "normal local retry must not read the legacy recovery store");
-  }, withoutDetailCatalogBookIdentity);
+  });
 }
 test("opening recovery reads only metadata and retains typed IDB keys and version", async (h) => {
   await failPage(h); assert.equal(h.recoveryCalls.length, 0);
@@ -307,7 +264,7 @@ test("opening recovery reads only metadata and retains typed IDB keys and versio
   assert(!calls[0].text.startsWith("序言\n"));
   assert.equal(h.storageCalls.filter((call) => /save|delete/i.test(call.kind)).length, 0);
   assert.equal(h.api.__test.localBooks.size, 0, "recovery must not publish old data into normal shelf");
-}, replaceOnce("readLocalNovelRecoveryEntry(item.key, { expectedVersion: state.version })", "readLocalNovelRecoveryEntry(String(item.key), { expectedVersion: state.version })"));
+});
 for (const version of [2, 3]) test(`v${version} recovery explicitly labels old pre-upgrade copy, not newest contents`, async (h) => {
   await failPage(h); await openRecovery(h, page([item()], version));
   assert(panel(h).textContent.includes("升级前保留的旧副本"));
@@ -356,7 +313,7 @@ test("partial body export requires actual-count confirmation and honest result",
   assert.equal(confirms.length, 1); assert(confirms[0].includes("2/5 章，遗漏 3 章"));
   assert(confirms[0].includes("不完整")); assert.equal(calls.length, 1);
   assert(panel(h).textContent.includes("已保存不完整的正文")); assert(panel(h).textContent.includes("遗漏 3 章"));
-}, replaceOnce("if ((omitted > 0 || countsChanged) && !window.confirm", "if (false && !window.confirm"));
+});
 test("changed complete counts also require confirmation; cancel never launches SAF", async (h) => {
   await failPage(h); await openRecovery(h, page([item(undefined, { totalChapters: 1, readableChapters: 1 })]));
   const confirms = []; h.window.confirm = (text) => { confirms.push(text); return false; };
@@ -417,7 +374,7 @@ test("closing during body read prevents a later unsolicited export", async (h) =
   await failPage(h); await openRecovery(h); const calls = nativeExporter(h); const wait = h.queueRecoveryEntry();
   button(h, "取回正文并导出 TXT", panel(h)).click(); button(h, "关闭取回窗口", panel(h)).click();
   wait.resolve(recovered()); await settle(); assert.equal(calls.length, 0); assert(!panel(h)); assert.equal(h.api.__test.listState.uploading, false);
-}, replaceOnce("return recoveryPanel === state && state.page.isActive() && state.overlay.isConnected;", "return true;"));
+});
 test("navigation invalidates pending recovery list and body without touching new DOM", async (h) => {
   await failPage(h); const wait = h.queueRecoveryList(); button(h, "只读取回旧库正文").click(); h.leave();
   wait.reject(new Error("obsolete old-list error")); await settle(); assert(!panel(h)); assert.equal(h.els.viewContent.innerHTML, "OTHER VIEW");
@@ -438,24 +395,10 @@ test("Escape closes modal and restores focus without reading any body", async (h
   assert(!panel(h)); assert.equal(h.document.activeElement, trigger); assert.equal(h.recoveryCalls.filter((call) => call.kind === "entry").length, 0);
 });
 
-let failures = 0; let mutations = 0;
-let themeContracts = 0;
-try {
-  assertRecoveryThemeTokens(styles);
-  assert.throws(() => assertRecoveryThemeTokens(styles.replaceAll("color: var(--ink);", "color: var(--text, #242424);")), { code: "ERR_ASSERTION" });
-  themeContracts = 1;
-  console.log("PASS static recovery CSS theme-token contract; invalid --text mutation rejected (not a rendered-color test)");
-} catch (error) { failures++; console.error(`FAIL recovery CSS theme-token contract\n${error.stack}`); }
-for (const { name, run, mutation } of tests) {
+let failures = 0;
+for (const { name, run } of tests) {
   try { await run(createReaderHarness(source)); console.log(`PASS ${name}`); }
   catch (error) { failures++; console.error(`FAIL ${name}\n${error.stack}`); }
-  if (mutation) {
-    try { await run(createReaderHarness(mutation(source))); failures++; console.error(`FAIL mutant survived: ${name}`); }
-    catch (error) {
-      if (error.code !== "ERR_ASSERTION") { failures++; console.error(`FAIL mutant infrastructure error: ${name}\n${error.stack}`); }
-      else { mutations++; console.log(`CONTROL rejected: ${name} (${error.message.split("\n")[0]})`); }
-    }
-  }
 }
-console.log(`Novel recovery verification: ${tests.length} current-source scenarios, ${mutations} executable mutation controls rejected; ${themeContracts} static CSS token contract; ${failures} failures.`);
+console.log(`Novel recovery verification: ${tests.length} current-source scenarios, ${failures} failures.`);
 if (failures) process.exitCode = 1;

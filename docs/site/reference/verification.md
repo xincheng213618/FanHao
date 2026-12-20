@@ -4,326 +4,16 @@ description: 按变更范围选择真实 package 脚本，明确依赖、临时�
 status: maintained
 verified_at: 2026-11-05
 sources:
-  - tools/rescan_novel_library.py
-  - tests/verify_novel_author_index.mjs
-  - tests/verify_novel_author_index_migration.mjs
-  - tests/verify_android_novel_list_rendering.mjs
-  - tests/verify_manga_cold_entry.mjs
-  - tests/verify_manga_detail_first_images.mjs
-  - lib/info-metadata.js
-  - tests/verify_work_facet_tags.mjs
-  - android-client/www/app.js
-  - android-client/www/platform/content-index/channel-views.js
-  - tests/verify_android_channel_paging_mount.mjs
-  - android-client/www/modules/fanhao/work-views.js
-  - android-client/www/modules/fanhao/features/works/cards.js
-  - android-client/www/modules/fanhao/android-module.js
-  - android-client/www/js/auto-load.js
-  - tests/verify_android_work_list_rendering.mjs
-  - src/modules/fanhao/server/works/work-info-service.js
-  - src/modules/fanhao/server/works/presenter-service.js
-  - src/modules/fanhao/server/works/work-detail-service.js
-  - tests/verify_work_detail_facet_read.mjs
-  - src/modules/fanhao/server/collections/account-user-state-service.js
-  - tests/verify_account_state_revision_read.mjs
-  - src/modules/fanhao/server/user-state/collection-query-service.js
-  - tests/verify_collection_query_reuse.mjs
-  - src/modules/fanhao/server/playback/playback-progress-service.js
-  - tests/verify_collection_history_window.mjs
-  - public/index.html
-  - tests/verify_web_bootstrap_recovery.mjs
-  - public/modules/photos/manga-page.js
-  - public/modules/photos/manga.css
-  - tests/verify_manga_directory_search.mjs
-  - tests/verify_manga_library_cards.mjs
-  - tests/verify_manga_library_covers.mjs
-  - tests/verify_manga_fit_position.mjs
-  - public/admin.js
-  - public/modules/system/settings-controller.js
-  - public/modules/system/admin.css
-  - tests/verify_web_settings_drafts.mjs
-  - tests/verify_module_settings.mjs
-  - tests/verify_system_control.mjs
-  - android-client/www/modules/novels/mobile-refinements.css
-  - tests/serve_android_gallery_navigation_fixture.mjs
-  - android-client/www/modules/novels/android-module.js
-  - android-client/www/modules/novels/novel-views.js
-  - tests/verify_android_novel_catalog_filter.mjs
-  - tests/verify_android_novel_categories.mjs
-  - tests/verify_android_novel_mobile_layout.mjs
-  - tests/verify_android_manga_mobile_layout.mjs
-  - tests/verify_android_manga_detail_rendering.mjs
-  - tests/verify_android_gallery_mobile_layout.mjs
-  - tests/verify_android_gallery_navigation.mjs
-  - tests/fixtures/android-gallery-navigation-harness.mjs
-  - tests/verify_android_bottom_layout.mjs
-  - tests/verify_android_bottom_layout_metrics.mjs
   - package.json
   - tests/run_verification.mjs
   - tests/verify_verification_runner.mjs
   - android-client/package.json
-  - android-client/www/js/android-module-registry.js
-  - tests/verify_android_module_loading.mjs
-  - tests/verify_fanhao_startup.mjs
-  - tests/verify_fanhao_startup.ps1
-  - tests/verify_ltx_catalog_sync.mjs
-  - tests/verify_ltx_catalog_sync.ps1
-  - tests/verify_browser_behavior.mjs
-  - tests/verify_gallery_search_focus.mjs
-  - tests/verify_gallery_search_input.mjs
-  - tests/verify_gallery_image_retry.mjs
-  - tests/verify_web_player_lifecycle.mjs
-  - tests/verify_web_player_plyr.mjs
-  - tests/verify_subtitles_browser.mjs
-  - tests/verify_person_profile_lifecycle.mjs
-  - tests/verify_manga_image_retry.mjs
-  - tests/verify_novel_navigation_recovery.mjs
-  - tests/verify_novel_reader_panels.mjs
-  - tests/verify_novel_search_input.mjs
-  - public/modules/fanhao/search-shortcut.js
-  - public/platform/accounts/account-ui.js
-  - public/platform/accounts/account.css
-  - tests/verify_account_clients.mjs
-  - tests/verify_account_recovery_clients.mjs
-  - tests/verify_short_video_watch_write.mjs
-  - tests/verify_short_video_collections.mjs
-  - tests/verify_short_video_collection_projection.mjs
-  - src/modules/short-videos/server/collections-repository.js
-  - src/modules/short-videos/server/collection-video-projection.js
-  - tests/verify_short_video_keyboard.mjs
-  - tests/verify_short_video_playback_settings.mjs
-  - tests/verify_short_video_playback_recovery.mjs
-  - tests/verify_short_video_first_frame.mjs
-  - tests/verify_short_video_switch.mjs
-  - tests/verify_short_video_navigation.mjs
-  - tests/verify_short_video_media_cache.mjs
-  - tests/verify_short_video_seek.mjs
-  - tests/verify_short_video_buffered_progress.mjs
-  - tests/verify_short_video_hold_speed.mjs
-  - tests/verify_short_video_gestures.mjs
-  - tests/verify_short_video_wheel.mjs
-  - tests/verify_short_video_auto_next.mjs
-  - tests/verify_short_video_watch_resume.mjs
-  - tests/verify_short_video_watch_queue.mjs
-  - tests/verify_short_video_gallery_handoff.mjs
-  - tests/verify_short_video_gallery_metadata.mjs
-  - tests/verify_short_video_gallery_loading.mjs
-  - tests/verify_short_video_author_handoff.mjs
-  - tests/verify_short_video_playback_attempts.mjs
-  - tests/verify_short_video_sound_preview.mjs
-  - tests/verify_short_video_sound_focus.mjs
-  - tests/verify_short_video_modal_playback.mjs
-  - tests/verify_short_video_panel_loading.mjs
-  - tests/verify_short_video_share_lifecycle.mjs
-  - tests/verify_short_video_author_opening.mjs
-  - tests/verify_short_video_fullscreen.mjs
-  - tests/verify_short_video_picture_in_picture.mjs
-  - tests/verify_short_video_picture_controls.mjs
-  - tests/verify_short_video_seek_rendering.mjs
-  - tests/verify_short_video_gallery_frames.mjs
-  - tests/verify_short_video_progress_loop.mjs
-  - tests/verify_short_video_caption.mjs
-  - tests/verify_short_video_reel_metadata.mjs
-  - tests/verify_short_video_interaction_state.mjs
-  - tests/verify_short_video_tap_intent.mjs
-  - tests/verify_short_video_page_lifecycle.mjs
-  - tests/verify_short_video_adjacent_visibility.mjs
-  - tests/verify_short_video_gallery_sound.mjs
-  - tests/verify_short_video_author_disposal.mjs
-  - tests/verify_short_video_author_lifecycle_async.mjs
-  - tests/verify_short_video_comments_lifecycle.mjs
-  - tests/verify_short_video_comments_loading.mjs
-  - tests/verify_short_video_prewarm_budget.mjs
-  - tests/verify_short_video_startup_preload.mjs
-  - tests/verify_short_video_collection_restore.mjs
-  - tests/verify_short_video_collection_lifecycle.mjs
-  - tests/verify_short_video_collection_rendering.mjs
-  - tests/verify_web_short_video_author_rendering.mjs
-  - public/modules/short-videos/author-pages.js
-  - public/modules/short-videos/collections-controller.js
-  - public/modules/short-videos/short-video-page.js
-  - public/modules/short-videos/list-window.js
-  - public/modules/short-videos/styles/list.css
-  - public/modules/short-videos/list-cards.js
-  - tests/verify_short_video_list_lifecycle.mjs
-  - tests/verify_short_video_delete_playback.mjs
-  - tests/verify_short_video_media_representation.mjs
-  - tests/verify_short_video_startup_cache.mjs
-  - tests/verify_short_video_transcode_source.mjs
-  - tests/verify_short_video_transcode_page.mjs
-  - tests/verify_short_video_transcode_lifecycle.mjs
-  - tests/verify_short_video_read_request.mjs
-  - tests/verify_short_video_detail_requests.mjs
-  - tests/verify_short_video_detail_loading.mjs
-  - tests/verify_short_video_retry_intent.mjs
-  - tests/verify_short_video_store.mjs
-  - tests/verify_short_video_incremental_sync.mjs
-  - tests/verify_short_video_follow_sync.mjs
-  - tests/verify_short_video_management.mjs
-  - tests/verify_short_video_workspace.mjs
-  - tests/verify_javdb_sidecars.py
-  - tests/verify_mp4_frame_order.mjs
-  - tests/verify_frame_order_workbench.mjs
-  - tests/verify_work_info_detail_cache.mjs
-  - tests/verify_product_boundaries.mjs
-  - tests/fixtures/product-process.mjs
-  - tests/verify_core_image_store.mjs
-  - tests/verify_work_info_cache_recovery.mjs
-  - tests/verify_library_refresh_receipts.mjs
-  - tests/verify_media_intake.mjs
-  - src/modules/short-videos/download-manager/tests/test_manager_library_sync.py
-  - tests/verify_short_video_delete_jobs.mjs
-  - tests/verify_work_move_jobs.mjs
-  - tests/verify_file_workflows.mjs
-  - tests/verify_duplicate_model.mjs
-  - tests/verify_duplicate_index_cleanup.mjs
-  - tests/verify_duplicates.mjs
-  - tests/verify_duplicate_identity.mjs
-  - tests/verify_duplicates_browser.mjs
-  - tests/verify_json_responses.mjs
-  - src/platform/server/responses.js
-  - tests/verify_person_organization.mjs
-  - tests/verify_person_organization_metadata.py
-  - tests/verify_person_organization_ui.mjs
-  - tests/verify_native_short_video_actions.mjs
-  - tests/verify_native_short_video_paging.mjs
-  - tests/verify_native_short_video_playback.mjs
-  - tests/verify_native_short_video_recovery.mjs
-  - tests/verify_native_short_video_manual_retry.mjs
-  - tests/verify_native_short_video_player_callbacks.mjs
-  - tests/verify_native_short_video_gallery_continuation.mjs
-  - tests/verify_native_short_video_playback_requests.mjs
-  - tests/verify_native_short_video_gallery_readiness.mjs
-  - tests/verify_native_short_video_gallery_recovery.mjs
-  - tests/verify_native_short_video_gallery_image_recovery.mjs
-  - tests/verify_native_short_video_gallery_sound.mjs
-  - tests/verify_native_short_video_interruption_advance.mjs
-  - tests/verify_native_short_video_gallery_rebind.mjs
-  - tests/verify_native_short_video_gallery_segment_rebind.mjs
-  - tests/verify_native_short_video_seek_rendering.mjs
-  - tests/verify_native_short_video_checkpoint.mjs
-  - tests/verify_native_short_video_session.mjs
-  - tests/verify_short_video_restored_actions.mjs
-  - tests/verify_native_short_video_screen_awake.mjs
-  - tests/verify_native_short_video_gestures.mjs
-  - tests/verify_native_short_video_overlay_playback.mjs
-  - tests/verify_native_short_video_first_frame.mjs
-  - tests/verify_native_short_video_cover_ownership.mjs
-  - tests/verify_native_short_video_frame_loading.mjs
-  - tests/verify_native_short_video_bitmap_decode.mjs
-  - tests/verify_native_short_video_author_requests.mjs
-  - tests/verify_android_short_video_list_lifecycle.mjs
-  - tests/verify_android_short_video_author_rendering.mjs
-  - android-client/www/modules/short-videos/index.js
-  - android-client/www/modules/short-videos/list/controller.js
-  - android-client/www/modules/short-videos/list/view.js
-  - android-client/www/modules/short-videos/list/following-view.js
-  - tests/verify_android_short_video_back.mjs
-  - tests/verify_android_short_video_suggestions.mjs
-  - tests/verify_android_mobile_action_sheet.mjs
-  - tests/verify_android_settings_focus.mjs
-  - android-client/www/js/settings-dialog-focus.js
-  - tests/verify_android_fanhao_player_requests.mjs
-  - tests/verify_android_fanhao_player_lifecycle.mjs
-  - tests/verify_native_short_video_audio.mjs
-  - tests/verify_native_short_video_audio_focus.mjs
-  - tests/verify_native_short_video_prefetch.mjs
-  - tests/verify_native_short_video_cache_startup.mjs
-  - tests/verify_native_short_video_interaction.mjs
-  - tests/verify_native_short_video_request_lifecycle.mjs
-  - tools/build_short_video_web.mjs
-  - tests/verify_fanhao_requests.mjs
-  - tests/verify_work_sorting.mjs
-  - tests/verify_work_facets.mjs
-  - tests/verify_work_cache_budget.mjs
-  - tests/verify_code_prefix_cache_budget.mjs
-  - tests/diagnose_work_cache_heap.mjs
-  - tests/verify_file_stream_lifecycle.mjs
-  - tests/verify_file_server_conditional.mjs
-  - tests/verify_file_server_async.mjs
-  - tests/verify_static_file_lifecycle.mjs
-  - tests/verify_module_lifecycle.mjs
-  - tests/verify_server_shutdown_lifecycle.mjs
-  - tests/verify_short_video_quality_queries.mjs
-  - tests/verify_short_video_image_sources.mjs
-  - tests/verify_short_video_image_lifecycle.mjs
-  - tests/verify_short_video_product_lifecycle.mjs
-  - tests/verify_actor_avatar_import.mjs
-  - tests/verify_gallery_list_rendering.mjs
-  - tests/verify_android_channel_rendering.mjs
-  - tests/verify_android_image_cache.mjs
-  - tests/verify_android_cache_stats.mjs
-  - tests/fixtures/image-library-channel-server.mjs
-  - tests/verify_work_cover_async.mjs
-  - tests/verify_gallery_cover_async.mjs
-  - tests/verify_image_query_correctness.mjs
-  - tests/verify_movie_cold_projection.mjs
-  - src/modules/media/server/gallery-metadata-service.js
-  - tests/diagnose_image_query_cpu.mjs
-  - tests/verify_video_probe_cache.mjs
-  - tests/verify_video_probe_lifecycle.mjs
-  - tests/verify_media_blob_worker.mjs
-  - tests/verify_remote_image_lifecycle.mjs
-  - tests/verify_media_stream_lifecycle.mjs
-  - tests/verify_web_gallery_requests.mjs
-  - tests/verify_gallery_reader_progress.mjs
-  - public/modules/content-index/gallery-renderer.js
-  - tests/verify_gallery_summary_recovery.mjs
-  - tests/verify_photo_pager_keyboard.mjs
-  - tests/verify_manga_reader_requests.mjs
-  - tests/verify_manga_image_layout.mjs
-  - tests/verify_manga_lookup_performance.mjs
-  - tests/verify_manga_metadata_file_cache.mjs
-  - tests/verify_manga_comic_statement_cache.mjs
-  - tests/verify_manga_summary_read_budget.mjs
-  - tests/fixtures/manga-comic-reader-before-cache.txt
-  - src/modules/photos/server/manga-service.js
-  - src/modules/photos/server/manga-database.js
-  - tests/verify_studio_cache_dependencies.mjs
-  - tests/verify_android_media_viewer.mjs
-  - tests/verify_android_photo_viewer_requests.mjs
-  - tests/verify_android_info_preview.mjs
-  - tests/verify_android_fanhao_search_suggestions.mjs
-  - tests/verify_android_manga_task_requests.mjs
-  - tests/verify_novel_reader_requests.mjs
-  - tests/verify_novel_catalog.mjs
-  - tests/verify_novel_progress_writer.mjs
-  - tests/verify_novel_progress_order.mjs
-  - tests/verify_novel_progress_requests.mjs
-  - tests/verify_web_novel_chapter_identity.mjs
-  - tests/diagnose_web_gallery_navigation.mjs
-  - tests/verify_archive_reader_lifecycle.mjs
-  - tests/verify_archive_list_authority.mjs
-  - src/platform/server/archive-image-service.js
-  - tests/verify_rescan_image_library.mjs
-  - tests/verify_image_library_performance.mjs
-  - tests/verify_photo_library_store.mjs
-  - tests/verify_photo_shelf_collections.mjs
-  - tests/verify_media_metadata_identity.mjs
-  - tests/fixtures/archive_image_helper_fixture.mjs
-  - tests/verify_novel_summary_cache.mjs
-  - tests/verify_novel_recent_reading.mjs
-  - tests/verify_novel_reading_page.mjs
-  - src/modules/novels/server/store.js
-  - tests/verify_western_image_query_cache.mjs
-  - tests/verify_photo_query_cache.mjs
-  - src/modules/content-index/server/image-library-service.js
-  - src/modules/content-index/server/image-query-cache.js
-  - tests/verify_novel_empty_pages.mjs
-  - tests/verify_novel_write_worker.mjs
-  - tests/verify_novel_credentials_async.mjs
-  - tests/verify_novel_collection_worker.mjs
-  - tests/verify_novel_reimport_async.mjs
-  - tests/verify_douyin_manager_latest_requests.mjs
-  - tests/verify_download_manager_player_order.mjs
-  - src/modules/short-videos/download-manager/tests/test_manager_link_cursor.py
-  - src/modules/short-videos/download-manager/tests/test_manager_profile_snapshot.py
   - .github/workflows/application-checks.yml
 ---
 
 # 验证矩阵
 
-这里列出的应用命令来自根目录 `package.json`，不是新增的命令接口。日常门禁、按改动选择和完整门禁是三个显式入口。本页说明检查的用途与副作用，不表示它们在当前机器或当前提交上都已通过。
+根目录 `package.json` 注册验证命令，`tests/run_verification.mjs` 负责按范围选择和去重。单一测试的归属取自注册命令，跨模块依赖和共享夹具由验证器单独指定。下表说明检查的用途与副作用，实际执行结果需另行记录。
 
 ## 安装与查看实际脚本
 
@@ -370,7 +60,7 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 
 下载管理器默认选择 `verify:douyin-manager` 和导入检查。管理器数据库、HTTP 接口和关注回执等跨进程改动还会选中相应的短视频专项。共享媒体响应、文件服务和媒体 Worker 的改动会额外选择图库、视频播放、音乐和封面行为检查。
 
-主资料库网页核心检查使用 `npm run verify:web-core`，可加 `-- --plan` 先查看 23 个入口、28 条去重命令；覆盖共同启动恢复、列表、播放器、图库、漫画、小说、音乐和人物资料的私有 fixture。需要 Chrome/Edge，过程中不启动正式服务或运行 Android 界面/构建门禁；完整应用检查继续使用 `verify:full`。
+主资料库网页核心检查使用 `npm run verify:web-core`，可加 `-- --plan` 先查看入口和去重后的命令；覆盖共同启动恢复、列表、播放器、图库、漫画、小说、音乐和人物资料的私有 fixture。需要 Chrome/Edge，过程中不启动正式服务或运行 Android 界面/构建门禁；完整应用检查继续使用 `verify:full`。
 网页搜索、阅读和播放器的交互专项见[网页交互验证](web-verification.md)，包含各浏览器 fixture 的适用范围与用例边界。
 
 | 命令 | 检查内容 | 执行边界 |
@@ -380,17 +70,12 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:mutation-auth`、`npm run verify:json-responses` | 写接口权限与 API 错误边界；JSON 编码权重、明文拒绝、Vary 合并、压缩失败回退和断开后回调。 | 前者调用 mutation 与 error-boundary 检查；后者使用动态 loopback HTTP、实际压缩/解压及门控压缩故障，不启动正式服务。 |
 | `npm run verify:settings` | 模块和应用设置契约。 | 会生成并清理临时模块 fixture。 |
 | `npm run verify:web-bootstrap-browser` | 共同入口及依赖失败、完整 URL 原生重载、迟到归属、样式降级和短视频提前导入。 | 需要 Chrome/Edge；实际共同 HTML、私有服务器与合成错误，不启动正式服务；详见[网页交互验证](web-verification.md)。 |
-| `npm run verify:gallery-summary-recovery-browser` | 首次图库概览错误、只读重试、重复激活、输入与阅读器归属，以及恢复后首列表重试。 | 需要 Chrome/Edge；私有宿主及合成 API/图片，重试仅 GET；详见[网页交互验证](web-verification.md)。 |
-| `npm run verify:manga-fit-position-browser` | 漫画阅读中段切换显示宽度的页码/比例、未解码占位和迟到位置校正归属。 | 需要 Chrome/Edge；实际漫画宿主与合成章节/SVG，不使用真实漫画；详见[网页交互验证](web-verification.md)。 |
-| `npm run verify:manga-library-covers-browser` | 漫画书架封面按需请求、滚动与键盘曝光解码、换 URL 与详情/章节加载边界。 | 需要 Chrome/Edge；私有宿主和合成书架/SVG，使用实际网络请求与浏览器解码，详见[网页交互验证](web-verification.md)。 |
-| `npm run verify:manga-library-cards-browser` | 漫画书架后台刷新保留卡片、封面与键盘焦点，核对元数据、增删排序和旧卡片归属。 | 需要 Chrome/Edge；只用私有宿主及合成书架、作业 API 和图片，详见[网页交互验证](web-verification.md)。 |
 | [音乐验证](./music-verification.md) | 歌单顺序与回执、播放进度、曲库分页、Web 和 Android 界面。 | 按改动选择服务端与客户端检查。部分 Android 入口会同步静态资源版本。 |
-| `npm run verify:manga-directory-search-browser` | 漫画目录本地查找、键盘定位、后台回包与输入保留。 | 需要 Chrome/Edge；只使用私有宿主、合成章节/API/图片，详见[网页交互验证](web-verification.md)。 |
 | `npm run verify:web-settings-browser` | 网页设置草稿、并行分组回执、读取归属与原生键盘/焦点保留。 | 需要 Chrome/Edge；仅使用私有静态服务器与合成 API，不操作真实设置、凭据或数据库；详见[网页交互验证](web-verification.md)。 |
 | `npm run verify:short-video-build` | bundle 字节与 HTML 版本引用是否一致。 | esbuild 内存构建并比较；`--check` 不写产物。 |
 | `npm run verify:short-video-playback` | 按钮聚焦后的快捷键与原生激活、独立倍速面板和焦点恢复、首帧等待与恢复、慢预热/导航详情延迟时的连续切换、缓存请求与播放重试的归属、进度拖动与缓冲分段、长按倍速的释放恢复、滑动指针与作品归属、滚轮输入和回弹、未知下一条时的连播等待与取消、续播的来源与操作归属、观看进度的串行保存和回执、作者面板切换的导航与暂停保持，原声试听与主播放的互斥、迟到播放回调和弹层暂停的独立归属、面板模块加载的取消与最后操作优先、分享异步回调的归属、作者面板关闭后的延迟回调、全屏和画中画的原生请求归属与控件同步、拖动与预览按帧合并及布局读取计数、进度刷新链的归属、图集横滑和实况进度回调、长文案展开与详情原位同步、点赞收藏关注的串行写入与迟到详情合并、双击点赞与后续播放意图、页面离开及返回时的请求归属、隐藏页面后的相邻预热取消、图集音乐的迟到播放回调、作者面板关闭与直接离开时的资源清理、作者与评论异步视图的归属、评论并发写入和焦点保持、弱网及省流量下的预热预算、当前首帧优先和完整源地址复用、清单与列表迟到响应、删除后的播放与缓存归属、返回位置的延迟恢复、转码页的加载和轮询归属与操作回执顺序、详情读取的取消与 12 秒超时和最多 4 个在途/6 个排队请求、重试保留最新定位，以及图集加载时的暂停传递、预热、切换复用和迟到音轨的原位补齐。 | 当前处理器/模块、受控 DOM、媒体事件、Promise 与计时器；不访问真实媒体、数据库或正式服务，不代表真机流畅度验收。 |
-| `npm run verify:short-video-collection-rendering`、`npm run verify:short-video-author-rendering` | Web清单、作者和关注页保留已有卡片、滚动及焦点，仅追加新项；清单删除只移除目标。作者保原排序、去重、显示和旧控件归属，新筛选首屏失败后重试首屏，不混入旧页。清单新卡复用实际封面队列，作者头像保留原生懒加载。 | 完整旧/当前owner、实际入口、私有Chromium、合成API/SVG及CSS；清单48→1008和作者每页96项核对节点预算、原响应/行为及退回整页渲染负控。图片使用生产src和解码路径，夹具不补写；不证明真机或实际网络提速。 |
-| `npm run verify:short-video-client` | Web/原生短视频结构、分页、动作和来源/视图归属；视频/图集恢复、首帧/封面、焦点/中断、手势、取消、有限解码/预取与缓存启动；检查点、会话容量/过期、正常退出、跨JVM恢复、保屏和有限缓冲。`verify:android-short-video-author-rendering` 另验作者/关注分页复用卡片，保原排序、去重、汇总、点击与旧请求归属；首屏/重新校验保持完整渲染；新筛选首屏失败后，空匹配或旧列表已到底仍能重试首屏并替换旧数据，同条件分页失败保原位置重试。 | 包含源码、临时`javac`/`java`和本机HTTP夹具，需下述JDK/Android依赖。作者专项使用完整旧/当前模块及受控DOM/API，20页追加的创建预算与恢复整页渲染负控；不替换卡片/加载功能。预取/解码保留物理槽至读取结束；Bundle替身与字节预算不证明Parcel大小，跨JVM、受控实例和保屏状态不代表系统杀进程、真机布局、熄屏或耗电验收。 |
+| `npm run verify:short-video-collection-rendering`、`npm run verify:short-video-author-rendering` | Web清单、作者和关注页保留已有卡片、滚动及焦点，仅追加新项；清单删除只移除目标。作者保原排序、去重、显示和旧控件归属，新筛选首屏失败后重试首屏，不混入旧页。清单新卡复用实际封面队列，作者头像保留原生懒加载。 | 实际入口、私有 Chromium、合成 API 和图片。核对追加的节点数量、请求及结果。图片使用生产src和解码路径，夹具不补写；不证明真机或实际网络提速。 |
+| `npm run verify:short-video-client` | 检查 Web 路由、删除协议、分页、播放恢复、账号切换、预取、缓存启动、检查点和会话过期。作者页验证还覆盖首屏失败后的重试和旧请求失效。 | 使用受控 DOM、HTTP 和临时 JVM 环境。滑动手感、解码内存峰值及系统回收后的恢复需在设备上核验。 |
 | `npm run verify:short-video-watch-write` | SQLite 竞争、提交回执、超时与停止恢复。 | 临时 SQLite、真实 Worker 与故障 fixture。 |
 | `npm run verify:short-video-follow-sync` | 作者关注事务、丢失和过期回执、锁竞争、重启恢复及离线高清重下。 | 临时 SQLite、Python 管理器处理器和随机本机端口。 |
 | `npm run verify:short-video-management`、`npm run verify:short-video-workspace` | 下载管理、权限、分页、合成视频播放和续看。 | 需要 Python、FFmpeg 及可用的 Chromium，使用隔离目录和本机测试服务。 |
@@ -410,7 +95,7 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:image-library` | 人物页直接进入、已加载完整目录后按位置筛选、切换索引版本和人物合集分页。 | 临时 SQLite，比较完整响应和候选行读取。适用范围见[人物筛选](../architecture/gallery-lists.md#已加载目录的人物筛选)。 |
 | `npm run verify:ltx-catalog-sync` | LTX 命令行刷新拒绝不完整分页、重复番号和多行链接，核对并发替换、回执保留与损坏快照恢复。 | 使用模拟请求和临时 JSON。Windows 需 `powershell.exe` 和 `pwsh.exe`，其他平台需 `pwsh`。 |
 | `npm run verify:clm-catalog` | CLM 采集任务、目录历史与本地作品关联，以及 LTX/CLM 共享系列卡片。 | 使用临时 SQLite、模拟采集响应、随机环回端口和无头浏览器。 |
-| `npm run verify:fanhao-requests` | 人物与番号导航竞态、翻页取消、片商完整筛选、预取在途上限与释放；输入法合成期间暂停预取并保留候选确认/取消键。 | 调用当前请求模块及壳函数，HTTP/DOM 使用可控 doubles，含合成输入与计时器负控，不访问正式服务。 |
+| `npm run verify:fanhao-requests` | 人物与番号导航竞态、翻页取消、片商完整筛选、预取在途上限与释放；输入法合成期间暂停预取并保留候选确认/取消键。 | 调用当前请求模块及壳函数，HTTP/DOM 使用可控 doubles，含合成输入与受控计时器，不访问正式服务。 |
 | `npm run verify:work-sorting`、`npm run verify:works-performance` | 公共排序的缺失值、并列规则、输入不变性和延后标题比较；冷路径另核对人物详情分页的完整旧响应、分类/排序复用、来源/账号/配置失效、单项筛选容量与原引用预算，以及观看历史和 HTTP 行为。 | 合成内存数据、实际详情/查询/呈现服务、私有 SQLite 与动态 HTTP；旧人物来源负控应超过分类预算，计时不代表真实 API 延迟。 |
 | `npm run verify:work-facets` | 评分计数一致性、等价筛选复用、列表与搜索筛选/排序缓存容量。 | 合成内存数据，覆盖空值与数值零，以及多组筛选、排序后的淘汰和复用。 |
 | `npm run verify:work-cache-budget`、`npm run verify:collection-query-cache`、`npm run verify:collection-history-window`、`npm run verify:work-detail-facets`、`npm run verify:work-facet-tags` | 全局权重和条目淘汰、大页不缓存、普通分页复用、账号失效与弱引用释放；人物筛选及 GC；番号前缀记录、桶数与键长上限；收藏/历史整页引用预算及完整旧响应；历史过期边界、回拨和空来源；[作品详情标签](../architecture/list-queries.md#作品详情标签)另核对完整旧响应、目标行读取与故障隔离、旧结构回退、版本和容量释放及旧全库负控；标签专项保留原文本解析并跳过无用推断，核对完整旧行、特殊输入及巨大父字符串释放。 | 合成目录、当前查询与呈现工厂、原生临时 SQLite 和真实 GC；查询、时间窗口及详情专项纳入预算入口，逐页对照响应并计数访问；不访问实际资料库，超限结果完整返回，计时仅诊断。 |
@@ -428,24 +113,24 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:video-probe-cache` | 视频来源更新、缓存容量、缓存锁回退、统一调度、前台优先、慢文件查询预算、实际进程关闭和停止/重启竞态。 | 合成来源、受控进程和私有 SQLite；响应和停机验证使用实际 Node 子进程与动态 HTTP，不运行 FFprobe 或读取真实媒体。 |
 | `npm run verify:media-images` | 共享图片 Worker 的任务/参数容量、串行派发、冷读取合并、逐请求头像撤销、实际退出及启停竞态；远程图片的流式大小限制、统一预热准入、完成缓存权重与条目上限、长 URL 边界。 | 受控 Worker/网络、私有 SQLite 与实际图片 Worker、动态 loopback 分块响应；不读取真实图片或连接外部图片源。 |
 | `npm run verify:media-streams` | 转码任务容量、首字节和排队超时、背压、输出后失败、断连、管道错误及实际进程关闭。 | 受控管道、私有 Node 子进程及动态 HTTP/Host 停机 fixture；不运行 FFmpeg 或读取真实视频。 |
-| `npm run verify:photo-reader-browser` | 相册、章节和媒体乱序，返回与取消，分页去重，DOM 和观察器保留，迟到全目录的阅读位置，深链接与模块切换，以及图片弹层焦点恢复。`verify:gallery-reader-progress` 对照实时图片边界，验证同页快速确认、跳页二分、相等边界、图片解码、调宽及追加。退出时取消待执行的进度帧，新建或重置的工具栏仍同步。 | 实际入口和旧版对照、完整 CSS、私有 Chromium 与合成图片。200、1,000 和 3,000 张图集对照同页每次更新最多两次图片边界读取，另查跳页读数上限、工具栏零重复写和真实滚轮存档。恢复线性扫描、取消页码提示或恢复重复写的负向对照应超过预算。 |
+| `npm run verify:photo-reader-browser` | 相册、章节和媒体乱序，返回与取消，分页去重，DOM 和观察器保留，迟到全目录的阅读位置，深链接与模块切换，以及图片弹层焦点恢复。`verify:gallery-reader-progress` 对照实时图片边界，验证同页快速确认、跳页二分、相等边界、图片解码、调宽及追加。退出时取消待执行的进度帧，新建或重置的工具栏仍同步。 | 实际入口和旧版对照、完整 CSS、私有 Chromium 与合成图片。200、1,000 和 3,000 张图集对照同页每次更新最多两次图片边界读取，另查跳页读数上限、工具栏零重复写和真实滚轮存档。 |
 | `npm run verify:gallery-rendering`、`npm run verify:android-channel-rendering`、`npm run verify:android-channel-paging-mount` | 两端普通卡片、Web 电视剧和西方人物书架追加、原始 offset、版本补齐、封面缓存无关写入、限量分段、重复尾页、账号聚合冷启动缓存/失败/取消、搜索焦点与封面保留；Web 延后布局、Android 瀑布流和分组/变宽回退。实际 Android 宿主另验同归属续页保留、旧控件退休及原请求序列。详见[图库列表](../architecture/gallery-lists.md)。 | 当前客户端与完整 CSS、私有 Chromium、实际查询服务及私有 SQLite、合成 API/图片；含关闭复用的行为负例。Android 同步生成缓存引用；不证明真实资料库或真机性能。 |
 | `npm run verify:android-cache` | 服务统计与旧完整结果对照、索引巡检/历史回退、预算及淘汰集合、升级与事务回滚、跨页面并发；图片清空后的迟到写入、跨服务与账号、访问更新、取消。 | 当前缓存与图片模块、合成 IndexedDB 及私有 Chromium 的实际 IndexedDB/DOM；动态 loopback 与合成图片，不读取真实缓存。同步生成缓存引用，已纳入全 Android 门禁。 |
-| `npm run verify:manga-reader-browser`、`npm run verify:manga-cold-entry` | 独立漫画馆的深链接、无旧界面时省去临时目录及当前失败恢复、历史导航、作品/章节乱序、进度归属、后台目录/作业刷新，以及删除结果与新导航交错。 | 独立宿主与漫画阅读页、私有 Chromium、合成 API 和图片；冷入口另对照完整旧模块、创建预算及旧渲染负控，计时仅诊断；更新与删除仅由 fixture 模拟，不操作正式资料。 |
-| `npm run verify:manga-lookup`、`npm run verify:manga-metadata-cache`、`npm run verify:manga-detail-first-images` | 热态图片/章节固定查询、漫画及封面语句复用和完整旧响应；ID与摘要共享数据库行，已有封面省去首图查询；旧 ID、JSON 回退、WAL/schema 更新、失败重试、数据库替换。详情首图在标准表按请求章节批读，旧结构及批读错误回逐章隔离，核对原索引语义、完整 DTO、WAL 和文件替换。目录字段复用每次核对 JSON/HTML 文件身份、合并最新数据库字段，覆盖读取/解析失败恢复、替换更新、响应隔离及容量限制。 | 实际采集器 schema、临时 SQLite、合成目录与受控图片；1000本列表页核对文本读取、SQL/编译与文件身份探测预算；关闭文件缓存、重复读行/封面、关闭详情批读或恢复旧编译机制的负控应超对应预算；计时仅作诊断，不证明真实图片解码、网络或客户资料库耗时。 |
+| `npm run verify:manga-reader-browser`、`npm run verify:manga-cold-entry` | 独立漫画馆的深链接、无旧界面时省去临时目录及当前失败恢复、历史导航、作品/章节乱序、进度归属、后台目录/作业刷新，以及删除结果与新导航交错。 | 独立宿主与漫画阅读页、私有 Chromium、合成 API 和图片；冷入口另对照完整旧模块、创建预算，计时仅诊断；更新与删除仅由 fixture 模拟，不操作正式资料。 |
+| `npm run verify:manga-lookup`、`npm run verify:manga-metadata-cache`、`npm run verify:manga-detail-first-images` | 热态图片/章节固定查询、漫画及封面语句复用和完整旧响应；ID与摘要共享数据库行，已有封面省去首图查询；旧 ID、JSON 回退、WAL/schema 更新、失败重试、数据库替换。详情首图在标准表按请求章节批读，旧结构及批读错误回逐章隔离，核对原索引语义、完整 DTO、WAL 和文件替换。目录字段复用每次核对 JSON/HTML 文件身份、合并最新数据库字段，覆盖读取/解析失败恢复、替换更新、响应隔离及容量限制。 | 实际采集器 schema、临时 SQLite、合成目录与受控图片；1000本列表页核对文本读取、SQL/编译与文件身份探测预算；计时仅作诊断，不证明真实图片解码、网络或客户资料库耗时。 |
 | `npm run verify:android-fanhao-player` | 普通作品视频快速点选、离页、服务器与账号切换；原生失败后的网页回退、兼容播放定时器、旧媒体回调、进度节流、拒绝未就绪零进度和退出前最终进度；同路由缓存刷新保留仍可用的已选作品，作品移除时取消播放。 | 完整播放工厂、真实请求与账号归属模块，以及受控 DOM、网络响应和媒体对象；不访问真实视频，不代表真机解码与播放验收。 |
 | `npm run verify:android-mobile-sheets` | 通用操作弹层的返回键优先级、路由/页面/当前账号退出、焦点恢复、旧控件失效，以及保留已接受的异步操作；设置面板的双向 Tab 循环、背景隔离、关闭回焦、迟到回调失效、确认框退栈与同页历史返回。 | 实际共享组件、设置焦点控制器、模块/工具栏和 shell 返回分发，DOM、导航与完成顺序为受控边界；不访问真实资料或执行真实资料变更，不代表 Android 真机辅助功能验收。 |
 | `npm run verify:android-bottom-layout` | 底部导航实际高度同步、隐藏启动和恢复、旧回调释放及无观察器回退；导航、迷你播放器、内容末项和分类菜单的间距、命中与原生Tab焦点避让；三个分类菜单的键盘打开、方向键、Escape、页面NativeBack入口、焦点往返及长按点击抑制。 | 真实共享高度模块与受控观察器/时钟；完整 Android 入口、真实导航和 CSS、私有 Chromium 与合成只读目录。字体放大是渲染压力，安全区由浏览器环境覆盖，返回调用实际页面dispatcher；不代表 Android 真机验收。已纳入 Android 总入口，图库导航VM另查真实事件接线及返回优先级。 |
 | `npm run verify:android-gallery-layout` | 影视详情长片名、剧名与文件信息的完整阅读和换行，图库合集返回入口的点按区域及真实返回行为。 | 完整 Android 入口、真实模块与样式、私有 Chromium 和隔离的合成只读目录；覆盖窄屏与短横屏。已纳入 Android 总入口及媒体、图片域；不连接真实媒体、数据库或原生播放，不代表 Android 真机验收。 |
-| `npm run verify:android-manga-layout` | 漫画详情续页节点复用、原 GET 和完整目录对照；简介、长标题、章节切换与恢复；添加区与下载记录的焦点、触点和文字换行；提交中的只读链接、失败提示关联、编辑清错及重新采集。 | 完整 Android 入口、真实模块与样式、私有 Chromium；续页专项对照冻结旧实现，常规布局和恢复流程分别使用独立进程，保持每个夹具12运行上限。恢复场景只对白名单合成链接返回内存503或完成回执，不启动采集；其他场景继续拒绝写入。不连接真实业务服务、媒体或数据库，不代表 Android 真机验收。 |
-| `npm run verify:android-novel-layout`、`npm run verify:android-novel-catalog-filter`、`npm run verify:android-novel-list-rendering` | 小说长查询、分类横滚、触点、详情全文和目录错误提示；电脑书库与搜索续页核对卡片复用、最新动作绑定、同目标重试及缓存/来源/账号归属；本地目录同词同序暖分页复用筛选，更新回调包括同数组更新均失效；保持搜索、反序、页码、高亮、远程分页及控件归属。 | 布局使用完整 Android 入口、样式、私有 Chromium和合成只读目录；8本书库及独立4本详情，窄屏、短横屏、有无ResizeObserver，每夹具至多12次运行。筛选专项使用完整当前工厂、固定旧实现与受控DOM/存储，万章目录暖翻段预算及恢复重复筛选的负控；仍逐段创建分段选项和80行按钮，不把VM时间视为设备提速。不连接真实服务、书库或数据库，不代表 Android 真机验收。 |
+| `npm run verify:android-manga-layout` | 漫画详情续页节点复用、原 GET 和完整目录对照；简介、长标题、章节切换与恢复；添加区与下载记录的焦点、触点和文字换行；提交中的只读链接、失败提示关联、编辑清错及重新采集。 | 完整 Android 入口、真实模块与样式、私有 Chromium；续页专项对照冻结旧实现，常规流程和失败恢复合并执行。恢复场景只对白名单合成链接返回内存503或完成回执，不启动采集；其他场景继续拒绝写入。不连接真实业务服务、媒体或数据库，不代表 Android 真机验收。 |
+| `npm run verify:android-novel-layout`、`npm run verify:android-novel-catalog-filter`、`npm run verify:android-novel-list-rendering` | 小说长查询、分类横滚、触点、详情全文和目录错误提示；电脑书库与搜索续页核对卡片复用、最新动作绑定、同目标重试及缓存/来源/账号归属；本地目录同词同序暖分页复用筛选，更新回调包括同数组更新均失效；保持搜索、反序、页码、高亮、远程分页及控件归属。 | 布局使用完整 Android 入口、样式、私有 Chromium和合成只读目录；检查书库和详情的可用性。筛选专项使用完整当前工厂、固定旧实现与受控DOM/存储，万章目录暖翻段预算；仍逐段创建分段选项和80行按钮，不把VM时间视为设备提速。不连接真实服务、书库或数据库，不代表 Android 真机验收。 |
 | `node tests/verify_browser_behavior.mjs --android-manga` | 定向执行既有漫画新增流程、任务提示和阅读进度配置；保留延迟图片、缓存更新、用户移动、恢复阅读及页面生命周期回归。 | 默认随机端口的自有 fixture 服务、临时数据和私有 Chromium；可选服务地址环境变量仅供受控夹具，不得指向真实服务。完整浏览器入口仍包含同一组场景。 |
 | `npm run verify:android-media-viewer` | 全屏图片加载和失败重试、切图及关闭重开后的迟到回调、同图补齐保留节点；触摸翻页、滑动和按压定位，窄屏与横屏重试按钮。 | 当前查看器与完整 Android CSS、私有 Chromium、合成 SVG 和门控响应；三类回退开关分别验证加载、回调归属和按压定位，不能代替 Android 真机图片解码与手势验收。 |
-| `npm run verify:android-photo-viewer` | 全屏相册补齐期间的关闭重开、同 ID、服务器或账号切换、模块退出与旧回调；旧请求不覆盖新查看器或写入新缓存。 | 当前完整图库工厂、真实账号与 URL 模块及受控 DOM、查看器、缓存和 HTTP；真实旧方法负控应失败，不访问实际相册。 |
-| `npm run verify:android-info-preview` | 快速切换资料、收起后重开、离页与切换来源或账号；旧按钮、请求和排队滚动不能覆盖新预览。 | 当前完整资料组件、真实账号 scope 和受控 DOM、HTTP、帧；归属、旧控件和滚动负控应失败，不读取真实作品资料。 |
-| `npm run verify:android-fanhao-suggestions`、`npm run verify:android-work-list-rendering` | 建议的查询、迟到响应、失焦、离页及来源/账号归属；片库累计翻页复用旧卡、封面和 More 焦点，前缀变化、重复或无 ID 回退，纯失败重试同目标、缓存与新响应交错及离页释放。 | 搜索使用完整工厂和受控 DOM/请求；片库使用实际 Android 入口、原模块/封面加载、完整旧源码与私有 Chromium，合成 API/SVG；创建预算负控应失败，累计请求量保持，计时不代表真机性能，不访问真实资料库。 |
-| `npm run verify:android-manga-tasks` | 漫画添加、更新、轮询与详情刷新等待期间的服务器和账号切换，任务列表、重试及清理确认的归属；同 ID 新任务与旧监控结束的交错，删除确认与返回只作用于原详情。 | 当前完整图库工厂、真实账号与缓存 fence 及受控请求、时钟、DOM 和弹窗；旧方法负控应失败，已接受任务继续执行，不发起实际采集、清理或删除。 |
-| `npm run verify:novel-reader` | Web 小说章节身份、版本变化、阅读进度恢复确认和聚焦控件下的键盘操作。 | 当前完整阅读模块与受控 API、DOM、帧和计时器；包含行为负控制，不使用真实数据库。 |
+| `npm run verify:android-photo-viewer` | 全屏相册补齐期间的关闭重开、同 ID、服务器或账号切换、模块退出与旧回调；旧请求不覆盖新查看器或写入新缓存。 | 当前完整图库工厂、真实账号与 URL 模块及受控 DOM、查看器、缓存和 HTTP；不访问实际相册。 |
+| `npm run verify:android-info-preview` | 快速切换资料、收起后重开、离页与切换来源或账号；旧按钮、请求和排队滚动不能覆盖新预览。 | 当前完整资料组件、真实账号 scope 和受控 DOM、HTTP、帧；不读取真实作品资料。 |
+| `npm run verify:android-fanhao-suggestions`、`npm run verify:android-work-list-rendering` | 建议的查询、迟到响应、失焦、离页及来源/账号归属；片库累计翻页复用旧卡、封面和 More 焦点，前缀变化、重复或无 ID 回退，纯失败重试同目标、缓存与新响应交错及离页释放。 | 搜索使用完整工厂和受控 DOM/请求；片库使用实际 Android 入口、原模块/封面加载、完整旧源码与私有 Chromium，合成 API/SVG；累计请求量保持，计时不代表真机性能，不访问真实资料库。 |
+| `npm run verify:android-manga-tasks` | 漫画添加、更新、轮询与详情刷新等待期间的服务器和账号切换，任务列表、重试及清理确认的归属；同 ID 新任务与旧监控结束的交错，删除确认与返回只作用于原详情。 | 当前完整图库工厂、真实账号与缓存 fence 及受控请求、时钟、DOM 和弹窗；已接受任务继续执行，不发起实际采集、清理或删除。 |
+| `npm run verify:novel-reader` | Web 小说章节身份、版本变化、阅读进度恢复确认和聚焦控件下的键盘操作。 | 当前完整阅读模块与受控 API、DOM、帧和计时器；使用合成数据，不访问真实数据库。 |
 | `npm run verify:novel-progress` | 高频保存合并与容量、显式确认回执、keepalive；持久序号、合法回读、多会话、过期和时钟回拨、容量背压及 Worker 重启。 | 当前写入器、实际 store/routes/Worker 和临时 SQLite；只使用合成文本，不操作真实书库。 |
 | `npm run verify:novel-progress-browser` | 迟到普通请求与最新 keepalive、真实文档离开、高频保存、跨书位置、恢复确认及会话续期时的新滚动和导航。 | 当前入口与阅读页、私有 Chromium、动态 loopback 及实际临时 SQLite；不证明真实网络卸载送达、排队恢复确认在退出后完成或正式服务已部署。 |
 | `npm run verify:archive-images` | 压缩包列表/抽取合并、helper 和响应流的容量及关闭、发送前来源与路径检查；索引的来源/记录/数据库/停机竞态、身份替换、迟到写入、旧库迁移及异步巡检。`verify:archive-list-authority` 核对原生索引快照复用、冷暖A→B→A变更不把清单绑定错版本、一次读取故障及共享列表变更后的计费/异常；保留旧类型和非原生行回退。 | 固定旧服务、实际临时SQLite/WAL、受控helper/文件流、私有Node/Python子进程、合成ZIP和缓存目录；暖读取省一份原生索引JSON，旧封面选择与整行序列化仍分别超过原评分/字节预算，恢复旧版本绑定应触发竞态断言；不操作真实压缩包或缓存。 |

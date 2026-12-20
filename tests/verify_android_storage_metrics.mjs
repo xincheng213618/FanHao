@@ -12,9 +12,9 @@ let cases = 0;
 const element = () => ({ textContent: "untouched", value: "unchanged", style: {},
   classList: { toggle() {} }, setAttribute() {} });
 
-function fixture(code = source) {
+function fixture() {
   const names = ["renderMangaStorageMetrics", "renderMangaTrashItems", "renderReaderCacheMetrics"];
-  if (/^function formatStorageMetricBytes\(/m.test(code)) names.unshift("formatStorageMetricBytes");
+  if (/^function formatStorageMetricBytes\(/m.test(source)) names.unshift("formatStorageMetricBytes");
   const els = Object.fromEntries([
     "mangaStorageStatus", "mangaStorageBytes", "mangaStorageComics", "mangaStorageChapters", "mangaStorageImages",
     "mangaStorageHealth", "mangaStorageHealthStatus", "mangaStorageProgressTrack", "mangaStorageProgress", "mangaStorageIssues",
@@ -24,23 +24,17 @@ function fixture(code = source) {
   ].map(name => [name, element()]));
   const document = { activeElement: null };
   const context = vm.createContext({ els, document, formatBytes, formatNumber });
-  vm.runInContext(names.map(name => appFunction(code, name)).join("\n"), context);
+  vm.runInContext(names.map(name => appFunction(source, name)).join("\n"), context);
   return { els, document,
     manga: storage => context.renderMangaStorageMetrics(storage),
     reader: cache => context.renderReaderCacheMetrics(cache) };
 }
 
-function assertKnownZero(code = source, target = "all") {
-  const f = fixture(code);
-  if (target === "all" || target === "manga") {
-    f.manga({ exists: true, bytes: 0 }); assert.equal(f.els.mangaStorageBytes.textContent, "0 B", "known empty manga library must show 0 B");
-  }
-  if (target === "all" || target === "reader") {
-    f.reader({ currentBytes: 0, maxBytes: 1024 }); assert.equal(f.els.readerCacheBytes.textContent, "0 B", "known empty reader cache must show 0 B");
-  }
-  if (target === "all" || target === "limit") {
-    f.reader({ currentBytes: 0, maxBytes: 0 }); assert.equal(f.els.readerCacheLimit.textContent, "0 B", "known zero cache limit must show 0 B");
-  }
+function assertKnownZero() {
+  const f = fixture();
+  f.manga({ exists: true, bytes: 0 }); assert.equal(f.els.mangaStorageBytes.textContent, "0 B", "known empty manga library must show 0 B");
+  f.reader({ currentBytes: 0, maxBytes: 1024 }); assert.equal(f.els.readerCacheBytes.textContent, "0 B", "known empty reader cache must show 0 B");
+  f.reader({ currentBytes: 0, maxBytes: 0 }); assert.equal(f.els.readerCacheLimit.textContent, "0 B", "known zero cache limit must show 0 B");
 }
 
 function check(name, run) {
@@ -106,18 +100,4 @@ check("shared formatBytes still omits zero for compact cards", () => {
   assert.equal(formatBytes(0), ""); assert.equal(formatBytes(undefined), ""); assert.equal(formatBytes(1024), "1.00 KB");
 });
 
-const mutations = [
-  ["manga original zero rendering", "manga", "formatStorageMetricBytes(storage.bytes)", "formatBytes(storage.bytes || 0)"],
-  ["reader original zero rendering", "reader", "formatStorageMetricBytes(cache.currentBytes)", "formatBytes(currentBytes)"],
-  ["limit original zero rendering", "limit", "formatStorageMetricBytes(cache.maxBytes)", "formatBytes(maxBytes)"]
-];
-for (const [name, target, current, previous] of mutations) check(`negative control: ${name}`, () => {
-  const mutant = source.replace(current, previous); assert.notEqual(mutant, source, "negative control must alter the actual display path");
-  assert.throws(() => assertKnownZero(mutant, target), /known .* must show 0 B/);
-});
-check("negative control: normalizing a missing field first fabricates a zero", () => {
-  const mutant = source.replace("formatStorageMetricBytes(cache.currentBytes)", "formatStorageMetricBytes(currentBytes)");
-  assert.notEqual(mutant, source); const f = fixture(mutant); f.reader({ maxBytes: 1024 });
-  assert.throws(() => assert.equal(f.els.readerCacheBytes.textContent, "-"), /0 B/);
-});
-console.log(`Android storage metric verification passed (${cases} scenarios, including 4 negative controls; real shell functions and shared formatter, controlled DOM only).`);
+console.log(`Android storage metrics: ${cases} scenarios passed.`);

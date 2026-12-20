@@ -683,29 +683,15 @@ function createMemoryStorage(initialValue = null) {
 
 function verifyNativeSourceBoundary() {
   const source = read("android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoActivity.java");
-  const controller = read("android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoDeleteController.java");
   const transport = read("android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoDeleteTransport.java");
   const jobError = read("android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoDeleteJobException.java");
-  const handleDelete = controller.slice(controller.indexOf("private void handleDeleteResult"), controller.indexOf("private boolean deleteOperationActive"));
-  const cleanupStart = handleDelete.indexOf("if (result.cleanupPending())");
-  const rollbackStart = handleDelete.indexOf("if (!result.committed())", cleanupStart);
-  const applyIndexes = [...handleDelete.matchAll(/host\.applyCommittedDelete\(result, group\)/g)].map((match) => match.index);
-  const cleanupBranch = handleDelete.slice(cleanupStart, rollbackStart);
-  const rollbackBranch = handleDelete.slice(rollbackStart, applyIndexes[1]);
-  const completedBranch = handleDelete.slice(applyIndexes[1]);
-  const startTracking = controller.slice(controller.indexOf("private boolean startTracking"), controller.indexOf("private void finishTracking"));
+  // NativeShortVideoDeleteControllerHarness checks persistence before apply, rollback
+  // and concurrent requests. Only the Activity and HTTP integration remain here.
   const apply = source.slice(source.indexOf("private void applyCommittedDelete"), source.indexOf("private ShortVideoItem nextVideoAfterDelete"));
   const urlStart = source.indexOf("private String deleteVideoUrl");
   const url = source.slice(urlStart, source.indexOf("private String apiBase()", urlStart));
   assert(transport.includes("ShortVideoDeleteJson.parse(status"), "Native delete transport must retain HTTP status for strict parsing");
   assert(transport.includes("new NativeShortVideoDeleteJobException(") && jobError.includes("statusCode") && jobError.includes("JOB_NOT_FOUND.equals"), "Native job transport must retain typed HTTP status and exact public error code");
-  assert(cleanupStart >= 0 && rollbackStart > cleanupStart && applyIndexes.length === 2, "Native delete result handling must retain distinct cleanup, rollback, and completed branches");
-  assert(cleanupBranch.includes("if (!startTracking(") && cleanupBranch.indexOf("startTracking(") < cleanupBranch.indexOf("host.applyCommittedDelete(result, group)"), "cleanup 202 must finish synchronous tracking setup before Activity model mutation");
-  assert(startTracking.includes("if (persistActiveJob()) return true") && startTracking.indexOf("persistActiveJob()") < startTracking.indexOf("return true"), "tracking setup must synchronously save the pending identity before reporting success");
-  assert(rollbackBranch.includes("KIND_ROLLBACK") && !rollbackBranch.includes("host.applyCommittedDelete"), "rollback 500 must persist tracking without mutating the Activity model");
-  assert(completedBranch.includes("host.applyCommittedDelete(result, group)"), "completed 200 must still apply the committed Activity model update");
-  assert(controller.includes("requestInFlight") && controller.includes("if (deleteOperationActive())"), "Native controller must gate confirmations while a DELETE request is in flight");
-  assert(!source.includes("private DeleteResult requestDeleteVideo"), "Activity must delegate DELETE transport to NativeShortVideoDeleteController");
   assert(source.includes("deleteController.confirmDelete(") && source.includes("if (deleteController != null) deleteController.destroy()"), "Activity must delegate confirmation and cancel the controller during destroy");
   assert(source.includes("deleteController.restorePending(apiBase());"), "Activity must restore the persisted delete job after its UI is ready");
   assert(apply.includes("releaseAllPlayers()"), "committed Native deletion must retain the existing model/player cleanup");

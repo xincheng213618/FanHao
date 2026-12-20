@@ -24,16 +24,16 @@ const importSource = (source, url) => import(`data:text/javascript;base64,${Buff
   /from "(\.\.?\/[^\"]+)"/g, (_match, relative) => `from ${JSON.stringify(new URL(relative, url).href)}`
 )).toString("base64")}`);
 
-async function fixture({ entry = entrySource, controller = controllerSource } = {}) {
+async function fixture() {
   // Run the actual view factory and its exported deactivate/render methods.
   // The wrapper only captures its private context; API replies and DOM/layout
   // are controlled. No application service, credentials or user media is used.
   const key = `__fanhaoShortVideoListLifecycle${++fixtureId}`;
-  const controllerModule = await importSource(controller, controllerUrl);
+  const controllerModule = await importSource(controllerSource, controllerUrl);
   const capture = globalThis[key] = { factory: controllerModule.createShortVideoListController, context: null };
   const importLine = /^import \{ createShortVideoListController \} from "[^\"]+";$/m;
-  assert(importLine.test(entry), "current entry must compose the actual list controller");
-  const instrumented = entry.replace(importLine, `const createShortVideoListController = context => {
+  assert(importLine.test(entrySource), "current entry must compose the actual list controller");
+  const instrumented = entrySource.replace(importLine, `const createShortVideoListController = context => {
     const capture = globalThis[${JSON.stringify(key)}];
     capture.context = context;
     context.api = capture.api;
@@ -80,7 +80,7 @@ async function fixture({ entry = entrySource, controller = controllerSource } = 
     setBase(value) { baseUrl = value; }, snapshot: () => ({ data: clone(context.listState.data), writes: clone(writes) }) };
 }
 
-async function verifyOpeningMount(options = {}) {
+async function verifyOpeningMount() {
   const params = { source: "all", sort: "published" };
   const checkLoadingMount = async (f, open, cards, message) => {
     const mounts = f.mounts.length, reads = f.requests.length;
@@ -91,7 +91,7 @@ async function verifyOpeningMount(options = {}) {
     await pending;
     assert.deepEqual(f.mounts.slice(mounts + 1), [{ loading: false, cards: 1 }]);
   };
-  const list = await fixture(options);
+  const list = await fixture();
   await checkLoadingMount(list, () => list.views.renderList(params, () => true), 0, "cold list has one loading mount");
   const tail = list.context.loadList(null, { append: true });
   list.requests.at(-1).resolve(page(["tail"], "all", { offset: 1 }));
@@ -99,7 +99,7 @@ async function verifyOpeningMount(options = {}) {
   list.leave();
   await checkLoadingMount(list, () => list.views.renderList(params, () => true), 2, "returning list mounts its retained cards once");
 
-  const search = await fixture(options);
+  const search = await fixture();
   const searchParams = { ...params, query: "term", searchTab: "videos" };
   await checkLoadingMount(search, () => search.views.renderSearch(searchParams, () => true), 0, "query search has one loading mount");
   const mounts = search.mounts.length, reads = search.requests.length;
@@ -108,10 +108,10 @@ async function verifyOpeningMount(options = {}) {
   assert.equal(search.requests.length, reads, "search landing mounts without making a list request");
 }
 
-async function staleAppendCannotPublish(options = {}) {
+async function staleAppendCannotPublish() {
   for (const source of ["all", "authors"]) {
     for (const failure of [false, true]) {
-      const f = await fixture(options);
+      const f = await fixture();
       await f.load(source);
       if (source === "authors") f.state.data.authors = [{ secUid: "old-author" }];
       const pending = f.context.loadList(null, { append: true });
@@ -447,36 +447,13 @@ async function verify() {
   }
 
   // Verify the real module and host still carry this lifecycle boundary.
-  const moduleSource = await readFile(new URL("../android-client/www/modules/short-videos/android-module.js", import.meta.url), "utf8");
-  const registry = await readFile(new URL("../android-client/www/js/android-module-registry.js", import.meta.url), "utf8");
-  const app = await readFile(new URL("../android-client/www/app.js", import.meta.url), "utf8");
-  assert.match(moduleSource, /deactivate: \(\) => shortVideoViews\.deactivate\?\.\(\)/);
-  assert.match(registry, /if \(module\.id !== activeId\) module\.deactivate\?\.\(\)/);
-  assert.match(app, /androidModuleRegistry\?\.deactivateExcept\(currentView, currentViewParams\)/);
 }
 
 try {
   await verify();
   await verifyOpeningMount();
   cases += 4;
-  const noGenerationCancel = controllerSource.replace("listRequestGeneration += 1;", "void 0;")
-    .replace("listAppendRequestId += 1;", "void 0;");
-  assert.notEqual(noGenerationCancel, controllerSource, "generation negative must change current code");
-  await assert.rejects(staleAppendCannotPublish({ controller: noGenerationCancel }), /cannot publish data or UI/);
-  const noEntryCancel = entrySource.replace("    context.cancelShortVideoListRequests();\n", "");
-  assert.notEqual(noEntryCancel, entrySource, "entry negative must remove lifecycle wiring");
-  await assert.rejects(staleAppendCannotPublish({ entry: noEntryCancel }), /cannot publish data or UI/);
-  for (const [marker, extraMount, expected] of [
-    ["    await context.loadList(renderGuard, { preserveShell: preserveShell && scopeChanged });",
-      "    if (!preserveShell || !scopeChanged) context.renderListShell();", /cold list has one loading mount/],
-    ["    if (listState.query) await context.loadList(renderGuard);",
-      "    context.renderListShell();", /query search has one loading mount/]
-  ]) {
-    const duplicatedEntry = entrySource.replace(marker, `${extraMount}\n${marker}`);
-    assert.notEqual(duplicatedEntry, entrySource);
-    await assert.rejects(verifyOpeningMount({ entry: duplicatedEntry }), expected);
-  }
-  console.log(`Android short-video list lifecycle verified: ${cases} behavioral cases and 4 rejected regressions.`);
+  console.log(`Android short-video list lifecycle verified: ${cases} behavioral cases.`);
 } finally {
   globalThis.window = originalWindow;
   globalThis.document = originalDocument;

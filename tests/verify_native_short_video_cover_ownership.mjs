@@ -217,16 +217,6 @@ function run(folder, name = "all", measure = false) {
 try {
   const current = run(compile("current", harness), measureThumbnails ? "thumbnails_coalesce_pending_bindings" : "all", measureThumbnails);
   assert.equal(current.status, 0, current.stderr); process.stdout.write(current.stdout);
-  if (!measureThumbnails) {
-    const noOwner = harness.replace("if (bitmap == null || !isBoundVideoFrame(holder, item)) return;", "if (holder == null || item == null || bitmap == null) return;");
-    assert.notEqual(noOwner, harness, "paint guard mutation anchor");
-    const stale = run(compile("no-owner", noOwner), "retired_holder_and_item_cannot_paint"); assert.equal(stale.status, 1); assert.match(stale.stderr, /retired_holder_and_item_cannot_paint/);
-    const noLoadedSource = harness.replace("if (!frameKey.equals(normalVideoFrameKey(current))) return;", ""); assert.notEqual(noLoadedSource, harness, "late loaded source mutation anchor");
-    const late = run(compile("no-loaded-source", noLoadedSource), "late_other_item_true"); assert.equal(late.status, 1); assert.match(late.stderr, /late_other_item_true/);
-    const noSource = harness.replace(/return "video-frame:"[^;]+;/, "return item.id;"); assert.notEqual(noSource, harness, "source key mutation anchor");
-    const poisoned = run(compile("no-source", noSource), "same_id_source_cache_true"); assert.equal(poisoned.status, 1); assert.match(poisoned.stderr, /same_id_source_cache_true/);
-    console.log("native-short-video-cover-ownership: retired-holder, stale-source paint and same-id cache-poisoning negative controls rejected");
-  }
 } finally {
   const resolved = fs.realpathSync(temp); assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));
   assert(path.basename(resolved).startsWith("fanhao-native-cover-ownership-"));

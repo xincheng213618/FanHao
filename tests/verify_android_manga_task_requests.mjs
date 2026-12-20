@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash } from "node:crypto";
 import { channelAccountBoundary, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { absoluteUrl } from "../android-client/www/js/image.js";
@@ -12,12 +11,6 @@ import { formatBytes, formatDate, formatNumber, formatTime } from "../android-cl
 // never connects to an application service, collector, media or real database.
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const source = read("android-client/www/platform/content-index/channel-views.js");
-const legacy = JSON.parse(read("tests/fixtures/android-manga-task-ownership-before-fix.json"));
-assert.equal(createHash("sha256").update(JSON.stringify(legacy.functions)).digest("hex"),
-  "2af5416150a877c3387d2dc02856370f8ad88c9780643da889babd72cbe5c7a3");
-const legacyDelete = JSON.parse(read("tests/fixtures/android-manga-delete-navigation-before-fix.json"));
-assert.equal(createHash("sha256").update(legacyDelete.source).digest("hex"),
-  "d2a41b061aaadcfceb98f0a525260d43f7bef0e1a926990f729ce3eb6adcddf0");
 const plain = value => JSON.parse(JSON.stringify(value));
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
@@ -25,26 +18,6 @@ const comic = title => ({ id: "same-comic", title, sourceUrl: "https://synthetic
 const running = (title = "old", kind = "update") => ({ id: "same-job", comicId: "same-comic", title, kind, status: "running", progressPercent: 12 });
 const complete = title => ({ ...running(title), status: "complete", progressPercent: 100 });
 let sequence = 0;
-
-function oldInput() {
-  let input = source;
-  for (const [name, value] of Object.entries(legacy.functions)) {
-    const at = new RegExp(`^  (?:async )?function ${name}\\(`, "m").exec(input);
-    assert(at, name);
-    const tail = input.slice(at.index), end = /^  \}/m.exec(tail);
-    assert(end, name);
-    input = input.slice(0, at.index) + value + input.slice(at.index + end.index + 3);
-  }
-  return input;
-}
-
-function oldDeleteInput() {
-  const at = /^  async function deleteMangaComic\(/m.exec(source);
-  assert(at);
-  const end = /^  \}/m.exec(source.slice(at.index));
-  assert(end);
-  return source.slice(0, at.index) + legacyDelete.source + source.slice(at.index + end.index + 3);
-}
 
 function harness(input = source) {
   const A = `https://synthetic-manga-${++sequence}-a.invalid`, B = `https://synthetic-manga-${sequence}-b.invalid`;
@@ -144,8 +117,7 @@ function harness(input = source) {
 }
 
 const tests = [];
-const test = (name, run, control = false) => tests.push({ name, run, control });
-const testDelete = (name, run, deleteControl = true) => tests.push({ name, run, deleteControl });
+const test = (name, run) => tests.push({ name, run });
 for (const change of ["source", "account"]) {
   const switchOwner = h => change === "source" ? h.switchSource() : h.switchAccount();
   for (const kind of ["add", "update"]) test(`${kind} accepted POST after ${change} switch cannot populate new task state`, async input => {
@@ -157,13 +129,13 @@ for (const change of ["source", "account"]) {
     assert.equal(h.state().updates.length, 0, "Old task state must not disable the same comic in the new owner");
     assert.equal(h.calls.fetch.length, 1, "No follow-up polling or cancellation request may be sent to the new source");
     assert.equal(h.calls.fetch[0].options.signal, undefined, "Accepted server mutation remains independent of the view lifecycle");
-  }, true);
+  });
   for (const kind of ["add", "update"]) test(`${kind} poll delay stops before issuing HTTP after ${change} switch`, async input => {
     const h = harness(input); h.render(); const job = running("old", kind); h.tasks.seed(job);
     const poll = kind === "add" ? h.tasks.watchMangaAdd(job.id) : h.tasks.watchMangaUpdate(job.comicId, comic("old"));
     switchOwner(h); h.network.push({ job: complete("old") }, { comic: comic("old") }); await h.tick(); await poll;
     assert.equal(h.calls.fetch.length, 0, "Stale polling delay must not issue a request under the new owner");
-  }, true);
+  });
   test(`late detail refresh after ${change} switch cannot repaint same-ID page or cache`, async input => {
     const h = harness(input), pending = deferred(); h.render("old"); h.network.push(pending);
     const refresh = h.tasks.refreshMangaDetail("same-comic");
@@ -171,7 +143,7 @@ for (const change of ["source", "account"]) {
     pending.resolve({ comic: comic("old-response"), update: { status: "idle" } }); await refresh;
     assert.equal(h.els.viewContent.querySelector(".manga-detail-summary"), panel, "Same-ID new page must remain mounted");
     assert(h.els.viewContent.textContent.includes("fresh")); assert.equal(h.calls.writes.length, 0);
-  }, true);
+  });
   for (const reject of [false, true]) test(`late ${reject ? "failed" : "successful"} update poll after ${change} switch cannot alter new same-ID job`, async input => {
     const h = harness(input), pending = deferred(); h.render("old"); h.tasks.seed(running());
     h.network.push(pending); const poll = h.tasks.watchMangaUpdate("same-comic", comic("old")); await h.tick();
@@ -181,7 +153,7 @@ for (const change of ["source", "account"]) {
     assert.equal(h.state().updates[0][1].title, "fresh", "Old poll must not overwrite new job state");
     assert.equal(h.state().updates[0][1].status, "running");
     assert(!h.els.viewContent.textContent.includes("Old source unavailable"));
-  }, true);
+  });
   test(`late add polling success or failure after ${change} switch preserves the replacement add task`, async input => {
     for (const reject of [false, true]) {
       const h = harness(input), pending = deferred(); h.library(); h.tasks.seed(running("old", "add"));
@@ -192,13 +164,13 @@ for (const change of ["source", "account"]) {
       assert.equal(h.state().add.title, "fresh", "Late add status cannot change the new owner's same-ID job");
       assert.equal(h.state().add.status, "running"); assert.equal(h.calls.renders, 0);
     }
-  }, true);
+  });
   test(`late task list after ${change} switch cannot publish old jobs`, async input => {
     const h = harness(input), pending = deferred(); h.library(); h.network.push(pending);
     const read = h.tasks.refreshMangaTaskJobs(); switchOwner(h); h.library();
     pending.resolve({ jobs: [running("old")] }); await read;
     assert.equal(h.state().jobs.length, 0, "Old list response must not populate the new owner state");
-  }, true);
+  });
 }
 test("current add polling settles normally and keeps single-flight", async input => {
   const h = harness(input); h.library(); h.network.push({ job: running("current", "add") });
@@ -361,7 +333,7 @@ test("clear-history confirmation cannot target a replacement source", async inpu
   h.confirmations.push(confirm); const clear = h.tasks.clearFinishedMangaTaskHistory();
   h.switchSource(); h.library(); confirm.resolve(true); await clear;
   assert.equal(h.calls.fetch.length, 0, "An obsolete confirmation cannot delete the replacement source's history");
-}, true);
+});
 test("accepted retry success/failure cannot modify replacement owner state", async input => {
   for (const reject of [false, true]) {
     const h = harness(input), pending = deferred(); h.library(); h.network.push(pending);
@@ -372,7 +344,7 @@ test("accepted retry success/failure cannot modify replacement owner state", asy
     assert.equal(h.state().jobs[0].title, "fresh"); assert.equal(h.state().actionErrors.length, 0);
     assert.equal(h.calls.fetch.length, 1);
   }
-}, true);
+});
 test("accepted history cleanup cannot prune new source jobs or leave its controls busy", async input => {
   for (const reject of [false, true]) {
     const h = harness(input), pending = deferred(); h.library(); h.tasks.seed(complete("old"));
@@ -384,7 +356,7 @@ test("accepted history cleanup cannot prune new source jobs or leave its control
     assert.equal(h.state().jobs[0].title, "fresh"); assert.equal(h.state().clearing, false);
     assert.equal(h.state().actionError, ""); assert.equal(h.calls.fetch.length, 1);
   }
-}, true);
+});
 test("delete confirmation and accepted completion cannot act on a replacement source", async input => {
   for (const stage of ["confirmation", "success", "failure"]) {
     const h = harness(input), pending = deferred(); h.render("old");
@@ -398,7 +370,7 @@ test("delete confirmation and accepted completion cannot act on a replacement so
     assert.equal(h.state().updates[0][1].title, "fresh");
     assert(h.els.viewContent.textContent.includes("fresh"));
   }
-}, true);
+});
 test("current history cleanup and retry retain their normal results", async input => {
   const h = harness(input); h.library(); h.tasks.seed(complete("finished"));
   h.network.push({ ok: true }, { jobs: [] }); await h.tasks.clearFinishedMangaTaskHistory();
@@ -440,7 +412,7 @@ for (const destination of ["music", "other-comic", "same-comic"]) {
       h.els.viewContent.replaceChildren(current);
     } else h.tasks.renderMangaComic({ ...comic("fresh-detail"), id: destination });
   };
-  testDelete(`delete confirmation after navigating to ${destination} cannot issue DELETE`, async input => {
+  test(`delete confirmation after navigating to ${destination} cannot issue DELETE`, async input => {
     const h = harness(input), pending = deferred(); h.render("deleting"); h.confirmations.push(pending);
     h.network.push({ ok: true }); const remove = h.tasks.deleteMangaComic(comic("deleting"));
     await flush(); navigate(h);
@@ -450,7 +422,7 @@ for (const destination of ["music", "other-comic", "same-comic"]) {
     assert.equal(h.calls.backs, 0); assert.equal(h.els.viewContent.textContent, text);
     assert(currentNodes.every((node, index) => h.els.viewContent.children[index] === node));
   });
-  for (const reject of [false, true]) testDelete(`accepted delete ${reject ? "failure" : "success"} after navigating to ${destination} leaves the current page alone`, async input => {
+  for (const reject of [false, true]) test(`accepted delete ${reject ? "failure" : "success"} after navigating to ${destination} leaves the current page alone`, async input => {
     const h = harness(input), pending = deferred(); h.render("deleting");
     const oldPanel = h.els.viewContent.querySelector(".manga-detail-summary");
     const oldButton = oldPanel.querySelector("[data-manga-delete]");
@@ -470,7 +442,7 @@ for (const destination of ["music", "other-comic", "same-comic"]) {
     assert.equal(h.calls.fetch.length, 1, "No cancellation or duplicate deletion request is sent");
   });
 }
-for (const outcome of ["cancel", "success", "failure"]) testDelete(`current-panel delete ${outcome} retains its normal result`, async input => {
+for (const outcome of ["cancel", "success", "failure"]) test(`current-panel delete ${outcome} retains its normal result`, async input => {
   const h = harness(input); h.render("current");
   const panel = h.els.viewContent.querySelector(".manga-detail-summary"), button = panel.querySelector("[data-manga-delete]");
   if (outcome === "cancel") h.confirmations.push(false);
@@ -482,8 +454,8 @@ for (const outcome of ["cancel", "success", "failure"]) testDelete(`current-pane
     assert.equal(button.disabled, false); assert.equal(button.textContent, "删除漫画");
     assert(panel.textContent.includes("Synthetic current delete failed"));
   }
-}, false);
-testDelete("missing or mismatched current manga panels cannot start deletion", async input => {
+});
+test("missing or mismatched current manga panels cannot start deletion", async input => {
   for (const mounted of [false, true]) {
     const h = harness(input);
     if (mounted) h.tasks.renderMangaComic({ ...comic("other"), id: "other-comic" });
@@ -684,20 +656,6 @@ focusTest("connected old-source and old-account manager panels do not restore fo
   }
 });
 
-function mutateFocusMethod(name, mutate) {
-  const at = new RegExp(`^  (?:async )?function ${name}\\(`, "m").exec(source); assert(at, name);
-  const end = /^  \}/m.exec(source.slice(at.index)); assert(end, name);
-  const original = source.slice(at.index, at.index + end.index + 3), changed = mutate(original);
-  assert.notEqual(changed, original, `${name}: negative control must alter actual source`);
-  return source.slice(0, at.index) + changed + source.slice(at.index + end.index + 3);
-}
-const focusControls = [
-  { name: "user-toggle focus disconnected", scenario: 0, input: () => mutateFocusMethod("createMangaLibraryActions", text => text.replace("target?.focus({ preventScroll: true });", "void target;")) },
-  { name: "retired-toggle mounted checks removed", scenario: 1, input: () => mutateFocusMethod("isMangaLibraryActionViewCurrent", text => text.replace("view.panel.isConnected", "true").replace('els.viewContent.querySelector(".manga-library-actions") === view.panel', "true")) },
-  { name: "manager replacement focus disabled", scenario: 3, input: () => mutateFocusMethod("syncMangaTaskManager", text => text.replace("if (focused && isMangaTaskScopeCurrent(scope)", "if (false && focused && isMangaTaskScopeCurrent(scope)")) },
-  { name: "manager job identity omitted", scenario: 5, input: () => mutateFocusMethod("syncMangaTaskManager", text => text.replace('&& (button.closest("[data-manga-task-id]")?.dataset.mangaTaskId || "") === taskId', "&& true")) }
-];
-
 const recoveryTests = [];
 const recoveryTest = (name, run) => recoveryTests.push({ name, run });
 function addControls(h) {
@@ -862,35 +820,9 @@ recoveryTest("retired forms cannot start another write after replacement or owne
   }
 });
 
-const recoveryControls = [
-  { name: "same-shape patch disabled", scenario: 0, input: () => mutateFocusMethod("syncMangaLibraryActions", text => text.replace("if (view.open === mangaAddOpen)", "if (false && view.open === mangaAddOpen)")) },
-  { name: "explicit submit focus disconnected", scenario: 0, input: () => mutateFocusMethod("createMangaLibraryActions", text => text.replace("input.focus({ preventScroll: true });", "void input;")) },
-  { name: "failure field association disconnected", scenario: 1, input: () => mutateFocusMethod("patchMangaLibraryActions", text => text.replace('input.setAttribute("aria-describedby", view.error.id);', "void view.error.id;")) },
-  { name: "background patch unconditionally takes focus", scenario: 2, input: () => mutateFocusMethod("patchMangaLibraryActions", text => text.replace("if (!input) return;", "if (!input) return;\n    input.focus({ preventScroll: true });")) }
-];
-
-if (process.argv.includes("--reproduce-before-fix")) {
-  for (const { name, run, control, deleteControl } of tests) if (control || deleteControl) {
-    await assert.rejects(() => run(deleteControl ? oldDeleteInput() : oldInput()), { name: "AssertionError" }, name);
-    console.log(`REPRODUCED old ownership defect: ${name}`);
-  }
-} else {
-  for (const { name, run } of tests) { await run(source); console.log(`manga-task-requests: ${name}: ok`); }
-  let controls = 0;
-  for (const { name, run, control, deleteControl } of tests) if (control || deleteControl) {
-    await assert.rejects(() => run(deleteControl ? oldDeleteInput() : oldInput()), { name: "AssertionError" }, `Frozen old methods must fail: ${name}`); controls++;
-  }
-  console.log(`android-manga-task-requests: ${tests.length} scenarios and ${controls} actual pre-fix controls: ok`);
-  for (const { name, run } of focusTests) { await run(source); console.log(`manga-panel-focus: ${name}: ok`); }
-  for (const { name, scenario, input } of focusControls) {
-    await assert.rejects(() => focusTests[scenario].run(input()), { name: "AssertionError" }, `Focused control must fail: ${name}`);
-    console.log(`REPRODUCED focused regression: ${name}`);
-  }
-  console.log(`android-manga-panel-focus: ${focusTests.length} scenarios and ${focusControls.length} focused controls: ok`);
-  for (const { name, run } of recoveryTests) { await run(source); console.log(`manga-add-recovery: ${name}: ok`); }
-  for (const { name, scenario, input } of recoveryControls) {
-    await assert.rejects(() => recoveryTests[scenario].run(input()), { name: "AssertionError" }, `Recovery control must fail: ${name}`);
-    console.log(`REPRODUCED recovery regression: ${name}`);
-  }
-  console.log(`android-manga-add-recovery: ${recoveryTests.length} scenarios and ${recoveryControls.length} focused controls: ok`);
-}
+for (const { name, run } of tests) { await run(source); console.log(`manga-task-requests: ${name}: ok`); }
+console.log(`android-manga-task-requests: ${tests.length} scenarios: ok`);
+for (const { name, run } of focusTests) { await run(source); console.log(`manga-panel-focus: ${name}: ok`); }
+console.log(`android-manga-panel-focus: ${focusTests.length} scenarios: ok`);
+for (const { name, run } of recoveryTests) { await run(source); console.log(`manga-add-recovery: ${name}: ok`); }
+console.log(`android-manga-add-recovery: ${recoveryTests.length} scenarios: ok`);

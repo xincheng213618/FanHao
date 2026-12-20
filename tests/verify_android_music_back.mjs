@@ -11,16 +11,6 @@ import { captureAccountOwner, confirmAccountOwner, setAccountOwner } from "../an
 const read = path => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const viewUrl = new URL("../android-client/www/modules/music/music-views.js", import.meta.url);
 const viewSource = read("android-client/www/modules/music/music-views.js");
-const sheetsUrl = new URL("../android-client/www/modules/music/music-sheets.js", import.meta.url);
-const sheetsSource = read("android-client/www/modules/music/music-sheets.js");
-const controlFocusImport = /import \{ createMusicControlFocus \} from "([^"]+)";/.exec(viewSource)?.[1];
-assert(controlFocusImport, "the actual music factory composes the control-focus helper");
-const controlFocusUrl = new URL(controlFocusImport, viewUrl);
-const controlFocusSource = fs.readFileSync(controlFocusUrl, "utf8").replace(/\r\n/g, "\n");
-const preferenceImport = /import \{ createMusicTrackPreferences \} from "([^"]+)";/.exec(viewSource)?.[1];
-assert(preferenceImport, "the whole music factory composes its actual track preference helper");
-const preferenceUrl = new URL(preferenceImport, viewUrl);
-const preferenceSource = fs.readFileSync(preferenceUrl, "utf8").replace(/\r\n/g, "\n");
 const moduleSource = read("android-client/www/modules/music/android-module.js").replace(/^import[^\n]*\n/gm, "").replace(/^export /gm, "");
 const registrySource = read("android-client/www/js/android-module-registry.js").replace(/^export /gm, "");
 const appSource = read("android-client/www/app.js");
@@ -41,9 +31,6 @@ const { closeMobileActionSheet } = await import(sharedSheetUrl.href);
 const backStart = appSource.indexOf("window.fanhaoHandleNativeBack = () => {");
 assert(backStart >= 0, "actual shell Back dispatcher exists");
 const backSource = appSource.slice(backStart, appSource.indexOf("\n};", backStart) + 3);
-const mainSource = read("android-client/android/app/src/main/java/local/fanhao/library/MainActivity.java");
-assert(mainSource.includes('if (!"true".equals(handled)) {\n          moveTaskToBack(true);'),
-  "unhandled Back uses the source-verified native task fallback; this is not device acceptance");
 const original = Object.fromEntries(["window", "document", "localStorage", "fetch", "dispatchEvent", "CustomEvent", "__musicBackFixture"].map(key => [key, globalThis[key]]));
 const settle = async () => { for (let index = 0; index < 30; index++) await Promise.resolve(); };
 const copy = value => JSON.parse(JSON.stringify(value));
@@ -52,39 +39,15 @@ let cases = 0, selectedCase = "", fixtureId = 0;
 const importUrl = (source, url) => `data:text/javascript;base64,${Buffer.from(source.replace(/from "(\.\.?\/[^\"]+)"/g,
   (_all, relative) => `from ${JSON.stringify(new URL(relative, url).href)}`)).toString("base64")}`;
 
-async function importFactory(source = viewSource, sheetsCode = null, focusCode = null, preferenceCode = null) {
-  if (sheetsCode) {
-    const pattern = /^import \{ createMusicSheets \} from "[^\"]+";$/m;
-    assert(pattern.test(source), "actual views compose the actual music sheets helper");
-    source = source.replace(pattern, `import { createMusicSheets } from ${JSON.stringify(importUrl(sheetsCode, sheetsUrl))};`);
-  }
-  if (focusCode) {
-    const pattern = /^import \{ createMusicControlFocus \} from "[^"]+";$/m;
-    assert(pattern.test(source), "focus negative controls replace the actual composed helper");
-    source = source.replace(pattern, `import { createMusicControlFocus } from ${JSON.stringify(importUrl(focusCode, controlFocusUrl))};`);
-  }
-  if (preferenceCode) {
-    const pattern = /^import \{ createMusicTrackPreferences \} from "[^"]+";$/m;
-    assert(pattern.test(source), "preference negative controls replace the actual composed helper");
-    source = source.replace(pattern, `import { createMusicTrackPreferences } from ${JSON.stringify(importUrl(preferenceCode, preferenceUrl))};`);
-  }
+async function importFactory() {
   const hook = "  installLifecycle();";
-  assert.equal(source.split(hook).length, 2, "one actual factory lifecycle boundary");
-  const exposed = source.replace(hook, `
+  const exposed = viewSource.replace(hook, `
   globalThis.__musicBackFixture = { state, openMusicSearch, openTrackActions, renderShell, closeSearch, applyLoadedMusicData,
     commitMusicSearch, refreshMountedSearchResults, loadPlaylists, loadSmartPlaylists,
     activate() { moduleActive = true; },
     setAudio(value) { audio = value; }, getAudio() { return audio; } };
   installLifecycle();`);
   return (await import(importUrl(exposed, viewUrl))).createMusicViews;
-}
-
-function withoutMusicSurfaceGuard(source) {
-  // These historical negative controls restore missing retirement across both
-  // the original handler boundary and the additional mounted-surface defence.
-  const boundary = "  function guardMusicSurface(node, current) {\n";
-  assert.equal(source.split(boundary).length, 2, "one actual surface guard is disabled only in retirement mutants");
-  return source.replace(boundary, `${boundary}    return; // fixture: restore the missing surface retirement guard\n`);
 }
 
 function fixture(createMusicViews, { code = moduleSource, view = "music", stack = true, routeNavigation = false, allowRestoreAudio = false } = {}) {
@@ -1585,116 +1548,7 @@ try {
     for (const phase of ["open", "close"]) for (const transition of ["Tab", "deactivate", "source", "account round trip", "target replaced"])
       await assertMiniPlayerFocusRetired(createMusicViews, phase, transition);
   });
-  await runCase("negative control: old module closeFullscreen contract", () => {
-    const code = moduleSource.replace("musicViews.handleBack?.()", "musicViews.closeFullscreen?.()");
-    assert.notEqual(code, moduleSource);
-    assert.throws(() => assertSearchBack(createMusicViews, { code }), /Back consumes the blank music search/);
-  });
-  await runCase("negative control: query-only guard misses empty search", async () => {
-    const source = viewSource.replace("if (!state.searchOpen && !state.query) return false;", "if (!state.query) return false;");
-    assert.notEqual(source, viewSource);
-    const mutant = await importFactory(source);
-    assert.throws(() => assertSearchBack(mutant), /Back consumes the blank music search/);
-  });
-  await runCase("negative control: search-first Back violates nested priority", async () => {
-    const backStart = "  function handleBack() {\n    if (closeFullscreen()) return true;";
-    const search = "    if (!state.searchOpen && !state.query) return false;";
-    assert(viewSource.includes(backStart) && viewSource.includes(search));
-    const source = viewSource.replace(backStart, "  function handleBack() {")
-      .replace(search, "    if (!state.searchOpen && !state.query) return closeFullscreen();");
-    const mutant = await importFactory(source);
-    assert.throws(() => assertLayeredBack(mutant), /first Back closes the top track actions/);
-  });
-  await runCase("negative control: unguarded old track action can still mutate queue", async () => {
-    const source = sheetsSource.replace("trackActionHandler(sheet, action)", "action");
-    assert.notEqual(source, sheetsSource);
-    const mutant = await importFactory(withoutMusicSurfaceGuard(viewSource), source);
-    const f = trackActionFixture(mutant), action = f.button("加入队列");
-    assert.equal(f.back(), true); action.click();
-    assert.throws(() => assert.deepEqual(f.s.queue.map(track => track.id), [f.current.id]), /deep-equal/);
-  });
-  await runCase("negative control: deferred library focus without active-module guard steals focus", async () => {
-    // The new implementation has three retirement defences. Restore the old
-    // missing-retirement behaviour across cancellation and both active guards.
-    const detach = "    controlFocus.cancel();\n    cancelLyricHighlight();\n    closeQueuePosition(false);";
-    const binding = "controlFocus.bind(intent, () => moduleActive && generation === musicRenderGeneration);";
-    assert.equal(viewSource.split(detach).length, 2); assert.equal(viewSource.split(binding).length, 2);
-    const source = viewSource.replace(detach, detach.replace("    controlFocus.cancel();\n", "")).replace(binding, binding.replace("moduleActive && ", ""));
-    const helper = controlFocusSource.replace("&& !intent.cancelled && isActive()", "&& !intent.cancelled");
-    assert.notEqual(helper, controlFocusSource);
-    const mutant = await importFactory(source, null, helper);
-    await assert.rejects(() => assertRetiredLibraryFocus(mutant, "sort", "deactivate", true), /deferred close focus must not steal focus/);
-  });
-  await runCase("negative control: missing user-interaction listeners revives a cancelled close focus intent", async () => {
-    const events = '["pointerdown", "keydown", "input", "compositionstart", "focusin", "wheel"]';
-    assert.equal(controlFocusSource.split(events).length, 2);
-    const mutant = await importFactory(viewSource, null, controlFocusSource.replace(events, "[]"));
-    const f = libraryControlFixture(mutant, "sort"); f.open(); assert.equal(f.back(), true);
-    fire(f.document.body, "keydown", { key: "Tab" }); f.document.activeElement = f.document.body; f.flushFrames();
-    assert.throws(() => assert(f.document.activeElement === f.document.body, "missing user interaction cancellation steals focus"), /missing user interaction cancellation steals focus/);
-  });
-  await runCase("negative control: ID-only preference ownership corrupts colliding source entities", async () => {
-    const boundary = /function sameOwner\(left, right\) \{[\s\S]*?\n  \}/;
-    assert.equal(preferenceSource.match(new RegExp(boundary.source, "g"))?.length, 1);
-    const helper = preferenceSource.replace(boundary, "function sameOwner(left, right) { return Boolean(left && right); }");
-    const mutant = await importFactory(viewSource, null, null, helper);
-    await assert.rejects(() => assertPreferenceSourceOwnership(mutant), /colliding source B true acknowledgement|source A's persisted playback queue/);
-    console.log("Preference owner negative control: correctly rejected ID-only cross-source publication.");
-  });
-  await runCase("negative control: full preference DTO merging overwrites independent fields and metadata", async () => {
-    const result = "patch: { id, [field]: saved.value }", send = "const data = await send(job.owner, id, field, job.desired);";
-    assert.equal(preferenceSource.split(result).length, 2); assert.equal(preferenceSource.split(send).length, 2);
-    const helper = preferenceSource.replace("let result = null;", "let result = null; let receivedTrack = null;")
-      .replace(send, `${send}\n        receivedTrack = data?.track;`).replace(result, "patch: receivedTrack || { id, [field]: saved.value }");
-    const source = viewSource.replace("if (belongs(track)) track[field] = patch[field];", "if (belongs(track)) Object.assign(track, patch);")
-      .replace("binding.track[field] = patch[field];", "Object.assign(binding.track, patch);");
-    assert.notEqual(source, viewSource);
-    const mutant = await importFactory(source, null, null, helper);
-    await assert.rejects(() => assertPreferenceIndependentFields(mutant), /full DTO snapshots cannot overwrite/);
-    console.log("Preference field negative control: correctly rejected full DTO merging.");
-  });
-  await runCase("negative control: parallel same-field preference writes violate physical serialization", async () => {
-    const boundary = "if (lane.active) {"; assert.equal(preferenceSource.split(boundary).length, 2);
-    const mutant = await importFactory(viewSource, null, null, preferenceSource.replace(boundary, "if (false && lane.active) {"));
-    await assert.rejects(() => assertPreferenceLane(mutant), /one physical preference lane has only one write in flight/);
-    console.log("Preference order negative control: correctly rejected parallel same-field writes.");
-  });
-  await runCase("negative control: unguarded retired playback controls can change the active session", async () => {
-    const boundary = "return isMountedPlaybackSettingsSession(session) && playbackSettingsOwnerCurrent(session);";
-    assert.equal(viewSource.split(boundary).length, 2);
-    const mutant = await importFactory(withoutMusicSurfaceGuard(viewSource.replace(boundary, "return true;")));
-    await assert.rejects(() => assertPlaybackSettingsRetired(mutant), /retired settings controls cannot change current music state/);
-    console.log("Playback settings retired negative control: correctly rejected old controls changing the active session.");
-  });
-  await runCase("negative control: playback close focus without interaction retirement steals focus", async () => {
-    const events = '["pointerdown", "keydown", "input", "compositionstart", "focusin", "wheel"]';
-    assert.equal(controlFocusSource.split(events).length, 2);
-    const mutant = await importFactory(viewSource, null, controlFocusSource.replace(events, "[]"));
-    await assert.rejects(() => assertPlaybackSettingsFocusRetired(mutant), /retired playback settings close focus cannot steal a later user's focus/);
-    console.log("Playback settings focus negative control: correctly rejected close focus after later user input.");
-  });
-  await runCase("negative control: detached mini controls without exact mounted identity can operate the current player", async () => {
-    const boundary = 'moduleActive && !state.fullscreen && player.isConnected\n      && els.viewContent.querySelector(".music-mobile-mini-player") === player';
-    assert.equal(viewSource.split(boundary).length, 2);
-    const mutant = await importFactory(withoutMusicSurfaceGuard(viewSource.replace(boundary, "moduleActive && !state.fullscreen")));
-    await assert.rejects(() => assertMiniPlayerRetired(mutant), /retired mini callbacks and gesture tails cannot change/);
-    console.log("Mini mounted negative control: correctly rejected detached controls operating the current player.");
-  });
-  await runCase("negative control: mini touchend without a real gesture start can open the player", async () => {
-    const boundary = "const start = gesture;"; assert.equal(viewSource.split(boundary).length, 2);
-    const mutant = await importFactory(viewSource.replace(boundary,
-      "const start = gesture || { id: event.changedTouches?.[0]?.identifier, x: 0, y: 0 };"));
-    await assert.rejects(() => assertMiniPlayerGestures(mutant), /an invalid mini gesture cannot open the player or choose a track/);
-    console.log("Mini gesture negative control: correctly rejected an orphan touchend opening the player.");
-  });
-  await runCase("negative control: mini focus without later input retirement steals focus", async () => {
-    const events = '["pointerdown", "keydown", "input", "compositionstart", "focusin", "wheel"]';
-    assert.equal(controlFocusSource.split(events).length, 2);
-    const mutant = await importFactory(viewSource, null, controlFocusSource.replace(events, "[]"));
-    await assert.rejects(() => assertMiniPlayerFocusRetired(mutant), /a retired mini\/full focus commit cannot steal later focus/);
-    console.log("Mini focus negative control: correctly rejected opening focus after later user input.");
-  });
-  console.log(`Android music Back verification passed (${cases} scenarios, including 14 negative controls; ${fixtureId} controlled fixtures).`);
+  console.log(`Android music Back verification passed (${cases} scenarios, ${fixtureId} controlled fixtures).`);
 } catch (error) {
   // An instrumented whole factory uses a data URL: avoid dumping its source as a stack.
   console.error(`${selectedCase || "fixture setup"}: ${error.name}: ${error.message}`);

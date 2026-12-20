@@ -8,7 +8,7 @@ import { createImageLibraryService } from "../src/modules/content-index/server/i
 const executable = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(executable, "Chrome or Edge is required for the Android collection fixture");
-const baseline = process.argv.includes("--baseline"), count = 5600;
+const count = 5600;
 const rows = Array.from({ length: count * 2 }, (_, i) => {
   const index = Math.floor(i / 2), collection = `合成收藏 ${String(index + 1).padStart(4, "0")}`;
   return { id: `synthetic-album-${i + 1}`, title: `${collection} 第 ${i % 2 + 1} 期`,
@@ -73,12 +73,6 @@ try {
           collectionRows: data.items.reduce((sum, item) => sum + (item.collections?.length ?? 1), 0), gzip, brotli });
         await route.fulfill({ contentType: "application/json", body });
       });
-      if (baseline) await page.route(url => url.pathname.endsWith("/platform/content-index/channel-views.js"), async route => {
-        const response = await route.fetch(), body = await response.text();
-        const marker = 'const collectionPage = normalizedMode === "photo" && photoView === "collections" && !collection && !query;';
-        assert.equal(body.split(marker).length, 2, "baseline changes only whether Android opts into the flat collection protocol");
-        await route.fulfill({ response, body: body.replace(marker, "const collectionPage = false;") });
-      });
       await page.addInitScript(() => {
         const observer = new MutationObserver(() => {
           if (!document.querySelector(".photo-collection-card")) return;
@@ -93,9 +87,9 @@ try {
       assert.deepEqual(errors, []);
       assert.equal(requests.length, 1);
       const request = requests[0];
-      assert.equal(request.url.searchParams.get("collectionPage"), baseline ? null : "1");
+      assert.equal(request.url.searchParams.get("collectionPage"), "1");
       const locale = await page.evaluate(() => new Intl.Collator().resolvedOptions().locale);
-      if (!baseline) assert.equal(request.url.searchParams.get("collectionLocale"), locale);
+      assert.equal(request.url.searchParams.get("collectionLocale"), locale);
       const limit = Number(request.url.searchParams.get("limit"));
       assert.equal(await cards.count(), limit);
       const expectedUrl = new URL(request.url);
@@ -110,8 +104,8 @@ try {
     } finally { await page.close(); }
   }
   const medianMs = samples.map(row => row.firstCardMs).toSorted((a, b) => a - b)[1];
-  console.log(JSON.stringify({ baseline, count, samples, medianMs }));
-  if (!baseline) await verifyPagingAndCompatibility(origin, entry);
+  console.log(JSON.stringify({ count, samples, medianMs }));
+  await verifyPagingAndCompatibility(origin, entry);
 } finally {
   await browser?.close(); service.kill("SIGTERM"); await Promise.race([exited, delay(3000)]);
 }

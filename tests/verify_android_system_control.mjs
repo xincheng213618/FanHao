@@ -301,6 +301,7 @@ for (const change of ["account", "route", "replace"]) {
   assert.match(h.state.prompts[0].message, /立即关机.*无法撤销/);
   assert.doesNotMatch(h.state.prompts[0].message, /60 秒/);
 }
+// The isolated controls do not mount the host. Keep the server change and hidden power-action guards.
 const appSource = fs.readFileSync(new URL("../android-client/www/app.js", import.meta.url), "utf8");
 const css = fs.readFileSync(new URL("../android-client/www/modules/tools/styles.css", import.meta.url), "utf8");
 assert.match(appSource.match(/function updateServer\([^]*?\n\}/)[0], /toolViews\?\.refreshComputerControlAccess\?\.\(\)/, "changing the connected server must refresh the local controls");

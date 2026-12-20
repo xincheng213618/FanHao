@@ -17,23 +17,8 @@ const shortSource = fs.readFileSync(path.join(root, "src/apps/short-video-server
 const mainStart = mainSource.indexOf("const serverHost = createServerHost({");
 const mainEnd = mainSource.indexOf("\nserverHost.listen();", mainStart);
 assert(mainStart >= 0 && mainEnd > mainStart);
-let mainComposition = mainSource.slice(mainStart, mainEnd);
-let shortComposition = shortSource.replace(/^import .+;\n/gm, "").replace("export async function startShortVideoServer", "return async function startShortVideoServer");
-if (process.argv.includes("--legacy-cleanup")) {
-  const guard = "try { await closeResource(); } catch (error) { failures.push(error); }";
-  assert.equal(mainComposition.split(guard).length, 2);
-  mainComposition = mainComposition.replace(guard, "await closeResource();");
-}
-if (process.argv.includes("--without-static-lifecycle")) {
-  assert.equal(mainComposition.split("staticFiles.beginStop();").length, 2);
-  assert.equal(mainComposition.split("() => staticFiles.stop()").length, 2);
-  mainComposition = mainComposition.replace("staticFiles.beginStop();", "").replace("() => staticFiles.stop()", "() => undefined");
-}
-if (process.argv.includes("--legacy-startup-cleanup")) {
-  const start = shortComposition.lastIndexOf("  } catch (error) {");
-  assert(start > 0);
-  shortComposition = shortComposition.slice(0, start) + "  } catch (error) { await registry.stop(); auth.closeAccounts(); throw error; }\n}";
-}
+const mainComposition = mainSource.slice(mainStart, mainEnd);
+const shortComposition = shortSource.replace(/^import .+;\n/gm, "").replace("export async function startShortVideoServer", "return async function startShortVideoServer");
 
 function deferred() {
   let resolve, reject;

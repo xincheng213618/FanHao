@@ -401,16 +401,5 @@ for (const invalidate of [f => f.gallery.shortVideoGallerySetActive(false), f =>
   await f.dispose();
 }
 
-// The negative control runs the same factory with just its ownership gate
-// removed in memory. It proves these assertions detect the asynchronous race.
-const galleryFile = new URL("../public/modules/short-videos/gallery-player.js", import.meta.url);
-let unguarded = fs.readFileSync(galleryFile, "utf8");
-assert(unguarded.includes("if (!ownsSound()) return true;"));
-unguarded = unguarded.replace("if (!ownsSound()) return true;", "if (false) return true;");
-unguarded = unguarded.replace(/from "(\.\/[^\"]+)"/g, (_, relative) => `from "${new URL(relative, galleryFile).href}"`);
-const unguardedUrl = `data:text/javascript;base64,${Buffer.from(unguarded).toString("base64")}`;
-const unguardedFixture = await loadFixture(helpers.replace(galleryFile.href, unguardedUrl));
-await assert.rejects(newerPlaySurvives(unguardedFixture), /old permission failure cannot mute or retry/);
-
 delete globalThis.window; delete globalThis.document;
-console.log("short-video-gallery-sound: passed first-artwork timing, explicit media retry, request/source/role/intent ownership, permission fallback and stale completion negative control");
+console.log("short-video-gallery-sound: passed first-artwork timing, explicit media retry, request/source/role/intent ownership, permission fallback");

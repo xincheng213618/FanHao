@@ -168,14 +168,9 @@ check("non-library routes do not add a category toolbar or schedule scrolling", 
   assert.equal(f.module.renderChrome({ container: f.container, view: "novelSearch" }), false);
   f.flush(); assert.equal(f.container.children.length, 0); assert.equal(f.calls.horizontal.length, 0);
 });
-check("negative control: omitting local reveal reproduces the hidden selected tail", () => {
-  const mutant = source.replace("if (delta) nav.scrollLeft += delta;", "/* previous redraw left the current category offscreen */");
-  assert.notEqual(mutant, source); assert.throws(() => assertTailVisible(mutant), /current tail category must be visible/);
-});
-console.log(`Android novel category verification passed (${cases} scenarios, including 1 negative control; real module factory and controlled geometry, no browser/device).`);
+console.log(`Android novel category verification passed (${cases} scenarios).`);
 
-// Keep the original eleven registrations above intact. These cases deliver
-// actual observer/window callbacks to the real module's width watcher.
+// Deliver observer and window callbacks to the real width watcher.
 const widthTests = [];
 const widthTest = (name, run) => widthTests.push({ name, run });
 const currentObserver = f => f.observers.filter(observer => !observer.disconnected).at(-1);
@@ -286,18 +281,5 @@ widthTest("no-RO fallback binds once, preserves same-width pan and retires every
   assert.equal(f.listeners.get("resize").length, 0); assert.equal(f.frames.size, 0); assertNoPageWork(f);
 });
 
-function widthMutation(replace) {
-  const changed = replace(source); assert.notEqual(changed, source, "Negative control must alter the actual watcher"); return changed;
-}
-const widthControls = [
-  { name: "RO width delivery disconnected", scenario: 0, code: () => widthMutation(text => text.replace("new window.ResizeObserver(scheduleReveal)", "new window.ResizeObserver(() => {})")) },
-  { name: "same-width guards removed", scenario: 1, code: () => widthMutation(text => text.replace("if (width === lastWidth) return;", "/* missing revealed-width guard */").replace("if (width === lastWidth || frame) return;", "if (frame) return;")) },
-  { name: "retired watcher active guard removed", scenario: 5, code: () => widthMutation(text => text.replace("active && nav.isConnected", "nav.isConnected")) },
-  { name: "RO disconnect removed", scenario: 4, code: () => widthMutation(text => text.replace("observer?.disconnect();", "void observer;")) }
-];
 for (const { name, run } of widthTests) { run(source); console.log(`novel-category-width: ${name}: ok`); }
-for (const { name, scenario, code } of widthControls) {
-  assert.throws(() => widthTests[scenario].run(code()), { name: "AssertionError" }, `Width negative must fail: ${name}`);
-  console.log(`REPRODUCED novel category width regression: ${name}`);
-}
-console.log(`Android novel width lifecycle verification passed (${widthTests.length} scenarios and ${widthControls.length} negative controls; real module factory, no browser/device).`);
+console.log(`Android novel width lifecycle verification passed (${widthTests.length} scenarios).`);

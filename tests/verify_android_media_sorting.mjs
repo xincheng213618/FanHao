@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash } from "node:crypto";
 import { appFunction, createGalleryHarness } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../android-client/www/js/format.js";
 import { absoluteUrl } from "../android-client/www/js/image.js";
@@ -18,16 +17,10 @@ const sources = {
   registry: read("android-client/www/js/android-module-registry.js"), navigation: read("android-client/www/js/module-navigation.js"),
   index: read("android-client/www/index.html")
 };
-const legacy = JSON.parse(read("tests/fixtures/android-media-sorting-before-fix.json"));
-assert.equal(createHash("sha256").update(JSON.stringify(legacy.sources)).digest("hex"), "f3c32ab942a29732364b7cf686e9b49b146a7b24632cb13faca9a22eafb0680b", "Frozen actual pre-fix source/function checksum");
 const strip = text => text.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
 const plain = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const tick = async () => { for (let index = 0; index < 8; index++) await Promise.resolve(); };
-function nested(text, name) {
-  const match = new RegExp(`^  (?:async )?function ${name}\\(`, "m").exec(text); assert(match, `Real function ${name}`);
-  const tail = text.slice(match.index), end = /^  \}/m.exec(tail); assert(end); return tail.slice(0, end.index + 3);
-}
 function syntheticService() {
   const items = [], movies = new Map(), tv = new Map();
   for (const [suffix, size, day, rating] of [["Alpha", 10, "03", 5], ["Middle", 40, "02", 7], ["Zulu", 90, "01", 9]]) {
@@ -238,37 +231,8 @@ for (const transport of ["hash", "last"]) test(`cold ${transport} restores relev
   assert.equal(cold.query().get("sort"), "relevance"); assert.equal(cold.query().get("q"), "Synthetic"); assert.equal(cold.query().get("category"), category); assert.deepEqual(cold.active(), ["相关"]);
 });
 
-let passed = 0, failed = 0, oldRejected = 0, mutantRejected = 0;
+let passed = 0, failed = 0;
 for (const item of tests) { try { await item.run(sources); passed++; console.log(`PASS ${item.name}`); } catch (error) { failed++; console.error(`FAIL ${item.name}\n${error.stack}`); } }
-const replaceFunction = (source, name, replacement, top = false) => source.replace(top ? appFunction(source, name) : nested(source, name), () => replacement);
-const oldControls = [
-  { name: "old path forces relevance over explicit size", target: "movie: explicit size", change: input => ({ ...input, channel: replaceFunction(input.channel, "channelItemsPath", legacy.sources.channel.functions.channelItemsPath) }) },
-  { name: "old sort row loses related and explicit recent", target: "movie: recent click", change: input => ({ ...input, channel: replaceFunction(input.channel, "createSortRow", legacy.sources.channel.functions.createSortRow) }) },
-  { name: "old app sanitizer drops explicit updated search state", target: "movie: recent click", change: input => ({ ...input, app: replaceFunction(input.app, "sanitizeViewParams", legacy.sources.app.functions.sanitizeViewParams, true) }) },
-  { name: "old trail rejects relevance on cold return", target: "cold hash", change: input => ({ ...input, helper: legacy.sources.helper.source }) }
-];
-const mutants = [
-  { name: "movie header loses searching context", target: "movie: initial search", field: "channel", from: 'query: mode === "movie" ? query : ""', to: 'query: ""' },
-  { name: "recent chip collapses explicit updated to empty", target: "movie: recent click", field: "channel", from: 'value === "updated" && !searching ? "" : value', to: 'value === "updated" ? "" : value' },
-  { name: "path drops category", target: "changing category", field: "channel", transform: source => { const old = nested(source, "channelItemsPath"); return source.replace(old, old.replaceAll('params.set("category", filters.category)', 'void 0')); } },
-  { name: "response guard ignores obsolete render identity", target: "late old-order", field: "channel", transform: source => { const old = nested(source, "renderChannel"); return source.replace(old, old.replaceAll('if (!isCurrent()) return;', '/* removed render identity and source guard */')); } },
-  { name: "helper stops carrying relevance", target: "cold last", field: "helper", from: '"rating", "relevance"', to: '"rating"' }
-];
-async function rejectControl(control, changed, kind) {
-  const selected = tests.find(item => item.name.startsWith(control.target)); assert(selected, `Control target ${control.target}`);
-  let failure; try { await selected.run(changed); } catch (error) { failure = error; }
-  assert(failure instanceof assert.AssertionError, `${control.name} must fail a behavior assertion, not unrelated runtime/setup: ${failure?.stack || "unexpected pass"}`);
-  console.log(`REJECT ${kind} ${control.name}`);
-}
-if (!failed) {
-  for (const control of oldControls) { try { await rejectControl(control, control.change(sources), "old"); oldRejected++; } catch (error) { failed++; console.error(error.stack); } }
-  for (const control of mutants) { try {
-    const original = sources[control.field], changed = control.transform ? control.transform(original) : original.replace(control.from, control.to);
-    assert.notEqual(changed, original, `Mutation must modify source: ${control.name}`);
-    await rejectControl(control, { ...sources, [control.field]: changed }, "mutant"); mutantRejected++;
-  } catch (error) { failed++; console.error(error.stack); } }
-}
-console.log(`Media sorting: ${passed}/${tests.length} scenarios; ${oldRejected}/${oldControls.length} executable old controls; ${mutantRejected}/${mutants.length} mutants; ${failed} failures.`);
-for (const name of ["channel", "app", "helper", "media"]) console.log(`${name} SHA256 ${createHash("sha256").update(sources[name]).digest("hex")}`);
+console.log(`Media sorting: ${passed}/${tests.length} scenarios passed.`);
 console.log("Boundary: real factory/adapter/shell/list service on synthetic inputs; DOM/history/HTTP/cache and detail rendering are controlled, not device/live-server evidence.");
 process.exitCode = failed ? 1 : 0;

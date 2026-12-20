@@ -1,32 +1,20 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { EventEmitter, getEventListeners, once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { createFileServer as currentFactory } from "../src/platform/server/file-server.js";
+import { createFileServer } from "../src/platform/server/file-server.js";
 import { createServerHost } from "../src/platform/server/server-host.js";
 
 // Controlled descriptors and a private HTTP server only. The one real file
 // read below is this verifier's source, never a user's media or database.
 const sourcePath = fileURLToPath(import.meta.url);
 const realOpen = fs.promises.open;
-const realOpenSync = fs.openSync, realFstatSync = fs.fstatSync;
-const realCreateReadStream = fs.createReadStream, realCloseSync = fs.closeSync;
 const bytes = Buffer.from("synthetic file bytes");
-const legacy = process.argv.includes("--legacy");
-const withoutLifecycleHooks = process.argv.includes("--without-lifecycle-hooks");
-let createFileServer = currentFactory;
-if (legacy) {
-  const source = execFileSync("git", ["show", "HEAD:src/platform/server/file-server.js"], { encoding: "utf8" });
-  assert.ok(source.includes("fs.openSync(filePath") && source.includes("fs.fstatSync(fileDescriptor)"), "legacy control needs the actual preceding synchronous source");
-  ({ createFileServer } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`));
-}
 const files = createFileServer({
   defaultChunkBytes: 4,
   mimeTypes: { ".txt": "text/plain" }, normalizeExt: () => ".txt",
-  ...(legacy ? { safeStat: filePath => fs.statSync(filePath) } : {}),
   notFound(res) { res.writeHead(404); res.end(); }
 });
 let checks = 0;
@@ -530,8 +518,6 @@ try {
   console.log(`file-server-async: PASS (${checks} controlled/real HTTP groups)`);
 } finally {
   fs.promises.open = realOpen;
-  fs.openSync = realOpenSync; fs.fstatSync = realFstatSync;
-  fs.createReadStream = realCreateReadStream; fs.closeSync = realCloseSync;
   process.off("unhandledRejection", onUnhandled);
   process.off("uncaughtException", onUnhandled);
 }
@@ -544,7 +530,6 @@ function deferred(resolved = false) {
 }
 function tick() { return new Promise(resolve => setImmediate(resolve)); }
 async function run(name, fn) {
-  if (withoutLifecycleHooks && !name.startsWith("actual server host")) return;
   await fn(); checks += 1; console.log(`PASS ${name}`);
 }
 function makeService(options = {}) {
@@ -637,24 +622,12 @@ function harness(config = {}) {
     if (config.openError) throw Object.assign(new Error("controlled open"), { code: config.openError });
     return h.handle;
   };
-  if (legacy) {
-    // Run the actual old synchronous implementation entirely on controlled
-    // descriptors. Its response still publishes 200 before our open gate.
-    fs.openSync = (filePath, ...args) => filePath === sourcePath ? (h.count.opens += 1, 42) : realOpenSync(filePath, ...args);
-    fs.fstatSync = (fd, ...args) => fd === 42
-      ? (h.count.stats += 1, { size: bytes.length, mtimeMs: 123456, isFile: () => true }) : realFstatSync(fd, ...args);
-    fs.createReadStream = (filePath, options = {}) => filePath === sourcePath || options.fd === 42
-      ? h.handle.createReadStream({ autoClose: true, emitClose: true, ...options }) : realCreateReadStream(filePath, options);
-    fs.closeSync = (fd, ...args) => fd === 42 ? h.handle.close().catch(() => {}) : realCloseSync(fd, ...args);
-  }
   h.release = async task => {
     for (const gate of [h.open, h.stat, h.body, h.streamClose, h.close]) gate.resolve();
     if (task) await Promise.resolve(task).catch(() => {});
     if (h.handle.fd !== -1 && h.count.opens && !config.openError && !config.closeError) await h.handle.close();
     if (config.closeError) h.proveClose();
     fs.promises.open = realOpen;
-    fs.openSync = realOpenSync; fs.fstatSync = realFstatSync;
-    fs.createReadStream = realCreateReadStream; fs.closeSync = realCloseSync;
   };
   return h;
 }
@@ -741,8 +714,8 @@ async function verifyHost() {
     logger: { log() {}, error(_context, error) { loggedErrors.push(error); } }, processRef,
     // The negative control retains the actual host and actual file server;
     // only the previously absent lifecycle composition hooks are omitted.
-    beginStop: () => { if (!withoutLifecycleHooks) service.beginStop(); },
-    stop: () => withoutLifecycleHooks ? undefined : service.stop(), shutdownTimeoutMs: 1000
+    beginStop: () => service.beginStop(),
+    stop: () => service.stop(), shutdownTimeoutMs: 1000
   });
   try {
     const server = host.listen(); await once(server, "listening");

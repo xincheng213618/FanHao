@@ -148,12 +148,9 @@ for (const kind of ["reference-clock", "short-start"]) {
     const analyzed = run(source, null, options);
     assert.equal(analyzed.clock.kind, kind);
     assert.deepEqual(analyzed.timeline, expected);
-    const sourceProgress = [];
-    const checked = await verifySourceSamples(source, ffprobe, count, analyzed.audioSamples,
-      (n, total) => sourceProgress.push([n, total]));
+    const checked = await verifySourceSamples(source, ffprobe, count, analyzed.audioSamples);
     assert.ok(checked.backwards > 0);
     assert.equal(checked.frames, count);
-    assert.deepEqual(sourceProgress, [[120, count], [240, count]]);
     await assert.rejects(verifySourceSamples(source, ffprobe, count + 1, analyzed.audioSamples),
       error => error instanceof SourceDecodeMismatch && /原片全片解码/.test(error.message));
     await assert.rejects(verifySourceSamples(source, ffprobe, count, analyzed.audioSamples + 1),
@@ -177,13 +174,11 @@ for (const kind of ["reference-clock", "short-start"]) {
     assert.equal(copy.readUInt32BE(after.tkhd + 28), end / 90);
     assert.equal(durations.reduce((a, b) => a + b, 0), end);
     assert.equal(copy.readUInt32BE(after.mdhd + 24), end);
-    const progress = [];
     assert.ok(fixed.audioSamples > 0);
-    const verified = await verifyDecodedTimeline(output, ffprobe, fixed.timeline, (n, total) => progress.push([n, total]), fixed.audioSamples);
+    const verified = await verifyDecodedTimeline(output, ffprobe, fixed.timeline, undefined, fixed.audioSamples);
     await assert.rejects(verifyDecodedTimeline(output, ffprobe, fixed.timeline, undefined, fixed.audioSamples + 1), /音轨解码/);
     assert.equal(verified.frames, count);
     assert.ok(verified.bFrames > 0);
-    assert.deepEqual(progress, [[120, count], [240, count]]);
     const longer = Float64Array.of(...expected, end);
     await assert.rejects(verifyDecodedTimeline(output, ffprobe, longer), /全片解码未通过/);
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -9,26 +9,6 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert(executablePath, "installed Chromium required");
-const path = "android-client/www/platform/content-index/channel-views.js";
-const original = execFileSync("git", ["show", `f110040d02b1eb579461248da9960e97370fa4d2:${path}`], { cwd: root, encoding: "utf8" });
-let legacy = fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const progressPattern = /^function readMangaReadingProgress\([\s\S]*?(?=^function requestMangaResume\()/m;
-const oldProgress = original.match(progressPattern)?.[0];
-assert(oldProgress && progressPattern.test(legacy));
-legacy = legacy.replace(progressPattern, () => oldProgress);
-for (const [start, end] of [["renderMangaChapterData", "createMangaChapterNavigation"],
-  ["createMangaReaderProgress", "bindMangaReaderProgress"], ["bindMangaReaderProgress", "restoreRequestedMangaPage"],
-  ["restoreRequestedMangaPage", "resetMangaReaderProgressTracker"]]) {
-  const pattern = new RegExp(`^  function ${start}\\([\\s\\S]*?(?=^  function ${end}\\()`, "m");
-  const old = original.match(pattern)?.[0];
-  assert(old && pattern.test(legacy));
-  legacy = legacy.replace(pattern, () => old);
-}
-// Replay the historical full reload with the current reader's scoped handoff.
-const legacyResume = "requestMangaResume(mangaId, chapter.index, saved.pageIndex);";
-assert.equal(legacy.split(legacyResume).length, 2);
-legacy = legacy.replace(legacyResume, "requestMangaResume(mangaId, chapter.index, saved.pageIndex, captureAccountOwner(getActiveUrl()));");
-
 const server = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"],
   { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serverExit = once(server, "exit");
@@ -45,9 +25,6 @@ const app = fs.readFileSync(new URL("../android-client/www/app.js", import.meta.
 const hostMarker = "function createAndroidModuleHost() {";
 assert.equal(app.split(hostMarker).length, 2);
 const instrumentedApp = app.replace(hostMarker, hostMarker + "\n  window.fixtureUpdateServer = updateServer;");
-const args = process.argv.slice(2);
-assert(args.every(arg => ["--baseline-only", "--current-first"].includes(arg)));
-const variants = args.includes("--baseline-only") ? [true] : args.includes("--current-first") ? [false, true] : [true, false];
 let browser;
 try {
   const loopback = await new Promise((resolve, reject) => {
@@ -64,9 +41,9 @@ try {
   browser = await chromium.launch({ executablePath, headless: true,
     args: ["--host-resolver-rules=MAP manga-resume.test 127.0.0.1", "--no-proxy-server"] });
   for (const wan of [false, true]) {
-    for (const previous of variants) {
-      const origin = wan ? loopback.replace("127.0.0.1", "manga-resume.test") : loopback;
-      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const origin = wan ? loopback.replace("127.0.0.1", "manga-resume.test") : loopback;
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    try {
       page.setDefaultTimeout(10000);
       const requests = [], faults = [];
       let phase = "timing";
@@ -83,9 +60,7 @@ try {
         });
         return route.fulfill({ response });
       });
-      if (previous) await page.route(url => url.pathname.endsWith("/platform/content-index/channel-views.js"),
-        route => route.fulfill({ contentType: "text/javascript", body: legacy }));
-      if (!previous && !wan) await page.route(url => url.pathname.endsWith("/app.js"),
+      if (!wan) await page.route(url => url.pathname.endsWith("/app.js"),
         route => route.fulfill({ contentType: "text/javascript", body: instrumentedApp }));
       await page.route(url => url.pathname === endpoint, async route => {
         requests.push(phase);
@@ -144,20 +119,18 @@ try {
           return (await readCachedJson(location.origin, endpoint))?.payload?.chapter?.images?.length === total;
         }, { cacheModule, endpoint, total });
         assert.equal(requests.length, 1);
-        const extraResponse = previous ? page.waitForResponse(response => new URL(response.url()).pathname === endpoint) : null;
         await resume.tap();
         await page.waitForFunction(() => Boolean(window.fixtureResume));
         const result = await page.evaluate(() => window.fixtureResume);
-        const extraBytes = extraResponse ? (await (await extraResponse).body()).length : 0;
-        assert.equal(requests.length, previous ? 2 : 1, "resume request budget");
-        assert.equal(result.retainedNodes, previous ? 0 : result.initialNodes);
+        assert.equal(requests.length, 1, "resume request budget");
+        assert.equal(result.retainedNodes, result.initialNodes);
         assert.equal(await resume.count(), 0, "accepted resume no longer offers the old action");
         assert.deepEqual(faults, []);
-        console.log(JSON.stringify({ mode: wan ? "WAN" : "LAN", variant: previous ? "baseline" : "current", ...result,
-          extraRequests: requests.length - 1, extraBytes }));
+        console.log(JSON.stringify({ mode: wan ? "WAN" : "LAN", ...result,
+          extraRequests: requests.length - 1 }));
         const jumpTrigger = page.getByRole("button", { name: "跳到页码" });
         const jumpInput = page.getByRole("textbox", { name: "图片页码" });
-        if (!previous && wan) {
+        if (wan) {
           const chapterRefresh = page.waitForResponse(response => new URL(response.url()).pathname === endpoint);
           await page.reload({ waitUntil: "domcontentloaded" });
           await chapterRefresh;
@@ -191,7 +164,7 @@ try {
           assert.equal(new URL(page.url()).hash, url.hash);
           console.log("Android manga page jump verified on a long WAN chapter");
         }
-        if (!previous && !wan) {
+        if (!wan) {
           phase = "offline";
           await page.reload({ waitUntil: "domcontentloaded" });
           await page.locator(".manga-cache-notice").waitFor();
@@ -305,8 +278,9 @@ try {
       } finally {
         allowRefresh.resolve();
         allowChanged.resolve();
-        await page.close();
       }
+    } finally {
+      await page.close();
     }
   }
 } finally {

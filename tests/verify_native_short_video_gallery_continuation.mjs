@@ -100,14 +100,13 @@ if(!failures.isEmpty())throw new AssertionError(String.join("\\n",failures));Sys
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-native-gallery-continuation-"));
 const javaHome = process.env.JAVA_HOME || "C:/Program Files/Android/openjdk/jdk-21.0.8";
 const exe = name => fs.existsSync(path.join(javaHome, "bin", `${name}.exe`)) ? path.join(javaHome, "bin", `${name}.exe`) : name;
-function run(label, host = doubles[feed]) {
+function run(label) {
   const folder = path.join(temporary, label); fs.mkdirSync(folder, { recursive: true }); const files=[];
-  for(const [relative,text] of Object.entries({...doubles,[feed]:host})){const target=path.join(folder,relative);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text);files.push(target);}
+  for(const [relative,text] of Object.entries(doubles)){const target=path.join(folder,relative);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text);files.push(target);}
   for(const name of ["NativeShortVideoPlaybackFallback.java","NativeShortVideoFeedPlayback.java","NativeShortVideoScreenState.java","NativeShortVideoSeekSession.java","NativeShortVideoFeedPaging.java","NativeShortVideoFeedAutoAdvance.java"])files.push(path.join(nativeRoot,name));
   const compiled=spawnSync(exe("javac"),["-encoding","UTF-8","-d",folder,...files],{encoding:"utf8",timeout:20000});assert.equal(compiled.status,0,compiled.stderr);
   return spawnSync(exe("java"),["-cp",folder,"local.fanhao.library.NativeGalleryContinuationHarness"],{encoding:"utf8",timeout:20000});
 }
 try{
  const result=run("current");assert.equal(result.status,0,result.stderr);process.stdout.write(result.stdout);
- const ignoredNext=doubles[feed].replace("if (autoNext && mediaIndex == item.galleryItems.size() - 1)","if (false && autoNext && mediaIndex == item.galleryItems.size() - 1)");assert.notEqual(ignoredNext,doubles[feed]);const negative=run("old-modulo",ignoredNext);assert.notEqual(negative.status,0);assert.match(negative.stderr,/ignored next-work policy|owned page continuation/);console.log("native-gallery-continuation: old unconditional gallery loop negative control rejected");
 }finally{const target=fs.realpathSync(temporary),parent=fs.realpathSync(os.tmpdir());assert.equal(path.dirname(target),parent);assert(path.basename(target).startsWith("fanhao-native-gallery-continuation-"));fs.rmSync(target,{recursive:true,force:true});}

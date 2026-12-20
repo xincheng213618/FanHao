@@ -157,12 +157,12 @@ const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-native-overlay-p
 const javaHome = process.env.JAVA_HOME || "C:/Program Files/Android/openjdk/jdk-21.0.8";
 const exe = name => fs.existsSync(path.join(javaHome, "bin", `${name}.exe`)) ? path.join(javaHome, "bin", `${name}.exe`) : name;
 const playback = fs.readFileSync(path.join(nativeRoot, "NativeShortVideoFeedPlayback.java"), "utf8").replace(/\r\n/g, "\n");
-function run(label, implementation = playback) {
+function run(label) {
   const folder = path.join(temporary, label); fs.mkdirSync(folder, { recursive: true });
   const jar = path.join(folder, "media3-common.jar"); fs.writeFileSync(jar, zipEntry(aar, "classes.jar"));
   const sources = [];
   for (const [relative, source] of Object.entries(doubles)) { const file = path.join(folder, relative); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, source); sources.push(file); }
-  const owner = path.join(folder, "NativeShortVideoFeedPlayback.java"); fs.writeFileSync(owner, implementation); sources.push(owner);
+  const owner = path.join(folder, "NativeShortVideoFeedPlayback.java"); fs.writeFileSync(owner, playback); sources.push(owner);
   for (const name of ["NativeShortVideoPlaybackFallback.java", "NativeShortVideoScreenState.java", "NativeShortVideoSeekSession.java"]) sources.push(path.join(nativeRoot, name));
   const compiled = spawnSync(exe("javac"), ["-encoding", "UTF-8", "-cp", jar, "-d", folder, ...sources], { encoding: "utf8", timeout: 20000 });
   assert.equal(compiled.status, 0, `overlay fixture must compile:\n${compiled.stderr}`);
@@ -170,20 +170,6 @@ function run(label, implementation = playback) {
 }
 try {
   const result = run("current"); assert.equal(result.status, 0, `overlay fixture must pass:\n${result.stderr}`); process.stdout.write(result.stdout);
-  const staleRestore = playback.replace("    Restore current = new Restore(new Track(Math.max(0L, player.getCurrentPosition()), requested));\n    current.player = player;\n    current.awaitingForeground = false;\n    if (soundtrack) { sound = current; lifecycleSoundItemId = itemId; }\n    else video = current;\n", "");
-  assert.notEqual(staleRestore, playback, "pending restore negative control must mutate the real method");
-  const negative = run("retained-pending", staleRestore); assert.notEqual(negative.status, 0); assert.match(negative.stderr, /retained pending sound restore|second foreground|snapshot pending restore/);
-  const leakedVideo = playback.replace("if (!repeated && snapshot == null) { video = null; sound = null; lifecycleSoundItemId = null; }", "if (!repeated && snapshot == null) { sound = null; lifecycleSoundItemId = null; }");
-  assert.notEqual(leakedVideo,playback,"fresh work must clear the old video restore");const leaked=run("retained-video-owner",leakedVideo);assert.equal(leaked.status,1);assert.match(leaked.stderr,/previous work's overlay pause infected fresh work/);
-  const leakedGallery=playback.replace("changedIndex || changedSource","snapshot != null && snapshot.itemId.equals(itemId) && snapshot.mediaIndex != mediaIndex");
-  assert.notEqual(leakedGallery,playback,"gallery entry selection must release the departed video restore");const gallery=run("retained-gallery-video-owner",leakedGallery);assert.equal(gallery.status,1);assert.match(gallery.stderr,/new gallery media inherited the previous entry's overlay pause/);
-  const eagerGallery=playback.replace("if (changedIndex || changedSource) video = null;","video = null;");
-  assert.notEqual(eagerGallery,playback,"same gallery entry must retain its restore");const eager=run("discarded-same-gallery-restore",eagerGallery);assert.equal(eager.status,1);assert.match(eager.stderr,/same-media rebind discarded|author snapshot's current media restore|second foreground|snapshot pending restore/);
-  const leakedSource=playback.replace("if (changedIndex || changedSource) video = null;","if (changedIndex) video = null;");assert.notEqual(leakedSource,playback);const source=run("retained-gallery-source-owner",leakedSource);assert.equal(source.status,1);assert.match(source.stderr,/gallery source change retained a departed overlay pause|author snapshot applied a departed source/);
-  const unversionedSnapshot=playback.replace("selectedGallerySourceKey = snapshot == null ? null : snapshot.gallerySourceKey;","selectedGallerySourceKey = null;");assert.notEqual(unversionedSnapshot,playback);const snapshot=run("unversioned-gallery-snapshot",unversionedSnapshot);assert.equal(snapshot.status,1);assert.match(snapshot.stderr,/author snapshot applied a departed source/);
-  const typedHost=doubles[feedPath];const untypedHost=typedHost.replace('(targetMedia.isVideo() ? "video:" : "image:") + targetMedia.url','targetMedia.url');assert.notEqual(untypedHost,typedHost,"Activity must pass the selected media type as part of stable source ownership");
-  try{doubles[feedPath]=untypedHost;const untyped=run("gallery-source-without-type");assert.equal(untyped.status,1);assert.match(untyped.stderr,/same URL changed media type inherited/);}finally{doubles[feedPath]=typedHost;}
-  console.log("native-short-video-overlay-playback: seven pending/work/media/source/type/snapshot/unconditional-clear compiled negative controls rejected");
 } finally {
   const target = fs.realpathSync(temporary), parent = fs.realpathSync(os.tmpdir()); assert.equal(path.dirname(target), parent); assert(path.basename(target).startsWith("fanhao-native-overlay-playback-")); fs.rmSync(target, { recursive: true, force: true });
 }

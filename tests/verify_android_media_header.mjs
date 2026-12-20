@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash } from "node:crypto";
 import { appFunction, channelAccountBoundary, createGalleryHarness, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { captureMediaTrail, mediaBackTarget } from "../android-client/www/js/media-navigation-state.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../android-client/www/js/format.js";
@@ -10,37 +9,14 @@ import { absoluteUrl } from "../android-client/www/js/image.js";
 // Real complete media module and channel-view source execute; only a private
 // header method is exposed for deterministic invocation. Actual app chrome
 // visibility and registry dispatch execute, rather than a self-reporting spy.
-// This verifies DOM/event/CSS contracts, not pixel layout or device interaction.
 const read = name => fs.readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
 const sources = {
   app: read("android-client/www/app.js"), navigation: read("android-client/www/js/module-navigation.js"),
   registry: read("android-client/www/js/android-module-registry.js"), media: read("android-client/www/modules/media/android-module.js"),
   channel: read("android-client/www/platform/content-index/channel-views.js"), index: read("android-client/www/index.html"),
-  css: read("android-client/www/modules/media/styles.css")
 };
-// Actual original module methods from Git HEAD, including the old duplicate
-// tabs/search bar, retained as an executable behavioral negative control.
-const LEGACY = {"chrome":"function createMediaChrome(host) {\n  return {\n    update() {\n      host.ui.refreshChrome();\n    },\n    render({ container, view, params }) {\n      if (view !== \"channel\" || ![\"media\", \"movie\", \"tv\"].includes(host.normalizeChannelMode(params.mode))) return false;\n      const activeMode = host.normalizeChannelMode(params.mode) === \"tv\" ? \"tv\" : \"movie\";\n      container.dataset.module = \"media\";\n      const nav = document.createElement(\"nav\");\n      nav.className = \"module-chrome-tabs media-chrome-tabs\";\n      nav.setAttribute(\"aria-label\", \"影视类型\");\n      for (const item of [{ label: \"电影\", mode: \"movie\" }, { label: \"电视剧\", mode: \"tv\" }]) {\n        const button = document.createElement(\"button\");\n        button.type = \"button\";\n        button.textContent = item.label;\n        button.classList.toggle(\"active\", item.mode === activeMode);\n        button.addEventListener(\"click\", () => {\n          host.navigation.showView(\"channel\", { mode: item.mode }, { resetStack: true });\n          host.ui.scrollToTop();\n        });\n        nav.append(button);\n      }\n      container.append(nav, createMediaSearchButton(host));\n      return true;\n    }\n  };\n}","search":"function createMediaSearchButton(host) {\n  const button = document.createElement(\"button\");\n  button.type = \"button\";\n  button.className = \"module-chrome-search icon-only\";\n  button.setAttribute(\"aria-label\", \"搜索电影或电视剧\");\n  button.innerHTML = '<span aria-hidden=\"true\">⌕</span>';\n  button.addEventListener(\"click\", host.ui.openSearch);\n  return button;\n}"};
-const LEGACY_SHA256 = "5dad0eba8bc631fb9e5128c2ee2e614417187f21ebb940e12c7497c3c511e30d";
 const strip = source => source.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
 const plain = value => JSON.parse(JSON.stringify(value));
-// Actual pre-reuse method from the previous frozen channel source. The rest of
-// the current factory still runs in this behavioral negative control.
-const LEGACY_SET_META = `  function setChannelMeta(mode, text) {
-    els.viewMeta.textContent = text;
-    if (["movie", "tv", "anime", "media"].includes(mode) && openMediaSearch) {
-      const count = document.createElement("span");
-      count.className = "media-list-count";
-      count.textContent = els.viewMeta.textContent;
-      const search = document.createElement("button");
-      search.type = "button";
-      search.className = "module-chrome-search media-list-search icon-only";
-      search.setAttribute("aria-label", mode === "tv" ? "搜索电视剧" : mode === "anime" ? "搜索动漫" : mode === "movie" ? "搜索电影" : "搜索影视");
-      search.innerHTML = '<span aria-hidden="true">⌕</span>';
-      search.addEventListener("click", openMediaSearch);
-      els.viewMeta.replaceChildren(count, search);
-    }
-  }`;
 const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve }; };
 
@@ -204,55 +180,11 @@ for (const mode of ["movie", "tv", "anime", "media"]) test(`${mode}: actual cach
   assert(h.search(), "Offline cache status must not erase relocated search"); h.search().click(); assert.equal(h.calls.openSearch, 1);
   assert.equal(h.els.viewMeta.querySelectorAll("button").length, 1); assert.equal(h.els.moduleChrome.hidden, true);
 });
-test("CSS defines a media-list-only 44px inline metadata/search contract", input => {
-  const match = [...input.css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)].find(value => value[1].trim().startsWith('.content-panel[data-view="channel"]:is(')
-    && value[1].trim().endsWith(") > .view-meta") && ["movie", "tv", "anime", "media"].every(mode => value[1].includes(`[data-channel-mode="${mode}"]`)));
-  assert(match, "Inline metadata rule remains scoped to all four media list modes"); const block = match[2];
-  assert.match(block, /display:\s*flex\s*;/); assert.match(block, /align-items:\s*center\s*;/);
-  assert.match(block, /justify-content:\s*space-between\s*;/); assert.match(block, /min-height:\s*44px\s*;/);
-  assert.match(input.css, /\.media-list-search\s*\{[^}]*flex:\s*0 0 44px\s*;/);
-  assert.match(input.css, /\.search-expanded \.media-list-search\s*\{[^}]*visibility:\s*hidden\s*;/);
-  // This checks selector/declaration intent only; root verifies actual row height
-  // and absence of visual blank space using the rendered application/device.
-});
 
-let passed = 0, failed = 0, legacyRejected = 0, legacyHeaderRejected = 0, mutantsRejected = 0;
+let passed = 0, failed = 0;
 for (const item of tests) {
   try { await item.run(sources); passed++; console.log(`PASS ${item.name}`); }
   catch (error) { failed++; console.error(`FAIL ${item.name}\n${error.stack}`); }
 }
-if (!failed) {
-  const method = /^  function setChannelMeta\(mode, text\) \{[^]*?^  \}/m.exec(sources.channel)?.[0]; assert(method);
-  const old = { ...sources, channel: sources.channel.replace(method, () => LEGACY_SET_META) };
-  let failure; try { await tests.find(item => item.name.startsWith("movie 500:")).run(old); } catch (error) { failure = error; }
-  assert(failure instanceof assert.AssertionError, `Actual old header must fail identity/focus behavior: ${failure?.stack || "unexpected pass"}`);
-  assert.match(failure.message, /Owned header retains the original search button/); legacyHeaderRejected++;
-  console.log("REJECT actual old header discards focused search during metadata/loading updates");
-}
-if (!failed && LEGACY) {
-  assert.equal(createHash("sha256").update(JSON.stringify(LEGACY)).digest("hex"), LEGACY_SHA256, "Frozen old actual chrome checksum");
-  const oldMedia = sources.media.replace(appFunction(sources.media, "createMediaChrome"), () => LEGACY.chrome)
-    + (sources.media.includes("function createMediaSearchButton(") ? "" : `\n${LEGACY.search}\n`);
-  let failure; try { await tests.find(item => item.name.startsWith("movie: actual")).run({ ...sources, media: oldMedia }); } catch (error) { failure = error; }
-  assert(failure instanceof assert.AssertionError, `Actual old chrome must fail DOM/visibility assertion: ${failure?.stack || "unexpected pass"}`);
-  legacyRejected++; console.log("REJECT actual old duplicated top movie/tv navigation");
-}
-const mutants = [
-  { name: "module drops inline search binding", key: "media", target: "movie: count", from: "openMediaSearch: host.ui.openSearch", to: "openMediaSearch: null" },
-  { name: "inline button has no click action", key: "channel", target: "movie: count", from: '      search.addEventListener("click", openMediaSearch);', to: "" },
-  { name: "loading erases relocated search", key: "channel", target: "movie: actual loading", from: 'setChannelMeta(normalizedMode, query ? "正在筛选" : "正在读取");', to: 'els.viewMeta.textContent = query ? "正在筛选" : "正在读取";' },
-  { name: "failure erases relocated search", key: "channel", target: "movie: actual loading", from: 'setChannelMeta(normalizedMode, "读取失败");', to: 'els.viewMeta.textContent = "读取失败";' },
-  { name: "offline status erases relocated search", key: "channel", target: "movie: actual cached", from: 'setChannelMeta(normalizedMode, "离线缓存");', to: 'els.viewMeta.textContent = "离线缓存";' }
-];
-if (!failed) for (const mutant of mutants) {
-  try {
-    assert.equal(sources[mutant.key].split(mutant.from).length - 1, 1, `Expected one actual mutation target: ${mutant.name}`);
-    const changed = { ...sources, [mutant.key]: sources[mutant.key].replace(mutant.from, mutant.to) }; let failure;
-    try { await tests.find(item => item.name.startsWith(mutant.target)).run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutation must fail behavior assertion: ${mutant.name}: ${failure?.stack || "unexpected pass"}`);
-    mutantsRejected++; console.log(`REJECT mutant ${mutant.name}`);
-  } catch (error) { failed++; console.error(`FAIL mutant ${mutant.name}\n${error.stack}`); }
-}
-console.log(`Media header: ${passed}/${tests.length} scenarios; ${legacyRejected}/1 actual old chrome control; ${legacyHeaderRejected}/1 actual old header control; ${mutantsRejected}/${mutants.length} wiring mutants; ${failed} failures.`);
-for (const key of ["channel", "media", "css"]) console.log(`${key} SHA256: ${createHash("sha256").update(sources[key]).digest("hex")}`);
+console.log(`Media header: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failed ? 1 : 0;

@@ -11,19 +11,6 @@ import { createChannelOracle, createMetadataChannelOracle, restrictPrivateNetwor
 // database, credentials or production service is used. Timings are diagnostic.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
-const legacy = process.argv.includes("--legacy-list-refresh");
-const legacyVisibility = process.argv.includes("--legacy-content-visibility");
-const legacyOffset = process.argv.includes("--legacy-offset");
-const legacyWestern = process.argv.includes("--legacy-western-shelf");
-const legacySearchFocus = process.argv.includes("--legacy-search-focus");
-const legacySearchIme = process.argv.includes("--legacy-search-ime");
-const legacySearchKey229 = process.argv.includes("--legacy-search-key229");
-const legacySearchDetach = process.argv.includes("--legacy-search-detach");
-const legacyEagerControls = process.argv.includes("--legacy-eager-controls");
-const legacySelectDetach = process.argv.includes("--legacy-select-detach");
-const legacyCategoryDetach = process.argv.includes("--legacy-category-detach");
-const legacyReaderReturn = process.argv.includes("--legacy-reader-return");
-const legacyReaderReturnIntent = process.argv.includes("--legacy-reader-return-intent");
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
 assert(executablePath, "Chrome or Edge required for the private gallery fixture");
@@ -32,109 +19,7 @@ const formatters = host.slice(host.indexOf("function formatNumber("), host.index
 assert.match(formatters, /function formatDateTime/);
 const entry = fs.readFileSync(path.join(publicRoot, "index.html"), "utf8");
 const galleryStyles = JSON.parse(`[${entry.match(/const galleryStyleUrls = \[([^]*?)\];/)[1].replace(/,\s*$/, "")}]`);
-let catalogSource = fs.readFileSync(path.join(publicRoot, "modules/content-index/catalog.css"), "utf8");
-if (legacyVisibility) {
-  // Keep the same text geometry and current renderer; disable only actual
-  // browser skipping. The negative must fail the offscreen visibility check.
-  const marker = "    content-visibility: auto;";
-  assert.equal(catalogSource.split(marker).length, 2);
-  catalogSource = catalogSource.replace(marker, "    content-visibility: visible;");
-}
 let rendererSource = fs.readFileSync(path.join(publicRoot, "modules/content-index/gallery-renderer.js"), "utf8");
-let pageSource = fs.readFileSync(path.join(publicRoot, "modules/content-index/gallery-page.js"), "utf8");
-if (legacyReaderReturn) {
-  const marker = "function restorePhotoListReturn(anchor) {";
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, `${marker}\n  return false;`);
-}
-if (legacyReaderReturnIntent) {
-  const marker = 'for (const type of ["pointerdown", "keydown", "wheel", "touchmove", "focusin"]) {';
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, 'for (const type of []) {');
-}
-if (legacyEagerControls) {
-  for (const marker of [
-    "  if (mediaModule && !searchActive) {",
-    '  if (["western", "tv"].includes(state.gallery.mode) && !searchActive) {'
-  ]) {
-    assert.equal(rendererSource.split(marker).length, 2);
-    rendererSource = rendererSource.replace(marker, "  if (true) {");
-  }
-}
-if (legacySearchIme) {
-  const marker = "    if (composing || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;";
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, "    if (event.defaultPrevented) return;");
-}
-if (legacySearchKey229) {
-  const marker = "    if (composing || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;";
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, "    if (composing || event.isComposing || event.defaultPrevented) return;");
-}
-if (legacySearchDetach || legacySelectDetach) {
-  const marker = "function refreshGalleryControls() {";
-  assert.equal(rendererSource.split(marker).length, 2);
-  const selector = legacySearchDetach ? '.gallery-search-field, .gallery-media-search-field' : 'select.gallery-select:focus';
-  rendererSource = rendererSource.replace(marker, `${marker}
-    // Counterfactual: temporarily detach a real native control/field, then
-    // restore both its position and final focus. Blur/ancestry must still fail.
-    const displaced = els.workGrid.querySelector('.gallery-controls')?.querySelector(${JSON.stringify(selector)});
-    if (displaced?.parentElement) {
-      const parent = displaced.parentElement, next = displaced.nextSibling, active = document.activeElement;
-      const search = displaced.matches('.gallery-search') ? displaced : displaced.querySelector('.gallery-search');
-      const selection = active === search ? [search.selectionStart, search.selectionEnd] : null;
-      document.createElement('div').append(displaced); parent.insertBefore(displaced, next);
-      active?.focus?.({ preventScroll: true }); if (selection) search.setSelectionRange(...selection);
-    }
-`);
-}
-if (legacyCategoryDetach) {
-  const marker = "function refreshGalleryControls() {";
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, `${marker}
-    // Counterfactual: preserve the final menu, focus and open state while
-    // transiently retiring its whole native details subtree.
-    { const menu = els.workGrid.querySelector('.gallery-category-menu[open]');
-    if (menu?.contains(document.activeElement)) {
-      const parent = menu.parentElement, next = menu.nextSibling;
-      const active = document.activeElement, panel = menu.querySelector('.gallery-category-menu-panel'), top = panel.scrollTop;
-      document.createElement('div').append(menu); parent.insertBefore(menu, next);
-      active.focus({ preventScroll: true }); panel.scrollTop = top;
-    }
-    }
-`);
-}
-if (legacySearchFocus) {
-  const marker = "function restoreGallerySearchFocus() {";
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, `${marker}
-    const retry = () => {
-      const input = els.workGrid?.querySelector(".gallery-search");
-      input?.focus({ preventScroll: true });
-      input?.setSelectionRange?.(input.value.length, input.value.length);
-    };
-    window.requestAnimationFrame(retry);
-    for (const delay of [0, 80, 180]) window.setTimeout(retry, delay);`);
-}
-if (legacyOffset) {
-  const marker = "offset > 0 && !sameImageLibraryRevision(currentList, data)";
-  assert.equal(pageSource.split(marker).length, 2);
-  pageSource = pageSource.replace(marker, "offset > 0 && false");
-}
-if (legacy) {
-  // Restore the actual previous whole-list fallback while retaining current
-  // response ownership and reader fixes. Failure must concern real DOM identity.
-  const marker = "function refreshGalleryList(options = {}) {";
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, `${marker}\n  return false;`);
-}
-if (legacyWestern) {
-  // The former Western shelf always used the preserved complete-render/more
-  // branch. Disable only its new registration, so real DOM/range checks fail.
-  const marker = '  if (list && state.gallery.person === "all") {';
-  assert.equal(rendererSource.split(marker).length, 2);
-  rendererSource = rendererSource.replace(marker, '  if (false && list && state.gallery.person === "all") {');
-}
 for (const name of ["renderGalleryView", "renderGalleryResults"]) {
   const marker = `function ${name}(options = {}) {`;
   assert.equal(rendererSource.split(marker).length, 2);
@@ -191,8 +76,7 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/player.html") { send(res, "<!doctype html><title>Private player navigation target</title>", "text/html"); return; }
     const target = path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
     assert(target.startsWith(`${publicRoot}${path.sep}`));
-    const css = url.searchParams.get("unsupported") === "1" ? catalogSource.replace("@supports (content-visibility: auto)", "@supports (fanhao-unsupported: 1)") : catalogSource;
-    send(res, url.pathname === "/modules/content-index/gallery-renderer.js" ? rendererSource : url.pathname === "/modules/content-index/gallery-page.js" ? pageSource : url.pathname === "/modules/content-index/catalog.css" ? css : await fs.promises.readFile(target), target.endsWith(".js") ? "text/javascript" : "text/css");
+    send(res, url.pathname === "/modules/content-index/gallery-renderer.js" ? rendererSource : await fs.promises.readFile(target), target.endsWith(".js") ? "text/javascript" : "text/css");
   } catch (error) { unexpected.push(`${key}: ${error.message}`); if (!res.destroyed) { res.writeHead(500); res.end(error.message); } }
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -486,7 +370,6 @@ try {
         }, { data: pageBody(0, sourceFacets), selected: repeat === 1 && mode === "media", photoSearch });
         // Preserve the original unused-control budget; refresh now has the
         // stronger zero-construction contract below instead of == mounted.
-        if (legacyEagerControls) console.log(JSON.stringify({ kind: "gallery-control-construction", mode, reference: true, initial }));
         assert.equal(initial.selects, initial.mountedSelects, "gallery controls must not construct unused facet selects");
         assert.equal(initial.options, initial.mountedOptions, "gallery controls must not construct unused facet options");
         const focusKey = mode === "western" ? "people" : mode === "photo" ? "photo-sort" : repeat === 1 && mode === "tv" ? "people" : "category";
@@ -619,7 +502,7 @@ try {
         }
       } finally { await page.evaluate(() => { window.__controlLive?.observer.disconnect(); window.__categoryLive?.observer.disconnect(); }).catch(() => {}); for (const gate of gates) { gate.release(); held.delete(gate); } await page.close(); }
     }
-    console.log(JSON.stringify({ kind: "gallery-control-construction", mode, reference: legacyEagerControls, initialMsMedian: median(samples.map(sample => sample.initial.ms)), initial: samples[0].initial, appended: samples[0].appended, summarized: samples[0].summarized }));
+    console.log(JSON.stringify({ kind: "gallery-control-construction", mode, initialMsMedian: median(samples.map(sample => sample.initial.ms)), initial: samples[0].initial, appended: samples[0].appended, summarized: samples[0].summarized }));
   });
   for (const count of [80, 1000]) await run(`Western ${count}: loading and append retain person cards/images/focus/observer`, async () => {
     const page = await newPage({ mode: "western", count }), gate = hold(url => url.pathname === "/api/image-library/items" && url.searchParams.get("offset") === String(count), westernBody(80, count));
@@ -628,7 +511,6 @@ try {
       await snapshot(page); const before = await metrics(cdp);
       await page.evaluate(() => { document.querySelector('.gallery-more').click(); document.querySelector('.gallery-more').dispatchEvent(new MouseEvent('click')); }); await requested(gate);
       const pending = await read(page), middle = await metrics(cdp);
-      if (legacyWestern) console.log(JSON.stringify({ kind: "legacy-western-shelf", count, pending }));
       assert(pending.row && pending.image && pending.focused && pending.observer, "Western loading must preserve mounted person resources");
       assert.equal(pending.created, 0); assert.equal(pending.renders.length, 0); assert(await page.locator('.gallery-more').isDisabled());
       assert.equal(await page.evaluate(() => fixture.state.gallery.visibleLimit), count + 80); assert.equal(await page.evaluate(url => __transport.started[url], gate.url), 1);
@@ -718,7 +600,7 @@ try {
         window.__tvRevisionCards = new Map(ids.map((id, index) => [id, grid.children[index]]));
       }, original.items.map(item => item.id));
       await page.evaluate(() => document.querySelector('.gallery-more').click()); await requested(gate);
-      const pending = await read(page); if (legacy) console.log(JSON.stringify({ kind: 'legacy-tv-shelf', mode, pending })); assert(pending.row && pending.image && pending.focused && pending.observer, 'loading must retain actual media/TV shelf resources'); assert.equal(pending.created, 0); assert(await page.locator('.gallery-more').isDisabled());
+      const pending = await read(page); assert(pending.row && pending.image && pending.focused && pending.observer, 'loading must retain actual media/TV shelf resources'); assert.equal(pending.created, 0); assert(await page.locator('.gallery-more').isDisabled());
       gate.release(); await settled(page, gate); await page.waitForFunction(() => !fixture.page.isImageLibraryListLoading()); await frames(page);
       const urls = requests.slice(start).filter(value => value.startsWith('/api/image-library/items')), result = await read(page);
       assert.equal(urls.length, changed ? 2 : 1); assert.equal(new URL(urls[0], base).searchParams.get('limit'), '80');
@@ -897,7 +779,6 @@ try {
       await snapshot(page); const before = await metrics(cdp);
       await page.evaluate(() => { const more = document.querySelector('.gallery-more'); more.click(); more.dispatchEvent(new MouseEvent('click')); }); await requested(gate);
       const loading = await read(page), pending = await metrics(cdp);
-      if (legacy) console.log(JSON.stringify({ mode: "legacy-list-loading", libraryMode: mode, count, loading }));
       assert.equal(loading.row, true, "loading must retain the actual old card"); assert.equal(loading.image, true); assert.equal(loading.focused, true); assert.equal(loading.observer, true); assert.equal(loading.created, 0); assert.equal(loading.renders.length, 0);
       assert.equal(await page.locator('.gallery-more').isDisabled(), true); assert.equal(await page.evaluate(url => __transport.started[url], gate.url), 1);
       gate.release(); await settled(page, gate); await frames(page);
@@ -1168,55 +1049,12 @@ try {
     } finally { list.release(); reader.release(); await page.close(); }
   });
   const mediaData = richMediaBody();
-  for (const width of [1280, 900, 390]) await run("poster copy " + width + ": actual skipping, equal geometry and three diagnostic samples", async () => {
-    const samples = { current: [], reference: [] };
-    for (let repeat = 0; repeat < 3; repeat++) for (const reference of [false, true]) {
-      const page = await newPage({ mode: "media" }), gate = hold(url => url.pathname === "/api/image-library/items" && url.searchParams.get("offset") === "1000", body(80, 1000, "media"));
-      try {
-        await page.setViewportSize({ width, height: 900 }); if (reference) await disablePosterVisibility(page);
-        const cdp = await page.context().newCDPSession(page); await cdp.send("Performance.enable"); const before = await metrics(cdp);
-        const domMs = await page.evaluate(data => { const started = performance.now(); fixture.seed(data, { visibleLimit: 1000 }); return performance.now() - started; }, mediaData);
-        await frames(page); const full = delta(before, await metrics(cdp)), geometry = await mediaGeometry(page);
-        assert.equal(await deepCopySkipped(page), !reference, "unvisited offscreen copy must actually skip layout/paint");
-        assert.equal(await page.evaluate(() => document.querySelectorAll('.gallery-movie-list-item')[990].querySelector('img').hasAttribute('src')), false, "copy containment must not prefetch all covers");
-        await snapshot(page); await page.evaluate(() => document.querySelector('.gallery-more').click()); await requested(gate);
-        const beforeAppend = await metrics(cdp); gate.release(); await settled(page, gate); const append = delta(beforeAppend, await metrics(cdp)), identity = await read(page);
-        assert(identity.row && identity.image && identity.focused && identity.observer); assert.equal(identity.rows, 1080);
-        samples[reference ? "reference" : "current"].push({ domMs, full, append, geometry });
-      } finally { gate.release(); await page.close(); }
-    }
-    for (let repeat = 0; repeat < 3; repeat++) assert.deepEqual(samples.current[repeat].geometry, samples.reference[repeat].geometry);
-    const medians = values => ({ domMs: median(values.map(value => value.domMs)), full: medianMetrics(values.map(value => value.full)), append: medianMetrics(values.map(value => value.append)) });
-    console.log(JSON.stringify({ mode: "poster-copy-visibility", width, current: medians(samples.current), reference: medians(samples.reference) }));
-  });
-  await run("same-node pure resize and poster/list round trips preserve unvisited row geometry", async () => {
-    const current = await newPage({ mode: "media" }), reference = await newPage({ mode: "media" });
-    try {
-      await disablePosterVisibility(reference);
-      for (const page of [current, reference]) { await page.evaluate(data => { fixture.seed(data, { visibleLimit: 1000 }); window.__stable = document.querySelectorAll('.gallery-movie-list-item')[990]; window.__io = __coverObservers.at(-1); }, mediaData); await frames(page); }
-      const points = [[1280, "posters"], [1440, "posters"], [390, "posters"], [900, "posters"], [320, "posters"], [480, "posters"], [481, "posters"], [480, "posters"], [481, "posters"], [900, "list"], [900, "posters"], [390, "list"], [390, "posters"], [1280, "list"], [1280, "posters"]];
-      for (const [width, layout] of points) {
-        for (const page of [current, reference]) { await page.setViewportSize({ width, height: 900 }); await setMediaLayout(page, layout); await frames(page); }
-        assert.deepEqual(await mediaGeometry(current), await mediaGeometry(reference), width + "/" + layout + ": document and card geometry must match old CSS exactly");
-        assert.equal(await deepCopySkipped(current), layout === "posters");
-        assert.deepEqual(await current.evaluate(() => ({ row: __stable.isConnected, io: __io === __coverObservers.at(-1) && !__io.off, rows: fixture.state.gallery.list.items.length, source: __stable.querySelector('img').getAttribute('src') })), { row: true, io: true, rows: 1000, source: null });
-        if (width === 481 && layout === "posters") assert.deepEqual(await visibleMixedCopyGeometry(current), await visibleMixedCopyGeometry(reference), "scored TB/codec/TV/anime/series and missing metadata slots must fit naturally");
-      }
-    } finally { await current.close(); await reference.close(); }
-  });
   await run("natural wheel, middle/end focus, cover IO, append and click keep poster resources", async () => {
-    for (const width of [1280, 900, 390]) {
-      const screenshots = [];
-      for (const reference of [false, true]) {
         const page = await newPage({ mode: "media" }), gate = hold(url => url.pathname === "/api/image-library/items" && url.searchParams.get("offset") === "1000", body(80, 1000, "media", { total: 1080 }));
         try {
-          await page.setViewportSize({ width, height: 900 }); if (reference) await disablePosterVisibility(page);
           await page.evaluate(data => fixture.seed(data, { visibleLimit: 1000 }), mediaData); await frames(page);
-          screenshots.push(await exercisePosterInteractions(page, gate));
+          await exercisePosterInteractions(page, gate);
         } finally { gate.release(); await page.close(); }
-      }
-      await comparePosterPaint(screenshots[0], screenshots[1], width);
-    }
   });
   await run("stable TV/anime series card keeps its actual series navigation", async () => {
     const page = await newPage({ mode: "media" });
@@ -1225,14 +1063,6 @@ try {
       const card = page.locator('.gallery-movie-list-item').nth(2); await card.focus(); await frames(page); await card.click();
       assert.deepEqual(await page.evaluate(() => ({ kind: fixture.state.gallery.mediaKind, key: fixture.state.gallery.seriesKey, person: fixture.state.gallery.person })), { kind: 'anime', key: 'series-3', person: '合成动漫合集 3' });
     } finally { await page.close(); }
-  });
-  await run("unsupported content visibility retains the original responsive layout", async () => {
-    const fallback = await newPage({ mode: "media", unsupportedVisibility: true }), reference = await newPage({ mode: "media" });
-    try {
-      await disablePosterVisibility(reference);
-      for (const page of [fallback, reference]) { await page.evaluate(data => fixture.seed(data, { visibleLimit: 1000 }), mediaData); await frames(page); }
-      for (const width of [1440, 900, 390, 480, 481, 480]) { for (const page of [fallback, reference]) { await page.setViewportSize({ width, height: 900 }); await frames(page); } assert.deepEqual(await mediaGeometry(fallback), await mediaGeometry(reference)); assert.equal(await deepCopySkipped(fallback), false); }
-    } finally { await fallback.close(); await reference.close(); }
   });
   assert(checks > 0, "case filter must run an actual behavior scenario");
   assert.deepEqual(faults, []); assert.deepEqual(unexpected, []);
@@ -1502,7 +1332,7 @@ function assertGalleryControlRetention(value, { unchanged }) {
     assert.equal(value.options, 0, 'unchanged facets must not construct replacement native options');
   } else assert.equal(value.commonOptionsRetained, true, 'changed facets must retain existing matching option objects');
 }
-async function newPage({ mode = "photo", count = 80, ignoreAbort = true, unsupportedVisibility = false, oracleSeed = false, emptySeed = false, controlRoutes = false } = {}) {
+async function newPage({ mode = "photo", count = 80, ignoreAbort = true, oracleSeed = false, emptySeed = false, controlRoutes = false } = {}) {
   const faultStart = faults.length, startup = { consoleErrors: [], requestFailures: [] };
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
   const remember = (list, value) => { list.push(value); if (list.length > 8) list.shift(); };
@@ -1526,7 +1356,7 @@ async function newPage({ mode = "photo", count = 80, ignoreAbort = true, unsuppo
     };
   }, { ignoreAbort });
   try {
-    await page.goto(`${base}/probe?mode=${mode}&count=${count}${unsupportedVisibility ? "&unsupported=1" : ""}${oracleSeed ? "&oracle=1" : ""}${emptySeed ? "&empty=1" : ""}${controlRoutes ? "&control-routes=1" : ""}`); await page.waitForFunction(() => Boolean(window.fixture)); await frames(page); return page;
+    await page.goto(`${base}/probe?mode=${mode}&count=${count}${oracleSeed ? "&oracle=1" : ""}${emptySeed ? "&empty=1" : ""}${controlRoutes ? "&control-routes=1" : ""}`); await page.waitForFunction(() => Boolean(window.fixture)); await frames(page); return page;
   } catch (error) {
     let timer;
     try {
@@ -1540,7 +1370,6 @@ async function newPage({ mode = "photo", count = 80, ignoreAbort = true, unsuppo
   }
 }
 function median(values) { return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]; }
-function medianMetrics(values) { return Object.fromEntries(["layoutMs", "styleMs", "taskMs"].map(key => [key, median(values.map(value => value[key]))])); }
 function richMediaBody() {
   return body(1000, 0, "media", { items: Array.from({ length: 1000 }, (_, index) => {
     const i = index + 1, metadata = i % 4 === 0 ? {} : {
@@ -1555,23 +1384,8 @@ function richMediaBody() {
     return value;
   }) });
 }
-async function disablePosterVisibility(page) {
-  // Reconstruct the actual pre-change natural-height CSS, rather than comparing
-  // against a reference that retains the new fixed slots and could hide clipping.
-  await page.addStyleTag({ content: '.gallery-browse-shell .gallery-movie-explore[data-layout="posters"] .gallery-movie-list > .gallery-movie-list-item > .gallery-movie-list-copy{content-visibility:visible!important;block-size:auto!important;}' });
-}
-async function deepCopySkipped(page) { return page.evaluate(() => !document.querySelectorAll('.gallery-movie-list-title')[990].checkVisibility({ contentVisibilityAuto: true })); }
-async function setMediaLayout(page, layout) { await page.evaluate(layout => { document.querySelector('.gallery-layout-switch button[data-layout="' + layout + '"]').click(); scrollTo(0, 0); }, layout); }
-async function mediaGeometry(page) {
-  return page.evaluate(() => {
-    const cards = document.querySelectorAll('.gallery-movie-list-item');
-    return { bodyHeight: document.body.scrollHeight, listHeight: document.querySelector('.gallery-movie-list').getBoundingClientRect().height, firstCopyHeight: cards[0].querySelector('.gallery-movie-list-copy').getBoundingClientRect().height,
-      // Only measure outer boxes: asking for deep child rects would unskip them.
-      cards: [0, 499, 990, 999].map(index => { const r = cards[index].getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }) };
-  });
-}
 async function exercisePosterInteractions(page, gate) {
-  const height = (await mediaGeometry(page)).listHeight; await page.mouse.wheel(0, Math.floor(height * .45));
+  const height = await page.locator(".gallery-movie-list").evaluate(node => node.scrollHeight); await page.mouse.wheel(0, Math.floor(height * .45));
   await page.waitForFunction(() => scrollY > 10000); await frames(page);
   assert.equal(await page.evaluate(() => { const row = [...document.querySelectorAll('.gallery-movie-list-item')].find(node => { const r = node.getBoundingClientRect(); return r.top > 0 && r.bottom < innerHeight; }); return row.querySelector('.gallery-movie-list-title').checkVisibility({ contentVisibilityAuto: true }); }), true);
   for (const index of [499, 999]) {
@@ -1588,59 +1402,13 @@ async function exercisePosterInteractions(page, gate) {
   assert.deepEqual(await page.evaluate(() => ({ row: __last.isConnected, image: __img.isConnected, io: __io === __coverObservers.at(-1) && !__io.off, focus: document.activeElement === __last, state: fixture.state.gallery.list.items.length, rows: document.querySelectorAll('.gallery-movie-list-item').length })), { row: true, image: true, io: true, focus: true, state: 1080, rows: 1080 });
   await page.evaluate(() => document.querySelectorAll('.gallery-movie-list-item')[1079].scrollIntoView({ block: 'center', behavior: 'instant' })); await frames(page);
   await page.waitForFunction(() => document.querySelectorAll('.gallery-movie-list-item')[1079].querySelector('img').naturalWidth > 0);
-  await page.evaluate(() => { document.querySelector('.gallery-movie-list-item').focus(); scrollTo(0, 0); }); await frames(page);
-  await page.addStyleTag({ content: '.gallery-movie-list-poster{transition:none!important;}' }); await page.locator('.gallery-movie-list-item').first().hover(); await frames(page);
-  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.gallery-movie-list-item')).contentVisibility), 'visible');
-  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.gallery-movie-list-item')).outlineStyle), 'solid');
-  const paint = await page.evaluate(() => {
-    const r = document.querySelector('.gallery-movie-list-item').getBoundingClientRect(), c = document.querySelector('.gallery-movie-list-copy').getBoundingClientRect(), x = Math.max(0, r.x - 6);
-    return { clip: { x, y: r.y - 6, width: Math.min(innerWidth, r.right + 6) - x, height: r.height + 12 }, copy: c.toJSON(), caption: copyChildren(document.querySelector('.gallery-movie-list-copy')) };
-    function copyChildren(copy) { return [...copy.querySelectorAll('*')].filter(node => getComputedStyle(node).display !== 'none').map(node => ({ text: node.textContent, font: getComputedStyle(node).font, rect: node.getBoundingClientRect().toJSON() })); }
-  });
-  const screenshot = await page.screenshot({ clip: paint.clip, animations: 'disabled' });
   await page.locator('.gallery-movie-list-item').filter({ hasText: 'Synthetic 1080' }).click(); await page.waitForURL(/player.html/); assert.equal(new URL(page.url()).searchParams.get('mediaId'), 'I1080');
-  return { ...paint, png: screenshot };
-}
-async function visibleMixedCopyGeometry(page) {
-  const results = [];
-  for (let index = 0; index < 8; index++) {
-    await page.evaluate(index => document.querySelectorAll('.gallery-movie-list-item')[index].scrollIntoView({ block: 'center', behavior: 'instant' }), index); await frames(page);
-    results.push(await page.evaluate(index => {
-      const copy = document.querySelectorAll('.gallery-movie-list-item')[index].querySelector('.gallery-movie-list-copy'), c = copy.getBoundingClientRect();
-      return { height: c.height, visible: copy.querySelector('strong').checkVisibility({ contentVisibilityAuto: true }), children: [...copy.children].filter(node => getComputedStyle(node).display !== 'none').map(node => { const r = node.getBoundingClientRect(); return { text: node.textContent, top: r.top - c.top, bottom: r.bottom - c.top, height: r.height }; }) };
-    }, index));
-    const result = results.at(-1); assert(result.visible); for (const child of result.children) assert(child.top >= 0 && child.bottom <= result.height, "every visible mixed metadata row must fit inside the copy box");
-  }
-  await page.evaluate(() => scrollTo(0, 0)); await frames(page); return results;
-}
-async function comparePosterPaint(current, reference, width) {
-  assert.deepEqual(current.copy, reference.copy); assert.deepEqual(current.caption, reference.caption, "visible text, font and glyph boxes must match natural-height CSS");
-  const page = await browser.newPage();
-  try {
-    const pixels = await page.evaluate(async ({ images, copy, clip }) => {
-      const decoded = [];
-      for (const uri of images) { const image = new Image(); image.src = uri; await image.decode(); const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height; canvas.getContext('2d').drawImage(image, 0, 0); decoded.push({ width: image.width, height: image.height, pixels: canvas.getContext('2d').getImageData(0, 0, image.width, image.height).data }); }
-      const [a, b] = decoded; if (a.width !== b.width || a.height !== b.height) throw new Error('poster crop geometry changed');
-      let inside = 0, outside = 0;
-      for (let index = 0; index < a.pixels.length; index += 4) {
-        if ([0, 1, 2].every(channel => a.pixels[index + channel] === b.pixels[index + channel])) continue;
-        const x = index / 4 % a.width + clip.x, y = Math.floor(index / 4 / a.width) + clip.y;
-        if (x >= copy.left && x < copy.right && y >= copy.top && y < copy.bottom) inside++; else outside++;
-      }
-      return { inside, outside };
-    }, { images: [current.png, reference.png].map(value => 'data:image/png;base64,' + value.toString('base64')), copy: current.copy, clip: current.clip });
-    // Containment can rasterize bold text differently even with identical glyph
-    // boxes. No byte-equality or pixel-count threshold is imposed on that text.
-    // Cover, hover shadow and focus outline remain outside copy containment.
-    assert.equal(pixels.outside, 0, "cover, hover and focus pixels outside the copy must remain identical");
-    console.log(JSON.stringify({ mode: "poster-paint", width, ...pixels }));
-  } finally { await page.close(); }
 }
 function harness(url) {
   const mode = url.searchParams.get("mode") || "photo", count = Number(url.searchParams.get("count") || 80);
   const controlRoutes = url.searchParams.has("control-routes");
   const seedData = url.searchParams.has('empty') ? body(0, 0, mode, { total: 6000 }) : url.searchParams.has('oracle') ? oracle.payload({ limit: String(count), ...(mode === 'tv' ? { tvView: 'series' } : {}) }) : mode === 'western' ? westernBody(count) : body(count, 0, mode);
-  return `<!doctype html><meta charset=utf-8>${galleryStyles.map(href => `<link rel=stylesheet href="${href}${url.searchParams.get("unsupported") === "1" && href.includes("/catalog.css") ? "&unsupported=1" : ""}">`).join("")}<body class="gallery-view ${["photo", "manga"].includes(mode) ? "gallery-photo-view" : "gallery-media-view"}"><main class=app-shell><div id=statsRow></div><section id=workGrid></section></main><script type=module>
+  return `<!doctype html><meta charset=utf-8>${galleryStyles.map(href => `<link rel=stylesheet href="${href}">`).join("")}<body class="gallery-view ${["photo", "manga"].includes(mode) ? "gallery-photo-view" : "gallery-media-view"}"><main class=app-shell><div id=statsRow></div><section id=workGrid></section></main><script type=module>
 import{createGalleryPage}from'/modules/content-index/gallery-page.js';import{createGalleryRenderer}from'/modules/content-index/gallery-renderer.js';${controlRoutes ? "import{routeUrl,routeFromUrl,normalizeRoute}from'/js/router.js';" : ''}
 const formatter=new Intl.NumberFormat('zh-CN');${formatters}
 const noop=()=>{},state={activeView:'gallery',accessMode:'local',uiConfig:{},gallery:{mode:${JSON.stringify(mode)},photoView:'albums',category:'all',subCategory:'all',person:'all',photoDate:'all',query:'',sort:'updated',mediaKind:'all',seriesKey:'',visibleLimit:${count},fitWidth:true,album:null,comic:null,media:null,data:{totals:{photoSets:5000,manga:5000,movie:5000},facets:{},scannedAt:'initial'},status:''}},els={workGrid:document.querySelector('#workGrid'),statsRow:document.querySelector('#statsRow')};

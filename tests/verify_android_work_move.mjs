@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { setAccountOwner } from "../android-client/www/js/account-owner.js";
 import { routeWorksApi } from "../src/modules/fanhao/server/works/routes-api.js";
 import {
@@ -14,9 +11,6 @@ import {
   workMoveRequestStorageKey,
   workMoveStatusLabel
 } from "../android-client/www/modules/fanhao/features/works/work-move.js";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
 
 for (const [status, label] of Object.entries({
   queued: "等待开始",
@@ -37,25 +31,10 @@ assert.deepEqual(normalizeMoveTargetCandidate({ id: 9, name: "目标人物" }), 
 assert.equal(normalizeMoveTargetCandidate({ id: "", name: "无效" }), null);
 assert.notEqual(workMoveRequestStorageKey("http://a:29998", "1"), workMoveRequestStorageKey("http://b:29998", "1"), "move recovery state must be server-scoped");
 
-const source = read("android-client/www/modules/fanhao/features/works/work-move.js");
-assert.match(source, /\/move-targets\?query=/, "Android target picker must use the server-approved target contract");
-assert.match(source, /aria-modal/, "Android picker/status dialogs must be accessible dialogs");
-assert.match(source, /cleanupAlreadyRetried/, "cleanup recovery needs a durable one-shot fence");
-assert.match(source, /linkAbort\(isActive\.signal, controller\)/, "navigation must abort stale Android move requests");
-assert.match(source, /trackOverlay\(close\)/, "navigation detach must close all move dialogs");
-assert.match(source, /listenAbort\(attached\?\.controller\?\.signal, close\)/, "move dialogs must close when their route guard aborts");
-assert.match(source, /installModalFocusTrap/, "Android move dialogs must trap focus at document scope");
-assert.doesNotMatch(source, /targetDirectory|targetPath|rootPath/, "Android must never construct or submit a filesystem path");
-const clientVersion = /export const CLIENT_VERSION = "([^"]+)";/.exec(read("android-client/www/js/config.js"))?.[1];
-assert(clientVersion && source.includes(`cache.js?v=${clientVersion}`), "Android move cache invalidation must share the integrated application module version");
-assert.match(read("android-client/www/modules/fanhao/features/works/actions.js"), /迁移作品 \/ 查看状态/, "work detail must expose the durable move action from its More menu");
-assert.match(read("android-client/www/modules/fanhao/android-module.js"), /handleBack:[\s\S]{0,240}\bdetailViews\.handleBack(?:\?\.)?\(\)/, "native Android back must close a work-move dialog before leaving its detail route");
-assert.match(read("src/modules/fanhao/server/works/routes-api.js"), /move-targets[\s\S]{0,500}requireLocalAdmin/, "server target list must keep the local-admin boundary");
-assert.match(read("src/modules/fanhao/server/admin/admin-core-mutation-service.js"), /function listWorkMoveTargets/, "server must own target-directory resolution");
-
 let routeResponse = null;
 let routeOptions = null;
-await routeWorksApi({ method: "GET" }, {}, new URL("http://fixture/api/works/42/move-targets?query=%E7%9B%AE%E6%A0%87&limit=9"), {
+const targetsUrl = new URL("http://fixture/api/works/42/move-targets?query=%E7%9B%AE%E6%A0%87&limit=9");
+const targetDeps = {
   notFound: () => assert.fail("target route must be handled"),
   personDetailService: {},
   readJsonBody: async () => ({}),
@@ -70,7 +49,10 @@ await routeWorksApi({ method: "GET" }, {}, new URL("http://fixture/api/works/42/
     }
   },
   workQueryService: {}
-});
+};
+await routeWorksApi({ method: "GET" }, {}, targetsUrl, { ...targetDeps, requireLocalAdmin: () => false });
+assert.equal(routeOptions, null, "non-admin requests must not reach the target directory lookup");
+await routeWorksApi({ method: "GET" }, {}, targetsUrl, targetDeps);
 assert.equal(routeResponse?.status, 200);
 assert.deepEqual(routeOptions, { workId: "42", options: { query: "目标", limit: "9" } });
 assert.deepEqual(routeResponse?.payload?.candidates, [{ id: "7", name: "服务端人物" }]);

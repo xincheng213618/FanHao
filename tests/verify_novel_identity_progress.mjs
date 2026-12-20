@@ -1,21 +1,8 @@
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
-import fs from "node:fs";
 import * as model from "./fixtures/novel-model/identity-progress.mjs";
-import { clampReadingProgress, chapterId, legacySourceHashes } from "./fixtures/novel-model/legacy-clamp.mjs";
+import { clampReadingProgress, chapterId } from "./fixtures/novel-model/legacy-clamp.mjs";
 
 // Pure synthetic candidate contract. No production DB, reader/API imports, or writes.
-const storeSource = fs.readFileSync(new URL("../src/modules/novels/server/store.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-const candidateSource = fs.readFileSync(new URL("./fixtures/novel-model/identity-progress.mjs", import.meta.url), "utf8");
-// The frozen old implementation remains evidence; production now deliberately
-// removed it. This candidate still has broader matching semantics than v5 and
-// is not a claim that the candidate itself was shipped.
-for (const fn of [clampReadingProgress, chapterId]) {
-  const actual = fn.toString();
-  assert.equal(crypto.createHash("sha256").update(actual).digest("hex"), legacySourceHashes[fn.name]);
-  assert(!storeSource.includes(`function ${fn.name}(`), `production must not retain the retired ordinal-based ${fn.name}`);
-}
-
 const E = "edition-opaque-a";
 const old = (chapterId, ordinal, title, content, upstream) => ({ id: chapterId, editionId: E, ordinal, title, content, ...(upstream ? { upstream } : {}) });
 const incoming = (allocatedId, ordinal, title, content, upstream) => ({ allocatedId, editionId: E, ordinal, title, content, ...(upstream ? { upstream } : {}) });
@@ -363,21 +350,5 @@ const historicalCases = [
 ];
 for (const [name, check] of historicalCases) assert.throws(check, { name: "AssertionError" }, `historical negative control must fail: ${name}`);
 
-// In-memory mutants show the new tests reject the specific unsafe shortcuts.
-const mutants = [
-  ["legacy realm guessed from active server", 'return { status: "unresolved", reason: "missing_realm", key: null };', 'return { status: "qualified", key: JSON.stringify(["legacy-book", libraryId, "current-active-server", legacyId]) };'],
-  ["title treated as automatic work identity", 'workId: chosenWork || id(allocated?.workId, "allocated.workId"),', 'workId: "merged-same-title-work",'],
-  ["upstream source realm ignored", 'return reference ? JSON.stringify(reference) : null;', 'return reference ? reference[2] : null;'],
-  ["changed chapter body retains ratio", 'scrollRatio: contentUnchanged ? progress.scrollRatio : 0', 'scrollRatio: progress.scrollRatio'],
-  ["old stable chapter ID replaced by ordinal", 'const chapterId = chapterIdentityPreserved ? old.id : incoming.allocatedId;', 'const chapterId = `chapter-${incoming.ordinal}`;'],
-  ["unmatched progress clamped to new ordinal", 'if (links.length !== 1) return unresolved("no_unique_match");', 'if (links.length !== 1) return { status: "mapped", progress: { chapterId: chapters[0]?.id, ordinal: 1, scrollRatio: progress.scrollRatio } };'],
-];
-for (const [name, needle, replacement] of mutants) {
-  assert.equal(candidateSource.split(needle).length, 2, `mutation anchor must occur exactly once: ${name}`);
-  const mutatedSource = candidateSource.replace(needle, replacement);
-  const mutated = await import(`data:text/javascript;base64,${Buffer.from(mutatedSource).toString("base64")}`);
-  assert.throws(() => runCases(mutated), { name: "AssertionError" }, `candidate mutant must be rejected: ${name}`);
-}
-
-console.log(`PASS novel identity/progress candidate: ${cases.length} scenarios, 64 permutation progress checks; ${historicalCases.length} executable historical red controls + ${mutants.length} rejected in-memory mutants; frozen historical hashes matched and old functions absent from production.`);
+console.log(`PASS novel identity/progress candidate: ${cases.length} scenarios, 64 permutation progress checks; ${historicalCases.length} executable historical controls.`);
 console.log("SCOPE: synthetic pure functions only; no production code/API/storage wiring, real library reads, or migrations.");

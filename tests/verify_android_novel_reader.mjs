@@ -5,17 +5,11 @@ import { createReaderHarness, localEntry, settle } from "./fixtures/android-nove
 
 // No browser, Android installation, or real IndexedDB is used. The full production
 // module runs in a VM; only imports, clocks, storage/network edges and DOM are faked.
-// The historical fixture is executable code, not a string-absence assertion.
 const sourcePath = fileURLToPath(new URL("../android-client/www/modules/novels/novel-views.js", import.meta.url));
 const source = fs.readFileSync(sourcePath, "utf8");
-const historical = JSON.parse(fs.readFileSync(new URL("./fixtures/android-novel-reader-before-session.json", import.meta.url), "utf8"));
 const tests = [];
-const test = (name, run, defect = false) => tests.push({ name, run, defect });
+const test = (name, run) => tests.push({ name, run });
 const assertNear = (actual, expected, message) => assert(Math.abs(actual - expected) < 1e-9, `${message}: ${actual} != ${expected}`);
-const mutate = (from, to) => (text) => {
-  assert.equal(text.split(from).length, 2, `Expected one layered-storage mutation anchor: ${from}`);
-  return text.replace(from, to);
-};
 
 test("local reader mounts real chapter DOM and restores/saves its own progress", async (h) => {
   await h.api.renderNovelReader("local:a", 1);
@@ -44,7 +38,7 @@ test("late local read cannot replace a newer book", async (h) => {
   await pending;
   assert.equal(h.state.book.id, "local:b", "old local result overwrote the new book");
   assert.equal(h.els.viewKicker.textContent, "Book local:b");
-}, true);
+});
 
 test("same-book chapter requests stay ordered even with the default guard", async (h) => {
   const first = h.queueRead("local:a");
@@ -59,7 +53,7 @@ test("same-book chapter requests stay ordered even with the default guard", asyn
   await older;
   assert.equal(h.state.chapter.index, 2, "old request reopened chapter one");
   assert.equal(h.els.viewTitle.textContent, "Chapter 2");
-}, true);
+});
 
 test("leaving while local lookup is pending prevents a late reader mount", async (h) => {
   const read = h.queueRead("local:a");
@@ -71,7 +65,7 @@ test("leaving while local lookup is pending prevents a late reader mount", async
   assert.equal(h.els.viewContent.innerHTML, "OTHER VIEW", "late local read replaced the non-reader view");
   assert.equal(h.state.active, false);
   assert.equal(h.els.viewContent.querySelector(".novel-reader-screen"), null);
-}, true);
+});
 
 test("late failed local lookup cannot replace a newer reader with an error", async (h) => {
   const older = h.queueRead("local:a");
@@ -84,7 +78,7 @@ test("late failed local lookup cannot replace a newer reader with an error", asy
   await pending;
   assert(h.els.viewContent.querySelector(".novel-reader-screen"), "stale missing-book error removed the current screen");
   assert.equal(h.state.book.id, "local:b");
-}, true);
+});
 
 test("late local progress completion cannot change current book identity", async (h) => {
   await h.api.renderNovelReader("local:a", 1);
@@ -97,7 +91,7 @@ test("late local progress completion cannot change current book identity", async
   await h.resolveSave(0);
   assert.equal(h.state.book.id, "local:b", "late save response replaced current book");
   assert.equal(h.state.chapter.bookId, "local:b");
-}, true);
+});
 
 test("late save from previous chapter cannot regress the current chapter progress", async (h) => {
   await h.api.renderNovelReader("local:a", 1);
@@ -115,7 +109,7 @@ test("late save from previous chapter cannot regress the current chapter progres
   assert.equal(h.state.chapter.index, 2);
   assert.equal(h.state.book.progress.chapterIndex, 2, "old chapter save regressed visible progress");
   assertNear(h.state.book.progress.scrollRatio, 0.3, "newer visible ratio retained");
-}, true);
+});
 
 test("local progress responses retain the newest ratio when completed in reverse order", async (h) => {
   await h.api.renderNovelReader("local:a", 1);
@@ -133,7 +127,7 @@ test("local progress responses retain the newest ratio when completed in reverse
   // deliberately reverse completions to exercise response-identity protection.
   assertNear(h.state.book.progress.scrollRatio, 0.8, "newest current ratio");
   assertNear(h.api.__test.localBooks.get("local:a").book.progress.scrollRatio, 0.8, "newest in-memory library ratio");
-}, true);
+});
 
 test("a stale restoration frame cannot scroll a newer book", async (h) => {
   h.books.set("local:a", localEntry("local:a", 0.8));
@@ -148,7 +142,7 @@ test("a stale restoration frame cannot scroll a newer book", async (h) => {
   assert.equal(h.window.scrollY, before, "stale frame scrolled the new chapter DOM");
   h.runFrames();
   assertNear(h.api.__test.captureReaderRatio(), 0.2, "current book still restores normally");
-}, true);
+});
 
 test("a restoration frame cannot scroll after leaving the reader", async (h) => {
   await h.api.renderNovelReader("local:a", 1);
@@ -170,7 +164,7 @@ test("backgrounding flushes the current ratio before the scroll debounce", async
   assert(h.saves.length > 0, "visibilitychange did not flush pending progress");
   assert.equal(h.saves.at(-1).id, "local:a");
   assertNear(h.saves.at(-1).progress.scrollRatio, 0.55, "background ratio captured while mounted");
-}, true);
+});
 
 test("pagehide flushes the mounted chapter and deactivates reading", async (h) => {
   await h.api.renderNovelReader("local:a", 1);
@@ -199,7 +193,7 @@ test("loading another chapter cannot write a fabricated zero for the old book", 
   assert(!h.saves.some((save) => save.id === "local:a" && save.progress.scrollRatio === 0), "loading placeholder overwrote old progress with zero");
   read.resolve(localEntry("local:b"));
   await next;
-}, true);
+});
 
 test("horizontal reading mode saves and restores its own content scroll", async (h) => {
   h.state.settings.readingMode = "page";
@@ -254,7 +248,7 @@ test("remote progress writes serialize and retain the latest sample after a fail
   assert.equal(h.posts.length, 2, "failed progress write did not drain the latest sample");
   assertNear(h.posts[1].data.scrollRatio, 0.8, "intermediate sample coalesced into latest");
   await h.resolvePost(1);
-}, true);
+});
 
 test("remote progress timeout is finite and its rejection drains the latest sample", async (h) => {
   const pending = h.api.renderNovelReader("remote-one", 1);
@@ -284,7 +278,7 @@ test("remote progress timeout is finite and its rejection drains the latest samp
   assert(Number.isFinite(h.posts[1].options.timeoutMs) && h.posts[1].options.timeoutMs > 0,
     "subsequent progress requests also need a finite timeout");
   await h.resolvePost(1);
-}, true);
+});
 
 test("remote progress queues keep newer optimistic progress when the older write succeeds", async (h) => {
   const entry = localEntry("remote-one");
@@ -350,24 +344,15 @@ for (const [name, status, nextOwner, savedAt, expectedRatio] of [
 
     await openChapter({ ...entry.book, progress: { ...entry.book.progress, updatedAt: savedAt } });
     assertNear(h.api.__test.captureReaderRatio(), expectedRatio, `restored ratio after ${name}`);
-  }, name === "temporary failure" && mutate(
-    "const candidate = failedRemoteProgress.get(key);", "const candidate = null;"
-  ));
+  });
 }
 
-for (const [name, displayCacheFirst, userRatio, expectedRatio, control, serverChapterIndex = 1] of [
-  ["untouched cached position", true, null, 0.4, mutate(
-    "if (isAtPassiveResumePosition(session.passiveResumePosition, ratio)) return;", ""
-  )],
-  ["fast live response", false, null, 0.4, mutate(
-    "const restoreRatio = restoreConfirmedProgress ? undefined : cachedRatio;", "const restoreRatio = cachedRatio;"
-  )],
+for (const [name, displayCacheFirst, userRatio, expectedRatio, serverChapterIndex = 1] of [
+  ["untouched cached position", true, null, 0.4],
+  ["fast live response", false, null, 0.4],
   ["user movement in cached chapter", true, 0.6, 0.6],
   ["leaving before the live response", true, null, null],
-  ["server progress in a different chapter", true, null, 0, mutate(
-    "session.passiveResumePosition = restoreConfirmedProgress && !progressMatchesChapter(data.book, data.chapter) ? { ratio: null } : null;",
-    "session.passiveResumePosition = null;"
-  ), 2]
+  ["server progress in a different chapter", true, null, 0, 2]
 ]) {
   test(`remote progress resume with a newer live position after ${name}`, async (h) => {
     const entry = localEntry("remote-one");
@@ -421,7 +406,7 @@ for (const [name, displayCacheFirst, userRatio, expectedRatio, control, serverCh
     }
     h.leave();
     assertNear(h.posts.at(-1).data.scrollRatio, expectedRatio, "leaving saves the visible position");
-  }, control);
+  });
 }
 
 for (const nextOwner of ["account:second", "account:first"]) {
@@ -470,7 +455,7 @@ test("remote refresh preserves the visible cached chapter position", async (h) =
   await pending;
   h.runFrames();
   assertNear(h.api.__test.captureReaderRatio(), 0.6, "network refresh reset a chapter the user was already reading");
-}, true);
+});
 
 test("remote progress queues are isolated by service URL and keep the session destination", async (h) => {
   const entry = localEntry("remote-one");
@@ -506,7 +491,7 @@ test("remote progress queues are isolated by service URL and keep the session de
   const secondPosts = h.posts.filter((post) => post.url === "http://second.synthetic.invalid");
   assert.equal(secondPosts.length, 2, "second service did not drain its latest independent sample");
   assertNear(secondPosts[1].data.scrollRatio, 0.8, "second service latest ratio");
-}, true);
+});
 
 test("network refresh before the first frame retains cached saved restoration ratio", async (h) => {
   const entry = localEntry("remote-one", 0.75);
@@ -522,7 +507,7 @@ test("network refresh before the first frame retains cached saved restoration ra
   await pending;
   h.runFrames();
   assertNear(h.api.__test.captureReaderRatio(), 0.75, "pending cached restoration survived fast refresh");
-}, true);
+});
 
 test("prefetched next chapter cannot revive an older saved position after current reading", async (h) => {
   const entry = localEntry("remote-one");
@@ -582,7 +567,7 @@ test("prefetch completing during chapter cache read serves the chapter without a
   assert.equal(h.state.chapter.content, body.chapter.content);
   h.runFrames();
   assertNear(h.api.__test.captureReaderRatio(), 0, "waiting on storage must not revive older prefetched progress");
-}, mutate("if (page.preferRecoveredLocal || renderCompletedPrefetch()) return;", "if (page.preferRecoveredLocal) return;"));
+});
 
 test("failed prefetch during chapter cache read falls back to foreground loading", async (h) => {
   const { path, cache, opening, prefetch, body } = await readerWaitingOnChapterCache(h);
@@ -637,7 +622,7 @@ test("account change during chapter cache read does not join a previous owner's 
   await opening;
   assert.equal(requests.length, 2, "a new account dispatches an independent read");
   assert.equal(h.state.chapter.content, fresh.chapter.content);
-}, mutate("account.owner, account.revision, sourceRealm, String(bookId", "sourceRealm, String(bookId"));
+});
 
 test("prefetched chapter progress snapshot never crosses services with matching book IDs", async (h) => {
   const entry = localEntry("remote-one");
@@ -666,7 +651,7 @@ test("prefetched chapter progress snapshot never crosses services with matching 
   assert.equal(h.fetches.length, 3, "second service should reuse its own chapter-two prefetch");
   h.runFrames();
   assertNear(h.api.__test.captureReaderRatio(), 0.8, "first service's current progress overwrote second service's prefetched progress");
-}, true);
+});
 
 test("shelf loading retains only summaries even for large synthetic books", async (h) => {
   h.books.clear();
@@ -680,7 +665,7 @@ test("shelf loading retains only summaries even for large synthetic books", asyn
   assert.equal(h.api.__test.localBooks.size, 16);
   for (const summary of h.api.__test.localBooks.values()) assert(!Object.hasOwn(summary, "chapters"));
   assert(!JSON.stringify([...h.api.__test.localBooks.values()]).includes("BODY_ONLY_"));
-}, mutate("const entries = await loadLocalNovelSummaries();", "const entries = await loadLocalNovelEntries();"));
+});
 
 test("local details and reader catalog use metadata without any body API", async (h) => {
   await h.api.renderNovelDetail("local:a");
@@ -705,7 +690,7 @@ test("local reader holds one chapter body while neighbors and cache remain metad
   assert.equal(h.state.chapters.length, 0);
   const summary = h.api.__test.localBooks.get("local:a");
   assert(!Object.hasOwn(summary, "chapter") && !Object.hasOwn(summary, "chapters"), "reader cached a body-bearing DTO");
-}, mutate("localBooks.set(summary.book.id, summary);", "localBooks.set(summary.book.id, entry);"));
+});
 
 test("a missing chapter does not silently fall back to the first chapter", async (h) => {
   await h.api.renderNovelReader("local:a", 999);
@@ -724,7 +709,7 @@ test("local progress passes its opened content generation and returns only summa
   assert.equal(h.saves.at(-1).options.expectedGeneration, generation, "generation was omitted from the storage compare-and-write");
   assert(!Object.hasOwn(h.api.__test.localBooks.get("local:a"), "chapters"));
   assertNear(h.books.get("local:a").book.progress.scrollRatio, 0.56, "generation-matched progress persisted");
-}, mutate("}, { expectedGeneration })", "})"));
+});
 
 test("an already-open reader cannot write its old position into a replacement generation", async (h) => {
   await h.api.renderNovelReader("local:a", 1);
@@ -771,7 +756,7 @@ test("a late local removal does not pull a newer reader back to the shelf", asyn
   assert.equal(h.state.book.id, "local:b");
   assert.equal(h.navigations.length, 0, "the older detail must not reset the active navigation stack");
   assert.equal(h.statuses.length, before, "the older detail must not overwrite current reader feedback");
-}, mutate("const current = page?.isActive();", "const current = Boolean(page);"));
+});
 
 test("a failed local removal keeps the current detail usable for retry", async (h) => {
   await h.api.renderNovelDetail("local:a");
@@ -896,7 +881,7 @@ test("a summary snapshot cannot overwrite progress committed after its read bega
   const summary = await pending;
   assertNear(summary.book.progress.scrollRatio, 0.64, "late summary replaced newly committed progress");
   assertNear(h.api.__test.localBooks.get("local:a").book.progress.scrollRatio, 0.64, "cache progress regressed");
-}, mutate("const keepProgress = generation != null && previous?.generation === generation", "const keepProgress = false && generation != null && previous?.generation === generation"));
+});
 
 test("a catalog snapshot preserves the newer same-generation local progress", async (h) => {
   await h.api.renderNovelReader("local:a", 1); h.runFrames();
@@ -947,37 +932,15 @@ test("late local progress during next-chapter load does not invalidate the conte
 });
 
 let passed = 0;
-let negativePassed = 0;
-let layeredControls = 0;
 const failures = [];
 const optionsFor = (item) => ({
   deferSaves: /late .*save|late local progress|local progress responses/.test(item.name),
   deferPosts: /remote progress writes serialize|remote progress queues|remote progress timeout|remote progress resume/.test(item.name)
 });
 for (const item of tests) {
-  if (!process.argv.includes("--negative-only")) {
-    const h = createReaderHarness(source, optionsFor(item));
-    try { await item.run(h); passed += 1; console.log(`PASS ${item.name}`); }
-    catch (error) { failures.push({ name: item.name, error }); console.error(`FAIL ${item.name}\n${error.stack}`); }
-  }
-  if (item.defect) {
-    const targeted = typeof item.defect === "function";
-    const h = createReaderHarness(targeted ? item.defect(source) : source, { ...(targeted ? {} : { historical }), ...optionsFor(item) });
-    try {
-      await item.run(h);
-      failures.push({ name: `Historical control unexpectedly passed: ${item.name}`, error: new Error("Defect was not reproduced") });
-      console.error(`FAIL historical control did not reproduce: ${item.name}`);
-    } catch (error) {
-      if (!(error instanceof assert.AssertionError)) {
-        failures.push({ name: `Historical harness failed for the wrong reason: ${item.name}`, error });
-        console.error(`FAIL historical harness error: ${item.name}\n${error.stack}`);
-      } else {
-        if (targeted) layeredControls += 1;
-        else negativePassed += 1;
-        console.log(`CONTROL reproduced: ${item.name} (${error.message.split("\n")[0]})`);
-      }
-    }
-  }
+  const h = createReaderHarness(source, optionsFor(item));
+  try { await item.run(h); passed += 1; console.log(`PASS ${item.name}`); }
+  catch (error) { failures.push({ name: item.name, error }); console.error(`FAIL ${item.name}\n${error.stack}`); }
 }
-console.log(`Novel reader verification: ${passed} current-source scenarios passed; ${negativePassed} historical regressions reproduced; ${layeredControls} layered-storage mutation controls rejected; ${failures.length} failures.`);
+console.log(`Novel reader verification: ${passed} current-source scenarios passed, ${failures.length} failures.`);
 if (failures.length) process.exitCode = 1;

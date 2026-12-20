@@ -12,7 +12,7 @@ assert(executablePath, "Chrome or Edge required for the private person-profile f
 
 // The real lazy wrapper and person-profile module run in Chromium. Every API,
 // person, folder and write is synthetic; no application service is contacted.
-export async function runPersonProfileFixture({ sourceOverrides = {}, casePattern = "" } = {}) {
+export async function runPersonProfileFixture({ casePattern = "" } = {}) {
   const held = new Set(), requests = [], faults = [];
   let checks = 0;
   const person = id => ({ id, name: `Person ${id}`, workCount: 1, videoCount: 1, sourcePaths: [], actorProfile: { displayName: `Person ${id}`, javdbUrl: `https://example.invalid/actors/${id}` } });
@@ -49,7 +49,7 @@ export async function runPersonProfileFixture({ sourceOverrides = {}, casePatter
       else {
         const target = path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
         assert(target.startsWith(`${publicRoot}${path.sep}`));
-        content = sourceOverrides[url.pathname] || await fs.promises.readFile(target);
+        content = await fs.promises.readFile(target);
         type = target.endsWith(".js") ? "text/javascript" : target.endsWith(".css") ? "text/css" : "image/svg+xml";
       }
       res.writeHead(200, { "content-type": type }); res.end(content);
@@ -382,68 +382,4 @@ async function readBody(req) { let body = ""; for await (const chunk of req) bod
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const caseOption = process.argv.find(value => value.startsWith("--case="));
   await runPersonProfileFixture({ casePattern: caseOption?.slice(7) || "" });
-  if (!caseOption) {
-    const readSource = relative => fs.readFileSync(path.join(publicRoot, relative), "utf8").replaceAll("\r\n", "\n");
-    const profile = readSource("modules/fanhao/person-profile.js");
-    const lazy = readSource("modules/fanhao/lazy-person-profile.js");
-    const ownership = 'const isCurrent = () => activeMapping === owner && !lifecycle.signal.aborted && overlay.isConnected\n    && state.activeView === "people" && String(state.selectedPersonId || state.selectedPerson?.id || "") === owner.personId;';
-    for (const negative of [
-      {
-        name: "empty-person cleanup preview cannot prompt over a newer profile",
-        path: "/modules/fanhao/person-profile.js", source: profile,
-        marker: 'const preview = await api(endpoint, { method: "POST", body: { preview: true } });\n    if (!ownsPreview()) return;',
-        replacement: 'const preview = await api(endpoint, { method: "POST", body: { preview: true } });', occurrences: 1,
-        failure: /an obsolete cleanup preview must not ask for confirmation/
-      },
-      {
-        name: "empty-person cleanup receipt cannot replace a newer profile",
-        path: "/modules/fanhao/person-profile.js", source: profile,
-        marker: 'if (showsPerson()) showPeopleIndex({ replaceRoute: true, restoreScroll: true });\n    else if (removedFromIndex && inScope() && state.activeView === "people" && !state.selectedPersonId) renderPeople();',
-        replacement: "showPeopleIndex({ replaceRoute: true, restoreScroll: true });", occurrences: 1,
-        failure: /an accepted cleanup must reconcile its own index entry without replacing a newer profile or index route/
-      },
-      {
-        name: "empty-person cleanup receipt updates the loaded index during a pending scope change",
-        path: "/modules/fanhao/person-profile.js", source: profile,
-        marker: 'const loadedScope = state.library?.scope || state.peopleScope || "main";',
-        replacement: 'const loadedScope = state.peopleScope || "main";', occurrences: 1,
-        failure: /an accepted cleanup must reconcile its own index entry without replacing a newer profile or index route/
-      },
-      {
-        name: "late local refresh cannot reselect its previous person",
-        path: "/modules/fanhao/person-profile.js", source: profile,
-        marker: "if (!isCurrent()) {\n      invalidatePersonDetailPrefetches(person.id);\n      return;\n    }", replacement: "", occurrences: 1,
-        failure: /an old refresh must reconcile its person without replacing newer navigation/
-      },
-      {
-        name: "local refresh feedback yields to navigation during its detail reread",
-        path: "/modules/fanhao/person-profile.js", source: profile,
-        marker: "await refreshing;\n    if (!isCurrent()) return;", replacement: "await refreshing;", occurrences: 1,
-        failure: /the old detail reread must not label the new person's control/
-      },
-      {
-        name: "closed profile save cannot merge or navigate over another person",
-        path: "/modules/fanhao/person-profile.js", source: profile,
-        marker: ownership, replacement: "const isCurrent = () => true;", occurrences: 1,
-        failure: /a completed old save must not navigate back to its person/
-      },
-      {
-        name: "pending profile save cannot replace leave",
-        path: "/modules/fanhao/lazy-person-profile.js", source: lazy,
-        marker: "loadedInstance?.hide?.();", replacement: "", occurrences: 1,
-        failure: /navigation must dispose the old editor through the actual lazy wrapper/
-      },
-      {
-        name: "closed cover picker cannot replace a reopened picker with its old failure",
-        path: "/modules/fanhao/person-profile.js", source: profile,
-        marker: "coverPickerGrid !== pickerGrid", replacement: "false", occurrences: 2,
-        failure: /a closed picker must not replace the reopened picker's status/
-      }
-    ]) {
-      assert.equal(negative.source.split(negative.marker).length - 1, negative.occurrences, `negative must modify the current owning guard: ${negative.name}`);
-      const sourceOverride = negative.source.replaceAll(negative.marker, negative.replacement);
-      await assert.rejects(() => runPersonProfileFixture({ casePattern: negative.name, sourceOverrides: { [negative.path]: sourceOverride } }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
 }

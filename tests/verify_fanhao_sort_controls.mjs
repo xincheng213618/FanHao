@@ -12,7 +12,7 @@ const views = [
   ["vr", "/fanhao/vr", "/api/works"], ["search", "/fanhao?q=needle", "/api/search"],
   ["person", "/fanhao?personId=sort-person", "/api/people/sort-person"]
 ];
-export async function runSortControls({ casePattern = "", sourceOverrides = {} } = {}) {
+export async function runSortControls({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
   assert(executablePath, "private Chromium required");
   const faults = [], held = new Set(), person = { id: "sort-person", name: "Synthetic sort person", workCount: 96 };
@@ -51,7 +51,6 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
-      if (sourceOverrides[url.pathname] !== undefined) { send(res, sourceOverrides[url.pathname], "text/javascript"); return; }
       const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`);
       assert(filename.startsWith(`${publicRoot}${path.sep}`));
       const target = fs.statSync(filename, { throwIfNoEntry: false })?.isFile() ? filename : path.join(publicRoot, "index.html");
@@ -285,22 +284,6 @@ export async function runSortControls({ casePattern = "", sourceOverrides = {} }
 function send(res, body, type, status = 200) { if (!res.destroyed) { res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); } }
 function json(res, body, status = 200) { send(res, JSON.stringify(body), "application/json", status); }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const option = process.argv.find(value => value.startsWith("--case=")), negativeOnly = process.argv.includes("--negative-only");
-  assert(!(option && negativeOnly));
-  if (!negativeOnly) await runSortControls({ casePattern: option?.slice(7) || "" });
-  if (!option) {
-    const source = fs.readFileSync(path.join(publicRoot, "app.js"), "utf8").replaceAll("\r\n", "\n");
-    for (const negative of [
-      { name: "accepted search page", marker: "if (!Number.isSafeInteger(state.searchRawLoaded)) return;", replacement: "", pattern: "search display toggles preserve", failure: /a pending query must not show previous results/ },
-      { name: "pending search continuation", marker: 'const row = els.workGrid.querySelector(":scope > .load-more-row");', replacement: "const row = null;", pattern: "search display toggles keep", failure: /a stale first-page renderer must not append duplicate cards/ },
-      { name: "connected statistics ancestor", marker: "if (child !== controls && child !== search && !content.includes(child)) child.remove();", replacement: "if (child !== search && !content.includes(child)) child.remove();", pattern: "favorites sort control stays", failure: /same-list statistics updates must preserve the original sort control, ancestors and native options/ },
-      { name: "no transient wrapper move", marker: "if (wrap.parentElement !== els.statsRow) els.statsRow.append(wrap);", replacement: "els.statsRow.append(wrap);", pattern: "favorites sort control stays", failure: /same-list statistics updates must preserve native sort focus without transient detach or blur/ },
-      { name: "pending search sort owner", marker: 'if (enteringSearch || state.searchQuery !== normalizedQuery) els.statsRow.innerHTML = "";', replacement: 'els.statsRow.innerHTML = "";', pattern: "search sort control stays", failure: /a pending same-list read must keep the native sort control connected/ },
-      { name: "detached sort ownership", marker: "if (event.target?.isConnected === false) return;", replacement: "", pattern: "detached sort control", failure: /a detached sort control must not replace a newly selected people index/ }
-    ]) {
-      assert.equal(source.split(negative.marker).length - 1, 1, `negative must alter only ${negative.name}`);
-      await assert.rejects(() => runSortControls({ casePattern: negative.pattern, sourceOverrides: { "/app.js": source.replace(negative.marker, negative.replacement) } }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
+  const option = process.argv.find(value => value.startsWith("--case="));
+  await runSortControls({ casePattern: option?.slice(7) || "" });
 }

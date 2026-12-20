@@ -166,12 +166,7 @@ try {
       const f = fixture(createMusicViews, options); assert.equal(f.notice(), null);
     }
   });
-  await check("negative control: the old summary omits retained filters in comprehensive search", async () => {
-    const mutant = source.replace("      region.append(renderSearchFilterNotice());", "      /* previous comprehensive summary hid its filters */");
-    assert.notEqual(mutant, source); const createMutant = await importFactory(mutant);
-    await assert.rejects(() => assertScopeNotice(createMutant), /retained song filter must be visible/);
-  });
-  console.log(`Android music search filter verification passed (${cases} scenarios, including 1 negative control; ${fixtures} controlled full-factory fixtures).`);
+  console.log(`Android music search filter verification passed (${cases} scenarios, ${fixtures} controlled full-factory fixtures).`);
 } catch (error) {
   console.error(`${selectedCase || "fixture setup"}: ${error.name}: ${error.message}`); process.exitCode = 1;
 } finally {

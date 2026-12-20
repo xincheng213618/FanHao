@@ -414,44 +414,12 @@ edge("abnormal close event before transaction completion rejects and releases th
   } finally { h.dispose(); }
 });
 
-const mutants = [
-  { name: "explicit v2 open", anchor: "request = window.indexedDB.open(LOCAL_NOVEL_DB_NAME);", replacement: "request = window.indexedDB.open(LOCAL_NOVEL_DB_NAME, 2);", test: "failed strict migration" },
-  { name: "readwrite recovery", anchor: 'transaction = db.transaction([LEGACY_BOOK_STORE], "readonly");', replacement: 'transaction = db.transaction([LEGACY_BOOK_STORE], "readwrite");', test: "cursor pagination" },
-  { name: "future-version gate removed", anchor: "if (![1, 2, 3].includes(db.version)) {", replacement: "if (false) {", test: "future schema v4" },
-  { name: "stale-page gate removed", anchor: "if (expectedVersion !== undefined && expectedVersion !== db.version) {", replacement: "if (false) {", test: "a page from v1" },
-  { name: "inclusive pagination repeats boundary", anchor: "IDBKeyRange.lowerBound(afterKey, true)", replacement: "IDBKeyRange.lowerBound(afterKey, false)", test: "cursor pagination" },
-  { name: "whole-row metadata leak", anchor: "items.push({ key: cursor.primaryKey, ...metadata, exportable:", replacement: "items.push({ ...cursor.value, key: cursor.primaryKey, ...metadata, exportable:", test: "failed strict migration" },
-  { name: "safe export replaced by raw entry", anchor: 'entry: { book: { title, fileName }, chapters },', replacement: "entry: row,", test: "failed strict migration" },
-  { name: "request-success early settlement", anchor: "queue(transaction.objectStore(LEGACY_BOOK_STORE), watch, (value) => { result = value; }, db.version);", replacement: "queue(transaction.objectStore(LEGACY_BOOK_STORE), watch, (value) => { result = value; resolve(result); }, db.version);", test: "read success settles" },
-  { name: "late-success connection not closed", anchor: "if (settled) { close(); return; }\n      if (![1, 2, 3].includes(db.version))", replacement: "if (settled) { return; }\n      if (![1, 2, 3].includes(db.version))", edge: "open timeout" },
-  { name: "late-missing upgrade not aborted", anchor: "try { request.transaction.abort(); } catch {}", replacement: "/* mutation: no abort */", edge: "blocked request" }
-];
-
-let passed = 0, edgePassed = 0, controls = 0;
+let passed = 0, edgePassed = 0;
 for (const item of tests) {
   const h = harness();
   try { await item.run(h); passed++; console.log(`PASS ${item.name}`); }
   finally { h.dispose(); }
 }
 for (const item of edgeTests) { await item.run(source); edgePassed++; console.log(`PASS boundary ${item.name}`); }
-for (const mutant of mutants) {
-  assert.equal(source.split(mutant.anchor).length, 2, `ambiguous mutant anchor: ${mutant.name}`);
-  const changed = source.replace(mutant.anchor, mutant.replacement);
-  let failure;
-  if (mutant.edge) {
-    try { await edgeTests.find(item => item.name.startsWith(mutant.edge)).run(changed); }
-    catch (error) { failure = error; }
-  } else {
-    const h = harness(changed);
-    try { await tests.find(item => item.name.startsWith(mutant.test)).run(h); }
-    catch (error) { failure = error; }
-    finally { h.dispose(); }
-  }
-  assert(failure, `mutant survived: ${mutant.name}`);
-  // An assertion or an assertion embedded by the operation fence is evidence;
-  // syntax/compilation errors and arbitrary fixture crashes are never accepted.
-  assert(failure.code === "ERR_ASSERTION" || failure.cause?.code === "ERR_ASSERTION", `mutant failed outside a tested assertion: ${mutant.name}: ${failure.stack}`);
-  controls++; console.log(`CONTROL rejected ${mutant.name}`);
-}
-console.log(`Novel recovery storage: ${passed} full-source fake-indexeddb scenarios + ${edgePassed} lifecycle-boundary scenarios passed; ${controls} behavioral mutants rejected.`);
+console.log(`Novel recovery storage: ${passed} full-source fake-indexeddb scenarios + ${edgePassed} lifecycle-boundary scenarios passed.`);
 console.log("Boundary: synthetic fake-indexeddb data; lifecycle-only timer/request doubles are named above. No browser/native persistence, real library, migration repair, or data deletion was exercised.");

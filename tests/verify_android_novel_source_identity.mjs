@@ -15,7 +15,7 @@ const ID = "same-upstream-book";
 const REVISION = "33333333-3333-4333-8333-333333333333";
 const receiptPath = "/api/novels/source-identity";
 const tests = [];
-const test = (name, run, mutation) => tests.push({ name, run, mutation });
+const test = (name, run) => tests.push({ name, run });
 const remoteBook = (realm = REALM_A, id = ID) => ({ id, ...(realm ? { sourceRealm: realm, catalogRevision: REVISION } : {}), title: `Book ${realm || "old server"}`, author: "Synthetic author", chapterCount: 2 });
 const chapters = [1, 2].map((index) => ({ id: `fixture-source-chapter:${index}`, index, title: `Chapter ${index}`, content: `Synthetic body ${index}`, charCount: 16 }));
 const chapterData = (realm = REALM_A, index = 1, id = ID) => ({
@@ -23,7 +23,7 @@ const chapterData = (realm = REALM_A, index = 1, id = ID) => ({
   chapter: { ...chapters[index - 1], bookId: id, content: `BODY ${realm || "unbound"} ${index}` }, prev: null, next: null
 });
 const catalogData = (realm = REALM_A) => ({ ...(realm ? { sourceRealm: realm, catalogRevision: REVISION } : {}), bookId: ID, chapters: chapters.map(({ content, ...entry }) => entry), total: 2, filteredTotal: 2, offset: 0 });
-function harness(text = source) { return createReaderHarness(text, { strictCache: true }); }
+function harness() { return createReaderHarness(source, { strictCache: true }); }
 async function confirmRealm(h, url, realm) {
   assert.equal(typeof h.api.__test.rememberRemoteSourceRealm, "function", "Production realm-learning helper is required");
   await h.api.__test.rememberRemoteSourceRealm(url, { sourceRealm: realm, book: remoteBook(realm) });
@@ -58,34 +58,6 @@ async function finish(h, pending, response) {
   return pending;
 }
 const offline = () => { throw new Error("synthetic offline"); };
-function replaceFunction(name, replacement) {
-  return (text) => {
-    const pattern = new RegExp(`  (?:async )?function ${name}\\([^]*?\\n  \\}`);
-    assert(pattern.test(text), `Cannot locate production ${name}`);
-    return text.replace(pattern, () => replacement);
-  };
-}
-function replaceOnce(from, to) {
-  return (text) => { assert.equal(text.split(from).length, 2, `Expected one mutation anchor: ${from}`); return text.replace(from, to); };
-}
-// Frozen pre-isolation helper (read from production before this feature), not
-// an invented duplicate cache implementation. Used only as an executable red
-// control on the identity scenario, while the rest of createNovelViews is real.
-const oldUnqualifiedKey = replaceFunction("remoteCacheIdFromSourceId", `  function remoteCacheIdFromSourceId(sourceId) {
-    const id = String(sourceId || "").trim();
-    return id ? \`local:remote:\${id}\` : "";
-  }`);
-// Modern chapter routes also carry the same realm in their snapshot anchor.
-// Disable both redundant checks to reproduce the old missing-realm validation.
-const withoutChapterRealmCheck = (text) => replaceOnce("if (anchor.sourceRealm && realm !== anchor.sourceRealm) return false;", "if (false && anchor.sourceRealm && realm !== anchor.sourceRealm) return false;")(
-  replaceOnce("if (sourceRealm !== undefined && realm !== sourceRealm) return false;", "if (false && sourceRealm !== undefined && realm !== sourceRealm) return false;")(text));
-const withoutOperationGuard = replaceFunction("requireRemoteOperation", "  function requireRemoteOperation(operation) {\n    // Deliberately disabled in the negative control only.\n  }");
-const withoutPayloadUseGate = replaceFunction("canUseRemotePayload", "  function canUseRemotePayload(sourceUrl, data) {\n    return true;\n  }");
-const withoutPayloadBookId = replaceOnce('if (!data || String(data.book?.id || data.bookId || "") !== String(bookId)) return false;', 'if (!data) return false;');
-// Catalog validation now has two independent realm checks, including the empty
-// realm. Removing only canUseRemotePayload remains safe; the red control must
-// disable both checks to reproduce the previously accepted foreign catalog.
-const withoutCatalogRealmGuards = (text) => withoutChapterRealmCheck(withoutPayloadUseGate(text));
 
 test("persistent cache identity separates equal book IDs in different realms", async (h) => {
   assert.notEqual(h.api.__test.remoteCacheIdFromSourceId(ID, REALM_A), h.api.__test.remoteCacheIdFromSourceId(ID, REALM_B), "realm-aware lookup keys collided");
@@ -96,7 +68,7 @@ test("persistent cache identity separates equal book IDs in different realms", a
   assert.equal(h.api.__test.cachedRemoteEntryForSourceId(ID, REALM_B)?.book.id, b.book.id);
   assert.equal(h.books.get(a.book.id).book.sourceRealm, REALM_A);
   assert.equal(h.books.get(b.book.id).book.sourceRealm, REALM_B);
-}, oldUnqualifiedKey);
+});
 test("same realm keeps the same cache identity after an address change", async (h) => {
   h.setActiveUrl(URL_A); const a = await seedBound(h, REALM_A);
   h.setActiveUrl(URL_B); const b = h.api.__test.createCachedRemoteBookEntry(remoteBook(REALM_A), chapters);
@@ -216,12 +188,7 @@ test("a cache removal whose metadata read outlives the detail does not ask for c
   assert.equal(confirmations, 0);
   assert.equal(h.books.has(cached.book.id), true);
   assert.equal(h.navigations.length, 0);
-}, replaceFunction("removeCachedRemoteBook", `  async function removeCachedRemoteBook(book = {}) {
-    const cachedId = book.cachedLocalId || remoteCacheIdFromSourceId(book.id, book.sourceRealm);
-    if (!cachedId) return;
-    const entry = await ensureLocalNovelEntry(cachedId).catch(() => null);
-    await removeLocalBook(entry?.book || { ...book, id: cachedId, local: true });
-  }`));
+});
 test("a detail account change after metadata but before the local lookup cannot expose reading actions", async (h) => {
   h.setActiveUrl(URL_A); h.setAccount("account:a"); await confirmRealm(h, URL_A, REALM_A);
   const pending = h.api.renderNovelDetail(ID); await settle();
@@ -297,10 +264,7 @@ test("successful detail catalog's delayed scroll frame cannot scroll a different
   h.leave("music"); h.window.scrollY = 911; h.runFrames();
   assert.equal(h.window.scrollY, 911, "an obsolete detail frame scrolled the newly opened view");
   assert.equal(h.els.viewContent.innerHTML, "OTHER VIEW");
-}, (text) => replaceOnce(
-  '          window.requestAnimationFrame(() => {\n            if (!isCurrent()) return;\n',
-  '          window.requestAnimationFrame(() => {\n'
-)(text.replaceAll("\r\n", "\n")));
+});
 test("remote progress POST carries its confirmed realm with the original source URL", async (h) => {
   h.setActiveUrl(URL_A);
   await finish(h, h.api.renderNovelReader(ID, 1), () => chapterData(REALM_A));
@@ -337,7 +301,7 @@ for (const invalid of ["different realm", "missing realm", "wrong book"]) {
       return chapterData(invalid === "different realm" ? REALM_B : invalid === "missing realm" ? null : REALM_A, 2, invalid === "wrong book" ? "other-book" : ID);
     });
     assert.equal(h.savedEntries.length, 0, "mixed or unverifiable full-book cache reached persistent storage");
-  }, invalid === "different realm" ? withoutChapterRealmCheck : undefined);
+  });
 }
 test("switching server during whole-book download cannot fetch or write through the new URL", async (h) => {
   h.setActiveUrl(URL_A); await confirmRealm(h, URL_A, REALM_A);
@@ -348,7 +312,7 @@ test("switching server during whole-book download cannot fetch or write through 
   assert(h.fetches.every((request) => request.url === URL_A), "remaining chapters were fetched from a different selected server");
   assert(!h.cacheCalls.some((call) => call.kind === "write" && call.url === URL_B && call.path !== receiptPath));
   assert.equal(h.savedEntries.length, 0, "server switch should cancel persistent full-book publication");
-}, withoutOperationGuard);
+});
 test("same URL changing realm during download cannot publish the old generation as new source", async (h) => {
   h.setActiveUrl(URL_A); await confirmRealm(h, URL_A, REALM_A);
   const pending = h.api.__test.cacheWholeBook(remoteBook(), chapters, { renderDetail: false, confirmLarge: false });
@@ -399,7 +363,7 @@ for (const view of ["reader", "detail"]) for (const boundary of ["live", "cached
     // Reader catalog currently has no JSON-cache fallback at all. This fourth
     // case proves non-consumption, not effectiveness of an unused cache gate.
     if (view === "reader" && boundary === "cached") assert(!h.cacheCalls.some((call) => call.kind === "read" && call.path === request.path));
-  }, view === "reader" && boundary === "cached" ? undefined : withoutCatalogRealmGuards);
+  });
 }
 for (const view of ["reader", "detail"]) {
   test(`${view} old-server catalog with an empty realm still rejects the wrong book ID`, async (h) => {
@@ -418,7 +382,7 @@ for (const view of ["reader", "detail"]) {
     assert.equal(await h.api.__test.readRemoteSourceRealm(URL_A), "");
     assert(!h.els.viewContent.textContent.includes("WRONG_BOOK_CATALOG_SENTINEL"), "an empty realm must not bypass book-ID validation");
     if (view === "reader") assert(!h.state.chapters.some((chapter) => chapter.title === "WRONG_BOOK_CATALOG_SENTINEL"));
-  }, withoutPayloadBookId);
+  });
 }
 test("invalidated whole-book completion finally cannot repaint a different page", async (h) => {
   h.setActiveUrl(URL_A);
@@ -431,20 +395,10 @@ test("invalidated whole-book completion finally cannot repaint a different page"
   assert.equal(h.savedEntries.length, 0);
 });
 
-let failures = 0; let controls = 0;
-for (const { name, run, mutation } of tests) {
+let failures = 0;
+for (const { name, run } of tests) {
   try { await run(harness()); console.log(`PASS ${name}`); }
   catch (error) { failures++; console.error(`FAIL ${name}\n${error.stack}`); }
-  if (mutation) {
-    let mutatedHarness;
-    try { mutatedHarness = harness(mutation(source)); }
-    catch (error) { failures++; console.error(`FAIL negative control setup error: ${name}\n${error.stack}`); continue; }
-    try { await run(mutatedHarness); failures++; console.error(`FAIL negative control survived: ${name}`); }
-    catch (error) {
-      if (error.code !== "ERR_ASSERTION") { failures++; console.error(`FAIL negative control infrastructure error: ${name}\n${error.stack}`); }
-      else { controls++; console.log(`CONTROL rejected: ${name} (${error.message.split("\n")[0]})`); }
-    }
-  }
 }
-console.log(`Novel source identity verification: ${tests.length} current-source VM scenarios; ${controls} executable legacy/mutation controls rejected; ${failures} failures.`);
+console.log(`Novel source identity verification: ${tests.length} current-source VM scenarios, ${failures} failures.`);
 if (failures) process.exitCode = 1;

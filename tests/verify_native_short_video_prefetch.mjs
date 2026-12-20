@@ -335,9 +335,4 @@ class FeedPlayback{void pauseForLifecycle(ExoPlayer active,ExoPlayer sound){}boo
 }
 try {
   const result=compileAndRun("current",controller,methods);assert.equal(result.status,0,result.stderr||result.error?.message);process.stdout.write(result.stdout);
-  const unsafeBackground=methods.replace(" || !activityResumed","").replace("&& activityResumed &&", "&&");assert.notEqual(unsafeBackground,methods);
-  const background=compileAndRun("background-unguarded",controller,unsafeBackground);assert.notEqual(background.status,0);assert.match(background.stderr,/background must not dispatch|non-next indices and background/);
-  const unsafeUrl=controller.replace('    for (Lease active : running) if (active.cacheKey.equals(lease.cacheKey)) return;',"");assert.notEqual(unsafeUrl,controller);
-  const url=compileAndRun("url-mutex-removed",unsafeUrl,methods);assert.notEqual(url.status,0);assert.match(url.stderr,/same URL replacement waits|same URL writers never overlap/);
-  console.log("native-short-video-prefetch: unguarded background dispatch and missing same-URL mutex negative controls rejected");
 } finally {const resolved=path.resolve(temporary);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});}

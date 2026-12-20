@@ -15,7 +15,7 @@ const original = fs.readFileSync(path.join(root, "tests/verify_native_short_vide
 const start = original.indexOf("const doubles = {"), end = original.indexOf("  for (const [relative, source] of Object.entries(doubles))");
 assert(start >= 0 && end > start);
 const generation = original.slice(start, end).replace("try {\n  const sources = [];", "const sources = [];");
-const environment = vm.createContext({ fs, path, assert, root, nativeRoot, advisories: { check() {} } });
+const environment = vm.createContext({ fs, path, assert, root, nativeRoot });
 vm.runInContext(`${generation}\nglobalThis.generated = doubles;`, environment);
 const doubles = environment.generated;
 const activity = fs.readFileSync(path.join(nativeRoot, "NativeShortVideoActivity.java"), "utf8").replace(/\r\n/g, "\n");

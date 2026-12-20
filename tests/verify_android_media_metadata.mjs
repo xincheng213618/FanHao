@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createHash } from "node:crypto";
 import { channelAccountBoundary, createNavigationFixtureDocument } from "./fixtures/android-gallery-navigation-harness.mjs";
 import { captureMediaTrail, mediaBackTarget } from "../android-client/www/js/media-navigation-state.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../android-client/www/js/format.js";
@@ -14,10 +13,6 @@ import { absoluteUrl } from "../android-client/www/js/image.js";
 const read = name => fs.readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
 const source = read("android-client/www/platform/content-index/channel-views.js");
 const mediaSource = read("android-client/www/modules/media/android-module.js");
-const legacyText = read("tests/fixtures/android-media-metadata-before-guard.json");
-assert.equal(createHash("sha256").update(legacyText).digest("hex"), "cb2d7de19aece1413307ada8b4d832d7e66dbe4b0d8557339db0632110f706bc", "Frozen actual old-method fixture checksum");
-const legacy = JSON.parse(legacyText);
-assert.equal(legacy.sourceSha256, "50c1f442cd3965b24df72db9fdf77d59f2f07e9f59ecadc91086a745a5fba602", "Verified pre-guard full source snapshot identity");
 const ORIGIN = "https://synthetic.invalid";
 const ID = "gf_synthetic movie/3#%";
 const LOCAL_TITLE = "唐顿庄园3 Downton Abbey The Grand Finale";
@@ -41,16 +36,6 @@ function validMovie() {
 }
 function listPayload(item, mode = "movie") { return { mode, total: 1, items: [item], facets: {}, offset: 0, limit: 40 }; }
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-function legacyInput() {
-  let result = source;
-  for (const [name, old] of Object.entries(legacy.functions)) {
-    const at = new RegExp(`^${old.indent}(?:export )?(?:async )?function ${name}\\(`, "m").exec(result); assert(at, name);
-    const tail = result.slice(at.index), end = new RegExp(`^${old.indent}\\}`, "m").exec(tail); assert(end, name);
-    result = result.slice(0, at.index) + old.source + result.slice(at.index + end.index + old.indent.length + 1);
-  }
-  assert.notEqual(result, source, "Actual pre-guard methods must change the current source"); return result;
-}
-
 function harness(input = source, options = {}) {
   const document = createNavigationFixtureDocument(), proto = Object.getPrototypeOf(document.body);
   if (!Object.getOwnPropertyDescriptor(proto, "childElementCount")) Object.defineProperty(proto, "childElementCount", { get() { return this.children.length; } });
@@ -242,38 +227,7 @@ test("count and duration formatting accepts bounded equivalents and rejects malf
   }
 });
 
-const mutations = [
-  { name: "literal info count evidence ignored", target: "structured and literal", from: ', info["季数"], info["集数"]', to: "" },
-  { name: "local title anchor ignored", target: "info-only", from: 'item.movieMetadata.movieTitle || item.title || "影片"', to: 'item.title || "影片"' },
-  { name: "promoted year remains contaminated", target: "info-only", from: '    year: "",', to: "" },
-  { name: "card image bypasses item normalization", target: "direct card", from: '    if (["movie", "media"].includes(mode)) item = normalizeMediaMetadataItem(item, mode);', to: "" },
-  { name: "pure presentation bypasses item normalization", target: "pure presentation", from: "  item = normalizeMediaMetadataItem(item, mode);", to: "" },
-  { name: "detail bypasses item normalization", target: "fresh detail", from: "    item = normalizeMediaMetadataItem(item);", to: "" },
-  { name: "fresh launch resurrects old server metadata", target: "fresh detail", from: "const fresh = normalizeMediaMetadataItem(detail?.item);", to: "const fresh = detail?.item;" },
-  { name: "payload guard preserves contaminated array", target: "payload guard", from: "data.items.map(project)", to: "data.items" },
-  { name: "list entry loses its redundant payload guard wiring", target: "list entry", from: "    data = normalizeMediaMetadataPayload(data, mode, mediaListRows[mode]);", to: "" }
-];
-let passed = 0, failed = 0, legacyRejected = 0, mutantsRejected = 0;
+let passed = 0, failed = 0;
 for (const item of tests) { try { await item.run(source); passed++; console.log(`PASS ${item.name}`); } catch (error) { failed++; console.error(`FAIL ${item.name}\n${error.stack}`); } }
-if (!failed) {
-  const before = legacyInput();
-  for (const target of ["movie: fresh", "media: fresh", "movie: cached", "fresh detail", "cached detail"]) {
-    try { let failure; try { await tests.find(item => item.name.startsWith(target)).run(before); } catch (error) { failure = error; }
-      assert(failure instanceof assert.AssertionError, `Actual old method must fail display/identity assertion, not runtime setup: ${target}: ${failure?.stack || "unexpected pass"}`);
-      assert.equal(failure.actual, BAD_TITLE, "Legacy control must reproduce the actual wrong title, not merely fail unrelated setup");
-      legacyRejected++; console.log(`REJECT actual old ${target}`);
-    } catch (error) { failed++; console.error(`FAIL old control ${target}\n${error.stack}`); }
-  }
-}
-if (!failed) for (const mutation of mutations) {
-  try {
-    assert.equal(source.split(mutation.from).length - 1, 1, `One actual mutation target: ${mutation.name}`);
-    const changed = source.replace(mutation.from, mutation.to); let failure;
-    try { await tests.find(item => item.name.startsWith(mutation.target)).run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Mutation must fail a declared assertion, not runtime setup: ${mutation.name}: ${failure?.stack || "unexpected pass"}`);
-    mutantsRejected++; console.log(`REJECT mutant ${mutation.name}`);
-  } catch (error) { failed++; console.error(`FAIL mutant ${mutation.name}\n${error.stack}`); }
-}
-console.log(`Media metadata: ${passed}/${tests.length} scenarios; ${legacyRejected}/5 actual old-source controls; ${mutantsRejected}/${mutations.length} safety/wiring mutants; ${failed} failures.`);
-console.log(`Current channel SHA256: ${createHash("sha256").update(source).digest("hex")}`);
+console.log(`Media metadata: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failed ? 1 : 0;

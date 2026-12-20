@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
@@ -15,19 +14,9 @@ import { createNovelStore } from "../src/modules/novels/server/store.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
 
-export async function runNovelProgressFixture({ legacyNovel = false, legacyClockSlot = false, memoryLedger = false, plainHttp = false, sourceOverrides = {}, casePattern = "" } = {}) {
+export async function runNovelProgressFixture({ memoryLedger = false, plainHttp = false, casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge required for private novel progress fixture");
-  const overrides = new Map(sourceOverrides instanceof Map ? sourceOverrides : Object.entries(sourceOverrides));
-  if (legacyNovel) {
-    const result = spawnSync("git", ["show", "HEAD:public/modules/novels/novel-page.js"], { cwd: root, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr); overrides.set("/modules/novels/novel-page.js", result.stdout);
-  }
-  if (legacyClockSlot) {
-    const sourcePath = "/modules/novels/novel-page.js", source = overrides.get(sourcePath) || fs.readFileSync(path.join(publicRoot, "modules/novels/novel-page.js"), "utf8");
-    assert.equal((source.match(/^[ \t]*invalidateProgressClock\(\);[ \t]*\r?$/gm) || []).length, 2, "clock-slot negative control must remove only the two navigation invalidation calls");
-    overrides.set(sourcePath, source.replace(/^[ \t]*invalidateProgressClock\(\);[ \t]*\r?$/gm, ""));
-  }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-novel-progress-browser-"));
   const cases = [], gates = new Set(), clockGates = new Set(), chapterGates = new Set(), faults = [], unexpected = [];
   let current = null, checks = 0, browser = null;
@@ -89,7 +78,6 @@ export async function runNovelProgressFixture({ legacyNovel = false, legacyClock
       if (url.pathname === "/api/modules") { sendJson(res, { product: { id: "suite" }, modules: [] }); return; }
       if (url.pathname.startsWith("/api/")) { unexpected.push(url.pathname); sendJson(res, { error: "unmodelled synthetic API" }, 404); return; }
       if (url.pathname === "/synthetic.svg") { sendText(res, '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="400"><rect width="300" height="400" fill="#729b7c"/></svg>', "image/svg+xml"); return; }
-      if (overrides.has(url.pathname)) { sendText(res, overrides.get(url.pathname), "text/javascript"); return; }
       const target = /^\/novels(?:\/|$)/.test(url.pathname) ? path.join(publicRoot, "index.html") : path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
       assert(target.startsWith(publicRoot + path.sep), "static paths must stay inside public");
       const type = target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript" : target.endsWith(".css") ? "text/css" : "application/octet-stream";
@@ -924,4 +912,4 @@ const api=async(url,options={})=>{const init={...options};if(init.body&&typeof i
 const page=createNovelPage({api,state,els:{workGrid:document.querySelector('#workGrid'),statsRow:document.querySelector('#statsRow')},formatNumber:String,formatBytes:String,formatDateTime:String,cancelScheduledWorkRendering:noop,disconnectPeopleIndexAutoload:noop,resetProgressiveCoverLoading:noop,hidePersonProfile:noop,setMainHeader:noop,openAdminScript:noop,pushRoute:noop,replaceRoute:noop,syncRouteAfterNavigation:noop});window.fixture={state,page,ready:true};page.enter({skipRoute:true,deferInitialLoad:true});</script>`;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runNovelProgressFixture({ legacyNovel: process.argv.includes("--legacy-novel"), legacyClockSlot: process.argv.includes("--legacy-clock-slot"), memoryLedger: process.argv.includes("--memory-ledger"), plainHttp: process.argv.includes("--plain-http"), casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runNovelProgressFixture({ memoryLedger: process.argv.includes("--memory-ledger"), plainHttp: process.argv.includes("--plain-http"), casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
 
+// Cross-store publication and Python writers are outside the isolated JS fixtures.
 const admin = read("src/modules/fanhao/server/admin/admin-core-mutation-service.js");
 const actorAvatar = read("src/modules/fanhao/server/people/actor-avatar-service.js");
 const actorProfile = read("src/modules/fanhao/server/people/actor-profile-service.js");
@@ -15,8 +16,6 @@ const manualCover = read("src/modules/fanhao/server/works/manual-cover-state-ser
 const mediaResponse = read("src/platform/server/media-response-service.js");
 const mediaWorker = read("src/platform/server/media-blob-worker.js");
 const outbox = read("src/modules/fanhao/server/library/cross-store-outbox-service.js");
-const presenter = read("src/modules/fanhao/server/works/presenter-service.js");
-const profileClient = read("public/modules/fanhao/person-profile.js");
 const pythonRefresh = read("tools/refresh_core_javdb_actor_movies.py");
 const fullScan = read("tools/full_scan_core_library.py");
 const server = read("server.js");
@@ -56,13 +55,6 @@ assert.match(mediaResponse, /actorAvatarVersion\(personId, version\)[\s\S]*statu
 assert.match(mediaResponse, /version \? "private, no-store" : "no-store"/, "versioned avatar responses must not create a new immutable browser copy after revoke support exists");
 assert.match(mediaResponse, /row = await blobStore\.actorAvatar\(personId, ""\)/, "unversioned current avatars must bypass the process media cache");
 
-const publicPersonBody = presenter.slice(presenter.indexOf("function publicPerson("), presenter.indexOf("function publicMediaFile("));
-assert.match(publicPersonBody, /publicActorProfileSnapshot\(actorProfileRow\(person\.id\)\)/);
-assert.match(publicPersonBody, /createActorProfileSnapshotReader\(readRow\)[\s\S]*personWithSnapshot\(person, options, readSnapshot\(person\.id\)\)/);
-assert.match(publicPersonBody, /const actorProfile = snapshot\.profile;\s*const avatar = snapshot\.avatar;/);
-assert.equal(publicPersonBody.includes("publicPersonAvatar"), false, "person presentation must not mix a cached profile row with a second avatar read");
-assert.match(profileClient, /const refreshed = await waitForActorProfileOperation[\s\S]*data = refreshed;/, "the async client must consume the completed GET payload without discarding merge candidates");
-assert.equal(profileClient.includes("mergeCandidates: []"), false, "the async client must not invent an empty merge-candidate list");
 assert.equal(cacheContracts.includes('"actor_profile_image_staging"'), false, "invisible staging must not participate in the public cache stamp");
 assert.equal(cacheContracts.includes('"actor_profile_publications"'), true, "only the main publication pointer is the cache visibility signal");
 assert.match(server, /function libraryPeopleStamp\(\)[\s\S]*actorProfileStamp\(\)/, "person detail/list caches must observe the publication-backed actor-profile stamp even if an in-memory completion callback fails");

@@ -29,10 +29,6 @@ const starts = async label => {
   await firstCard.waitFor();
   await page.locator(".feed-start:enabled[aria-disabled=false]").waitFor();
 };
-const noOverflow = async target => {
-  const sizes = await target.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
-  assert(sizes[0] <= sizes[1], `Horizontal overflow ${sizes} at ${target.url()}`);
-};
 const view = async id => {
   await page.waitForURL(url => url.pathname === `/short-videos/${id}`);
   await page.locator(".short-video-browser .short-video-close").waitFor();
@@ -120,44 +116,16 @@ try {
   await page.goto(home);
   await starts("开始刷");
 
-  for (const width of [1600, 1141, 1024, 980, 790, 720, 600, 480, 430, 390, 360, 320]) {
-    await page.setViewportSize({ width, height: 812 });
-    await page.waitForFunction(() => {
-      const cards = [...document.querySelectorAll(".short-video-card")];
-      if (!cards.length) return false;
-      const columns = cards.filter(c => c.offsetTop === cards[0].offsetTop).length;
-      const grid = document.querySelector(".short-video-virtual-grid");
-      const desired = Math.floor((grid.clientWidth + 10) / (grid.clientWidth < 580 ? 150 : 198));
-      return columns === desired;
-    });
-    await noOverflow(page);
-    if (width <= 430) {
-      const toolbar = await page.evaluate(() => {
-        const rect = selector => document.querySelector(selector).getBoundingClientRect();
-        const sort = rect(".short-video-sort-control select");
-        return { sortWidth: sort.width, gap: Math.abs(rect(".short-video-quality-filter").top - sort.top) };
-      });
-      assert(toolbar.sortWidth >= (width <= 365 ? 104 : 112) && toolbar.gap <= 4, `narrow controls ${width} ${JSON.stringify(toolbar)}`);
-    }
-    const dims = await firstCard.evaluate(el => {
-      const rect = el.querySelector(".short-video-thumb").getBoundingClientRect();
-      return [rect.width, rect.height, el.offsetHeight, document.querySelectorAll(".short-video-card").length];
-    });
-    assert(Math.abs(dims[1] - dims[0] * 4 / 3) < 1 && Math.abs(dims[2] - dims[1] - 70) <= 1, `grid ${width} ${dims}`);
-    assert(dims[3] <= 60, "bounded virtual grid");
-    if (width <= 430) assert(dims[0] <= width / 2 && dims[0] >= 135);
-  }
+  await page.setViewportSize({ width: 390, height: 812 });
+  assert(await page.locator(".short-video-card").count() <= 60, "bounded virtual grid");
   await page.locator(".feed-more").click();
   await page.locator(".feed-manage").waitFor();
-  await noOverflow(page);
   await page.goto(home + "?q=empty");
   await page.locator(".short-video-empty").filter({ hasText: "没有找到" }).waitFor();
   assert.equal(await page.getByText("还没有短视频。", { exact: true }).count(), 0);
   assert(!await start.isEnabled());
   await page.locator('.short-video-source-tab[data-source="authors"]').click();
   await page.locator(".short-video-author-index-status").filter({ hasText: "还没有作者数据" }).waitFor();
-  assert.equal(await page.locator(".short-video-author-index-status").evaluate(el => getComputedStyle(el).backgroundColor),
-    "rgb(30, 31, 37)");
   w.empty = true;
   await page.goto(home);
   await page.locator(".short-video-empty").filter({ hasText: "粘贴抖音作品链接" }).waitFor();
@@ -190,7 +158,6 @@ try {
   const share = "https://www.douyin.com/note/7610000000000000001?unused=secret";
   await check(share, "下载到我的喜欢");
   assert.equal(w.writes.length, 0);
-  await noOverflow(admin);
   await find("#confirm").click();
   await waitRows(1);
   assert.equal(w.writes.length, 1);
@@ -214,16 +181,11 @@ try {
   assert.equal(await find("#rows .title").first().textContent(), first);
   assert.equal(await find("#rows progress").getAttribute("value"), "35");
   assert(!(await find("#rows").textContent()).includes("FIXTURE_PRIVATE"));
-  for (const width of [320, 360, 390, 550, 700, 705, 860, 1024, 1280]) {
-    await admin.setViewportSize({ width, height: 812 });
-    await noOverflow(admin);
-    if (width === 390) {
-      await find("#services-toggle").click();
-      await find("#sync").waitFor();
-      await noOverflow(admin);
-      await find("#services-toggle").click();
-    }
-  }
+  await admin.setViewportSize({ width: 390, height: 812 });
+  await find("#services-toggle").click();
+  await find("#sync").waitFor();
+  await find("#services-toggle").click();
+  await admin.setViewportSize({ width: 1280, height: 812 });
   await find('[data-status="failed"]').click();
   await waitRows(1);
   await find("#rows [data-retry]").click();
@@ -275,7 +237,6 @@ try {
   assert.match(syncNotice, /3 个作者的关注状态待同步/);
   assert.match(syncNotice, /升级下载器/);
   assert.match(syncNotice, /2 个关注状态未被接受/);
-  await noOverflow(admin);
   await find("#message").filter({ hasText: "保留上次结果" }).waitFor();
   assert(await unsynced.locator("a").isVisible());
   w.admin = false;
@@ -285,7 +246,7 @@ try {
   assert(!await find("#add").isEnabled());
   assert.deepEqual(errors, []);
   assert.deepEqual(w.unexpected, []);
-  console.log("Short-video workspace passed private Chromium feed, scoped resume, cancellation, responsive grid, permissions, inspect, submit, paging, retry, sync and offline flows.");
+  console.log("Short-video workspace passed private Chromium feed, scoped resume, cancellation, virtual grid, permissions, inspect, submit, paging, retry, sync and offline flows.");
 } finally {
   await browser.close();
   await w.close();

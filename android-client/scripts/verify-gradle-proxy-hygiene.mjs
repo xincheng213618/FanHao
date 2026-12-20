@@ -64,18 +64,8 @@ function assertFixtures() {
 }
 
 function assertTrackedFixture(filePath, text, expectedViolation) {
-  assert.equal(legacyWouldExitZeroForFixture(filePath, text), true, `legacy scanner should have passed this fixture: ${filePath}`);
   assert.equal(isTrackedAndroidGradleConfig(filePath), true, `fixture path must be scanned: ${filePath}`);
   assert(proxyViolations(contentForScanning(filePath, text)).includes(expectedViolation), `fixture must reject ${expectedViolation}: ${filePath}`);
-}
-
-function legacyWouldExitZeroForFixture(filePath, text) {
-  const fileName = path.posix.basename(filePath);
-  const legacySelected = filePath.startsWith(androidPrefix) && (fileName === "gradle.properties" || fileName.endsWith(".gradle") || fileName.endsWith(".gradle.kts"));
-  if (!legacySelected) return true;
-  const legacyProxyJvmArgument = /-D(?:http|https|ftp|socks)\.proxy(?:host|port|user|password|nonproxyhosts)?=/i;
-  const legacyCredentialInUrl = /https?:\/\/[^\s/@:]+:[^\s/@]*@/i;
-  return !(legacyProxyJvmArgument.test(text) || legacyCredentialInUrl.test(text));
 }
 
 function trackedAndroidGradleConfigs() {

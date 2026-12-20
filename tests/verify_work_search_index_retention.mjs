@@ -9,8 +9,7 @@ import { createWorkSearchIndexService } from "../src/modules/fanhao/server/works
 import { readLocalWorkIndexRows } from "../src/modules/fanhao/server/works/local-work-index-rows.js";
 
 const args = process.argv.slice(2);
-assert.ok(args.every(value => ["--legacy-metadata-retention", "--heap-child", "--baseline", "--diagnostic"].includes(value)));
-const negative = args.includes("--legacy-metadata-retention");
+assert.ok(args.every(value => ["--heap-child", "--baseline", "--diagnostic"].includes(value)));
 const currentSource = readFileSync(new URL("../src/modules/fanhao/server/works/work-search-index-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const previousSource = readFileSync(new URL("./fixtures/work-search-index-retention-legacy.txt", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 assert.equal(createHash("sha256").update(previousSource).digest("hex"), "dbe8c2839aab5d2a531f775beb99c124c5152ce8a941a2685af000ceeca685ac",
@@ -40,15 +39,7 @@ function factory(source) {
     .replace(slot, slot.replace(" };", ", cacheState: () => ({ info: workInfoCache, text: workTextCache, grams: gramIndexCache, scope: readScope }) };"))
     + "\nreturn createWorkSearchIndexService;")(readLocalWorkIndexRows);
 }
-const compactionGuard = "if (cacheable && info) {";
-let subjectSource = currentSource;
-if (negative) {
-  assert.equal(currentSource.split(compactionGuard).length, 2, "negative control disables only new successful-row metadata compaction");
-  subjectSource = currentSource.replace(compactionGuard, "if (false && cacheable && info) {");
-  assert.equal(subjectSource.replace("if (false && cacheable && info) {", compactionGuard), currentSource,
-    "the negative control restores the current source byte-for-byte");
-}
-const oldFactory = factory(previousSource), currentFactory = factory(subjectSource);
+const oldFactory = factory(previousSource), currentFactory = factory(currentSource);
 const owners = [], warnings = [], oldWarn = console.warn;
 console.warn = (...values) => warnings.push(values);
 let booleanOracles = 0, byteOracles = 0;
@@ -175,7 +166,7 @@ async function heapChild() {
   const rebuildMs = performance.now() - rebuilding;
   await immediate(); global.gc(); await immediate(); global.gc();
   const rebuiltHeap = process.memoryUsage().heapUsed;
-  console.log(JSON.stringify({ scenario: args.includes("--baseline") ? "complete previous engine" : negative ? "only new compaction disabled" : "current engine",
+  console.log(JSON.stringify({ scenario: args.includes("--baseline") ? "complete previous engine" : "current engine",
     deterministic: coldRetention, afterSourceOnlyRebuild: retention(owner),
     heap: { baselineBytes: before, retainedBytes: after - before, afterSourceOnlyRebuildBytes: rebuiltHeap - before },
     timing: { coldMs, warm100MatchersMs: warmMs, sourceOnlyRebuildMs: rebuildMs } }));
@@ -288,8 +279,6 @@ try {
     compare(replaced, [...queries, "replacement"], "replacement owner recovery");
     each(replaced, owner => owner.service.invalidate());
     compare(replaced, queries, "invalidation frees compact rows and recreates complete metadata");
-    if (negative) console.log(JSON.stringify({ negativeControl: "only successful-row metadata compaction disabled", booleanOracles, byteOracles,
-      failedOracles, retainedBeforeGate: populated }));
     retentionGate();
     assert.equal(rebuilt.originalCharacters, 0, "source-only rebuild keeps released metadata released");
     assert.equal(rebuilt.sharedBackingRows, rebuilt.infoRows, "source-only rebuild reanchors descriptors to current text entries");

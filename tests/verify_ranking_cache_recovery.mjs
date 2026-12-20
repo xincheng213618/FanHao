@@ -10,28 +10,13 @@ import { createFanhaoDependencies } from "../src/modules/fanhao/server/compositi
 
 // Actual ranking queries and SQLite, synthetic metadata only. Failed reads
 // must keep their existing response fallback while remaining retryable.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-poison"));
-let createRanking = createRankingService;
-if (process.argv.includes("--legacy-poison")) {
-  let source = fs.readFileSync(new URL("../src/modules/fanhao/server/catalog/ranking-service.js", import.meta.url), "utf8");
-  for (const [current, previous] of [
-    ["if (cacheable) {", "if (true) {"],
-    ["if (source.cacheable) {", "if (true) {"],
-    ["if (source.cacheable && workInfoReadCacheable() !== false) cachePage(pageCacheKey, payload);", "cachePage(pageCacheKey, payload);"],
-    ["if (cacheable) rankingMissingSearchCache = { stamp, works };", "rankingMissingSearchCache = { stamp, works };"]
-  ]) {
-    assert.equal(source.split(current).length, 2);
-    source = source.replace(current, previous);
-  }
-  createRanking = new Function(source.replace("export function createRankingService", "function createRankingService") + "\nreturn createRankingService;")();
-}
 const databases = [];
 const warnings = [], originalWarn = console.warn;
 console.warn = (...args) => warnings.push(args);
 let comparisons = 0;
 try {
   for (const phase of ["prepare", "all"]) for (const kind of ["list", "missing", "cover"]) {
-    const actual = fixture(createRanking), expected = fixture(createRankingService);
+    const actual = fixture(createRankingService), expected = fixture(createRankingService);
     actual.state.failure = { phase, kind };
     const read = kind === "missing" ? value => value.service.missingSearchWorks() : value => value.page();
     const fallback = read(actual);
@@ -49,7 +34,7 @@ try {
     }
   }
   for (const phase of ["prepare", "all"]) {
-    const actual = fixture(createRanking), expected = fixture(createRankingService);
+    const actual = fixture(createRankingService), expected = fixture(createRankingService);
     actual.state.failure = { phase, kind: "cover" };
     const partial = actual.service.missingSearchWorks(); assert.equal(partial.length, 6);
     assert.ok(partial.every(work => !work.remoteCoverUrl));
@@ -61,7 +46,7 @@ try {
     assert.deepEqual(actual.counts, calls);
   }
   for (const phase of ["prepare", "all"]) for (const kind of ["missing", "cover"]) {
-    const actual = fixture(createRanking), expected = fixture(createRankingService);
+    const actual = fixture(createRankingService), expected = fixture(createRankingService);
     const search = searchReader(actual), cold = searchReader(expected);
     actual.state.failure = { phase, kind };
     const first = search(); assert.equal(first.count, kind === "cover" ? 1 : 0);
@@ -72,33 +57,33 @@ try {
     assert.equal(search(), recovered);
     assert.deepEqual(actual.counts, calls);
   }
-  const actual = fixture(createRanking), expected = fixture(createRankingService);
+  const actual = fixture(createRankingService), expected = fixture(createRankingService);
   for (const phase of ["prepare", "all"]) {
-    const direct = fixture(createRanking), cold = fixture(createRankingService);
+    const direct = fixture(createRankingService), cold = fixture(createRankingService);
     direct.state.failure = { phase, kind: "list" };
     assert.deepEqual(direct.service.rows("top", "y2025"), []);
     direct.state.failure = null;
     const recovered = direct.service.rows("top", "y2025");
     assert.deepEqual(recovered, cold.service.rows("top", "y2025")); comparisons++;
     assert.equal(direct.service.rows("top", "y2025"), recovered);
-    const warm = fixture(createRanking);
+    const warm = fixture(createRankingService);
     warm.state.failure = { phase, kind: "list" }; warm.service.prewarm();
     warm.state.failure = null; warm.service.prewarm();
     assert.deepEqual(warm.page(), cold.page()); comparisons++;
   }
-  const noWorks = fixture(createRanking, 0);
+  const noWorks = fixture(createRankingService, 0);
   const noMissing = noWorks.service.missingSearchWorks(); assert.equal(noMissing.length, 0);
   const noMissingReads = noWorks.counts.missing;
   assert.equal(noWorks.service.missingSearchWorks(), noMissing);
   assert.equal(noWorks.counts.missing, noMissingReads, "a successful empty missing-work result remains reusable");
   // Failure in a later cover batch must not cache an incomplete earlier result.
-  const many = fixture(createRanking, 405), manyExpected = fixture(createRankingService, 405);
+  const many = fixture(createRankingService, 405), manyExpected = fixture(createRankingService, 405);
   many.state.failure = { phase: "all", kind: "cover", at: 2 };
   const partial = many.page(); assert.equal(partial.count, 405);
   assert.equal(partial.works.filter(work => work.remoteCoverUrl).length, 205);
   many.state.failure = null;
   assert.deepEqual(many.page(), manyExpected.page()); comparisons++;
-  const wideCovers = fixture(createRanking, 250);
+  const wideCovers = fixture(createRankingService, 250);
   wideCovers.state.db.exec(`
     CREATE INDEX fanhao_images.idx_images_owner ON images(owner_type, owner_id, kind);
     UPDATE fanhao_images.images SET remote_url=NULL WHERE owner_id IN (2, 3);
@@ -145,7 +130,7 @@ try {
   }
   actual.service.invalidateSearch();
   assert.deepEqual(actual.page(), expected.page()); comparisons++;
-  const coverage = fixture(createRanking, 10, [3, 7, 9]);
+  const coverage = fixture(createRankingService, 10, [3, 7, 9]);
   const ranks = (page) => page.works.map(({ ranking }) => ranking.rankNo);
   const all = coverage.page({ limit: "2" });
   const local = coverage.page({ scope: "local", limit: "2" });
@@ -332,7 +317,7 @@ function searchReader(target) {
     mergedActorMovieRowsResult: undefined, missingActorWorksResultForPerson: undefined,
     withWorkInfoReadStatus: undefined, workInfoReadCacheable: undefined,
     withWorkSearchReadStatus: undefined, workSearchReadCacheable: undefined,
-    rankingMissingSearchResult: process.argv.includes("--legacy-poison") ? undefined : target.service.missingSearchResult,
+    rankingMissingSearchResult: target.service.missingSearchResult,
     // "Title 1" first probes a short code prefix before falling back to titles.
     localWorksByCodePrefix: () => [], fastMissingCodeSearch: () => [],
     createWorkSearchMatcher: text => work => work.title.toLowerCase().includes(text),

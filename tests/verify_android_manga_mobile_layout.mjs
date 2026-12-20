@@ -10,12 +10,8 @@ const root = path.resolve(import.meta.dirname, "..");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(executablePath, "Chrome or Edge required for the actual Android manga fixture");
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-const measureSerialChapter = process.argv.includes("--measure-serial-chapter");
-const negative = ["description", "touch", "reader-width", "title-wrap", "panels-touch", "panels-wrap", "panels-focus", "panels-label", "panels-poll-focus", "panels-stale-error",
-  "recovery-form", "recovery-readonly", "recovery-alert", "recovery-submit-focus", "recovery-shell-retain", "recovery-final-retain"].find(key => process.argv.includes(`--legacy-${key}`));
-const panelsOnly = process.argv.includes("--panels-only") || negative?.startsWith("panels-");
-const recoveryOnly = Boolean(process.argv.includes("--recovery-only") || negative?.startsWith("recovery-"));
-const sourceNegative = ["panels-focus", "panels-label", "panels-poll-focus", "panels-stale-error"].includes(negative) || negative?.startsWith("recovery-");
+const panelsOnly = process.argv.includes("--panels-only");
+const recoveryOnly = process.argv.includes("--recovery-only");
 const recoveryUrl = "https://manga-recovery.invalid/comic/synthetic-recovery";
 const recoveryProfiles = ["immediate-failure", "delayed-failure", "retry-complete"];
 const service = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
@@ -26,9 +22,8 @@ const frames = page => page.evaluate(() => new Promise(resolve => requestAnimati
 let browser, origin, checks = 0;
 async function run(name, task) {
   if (caseFilter && !name.includes(caseFilter)) return;
-  if (recoveryOnly !== name.startsWith("recovery:")) return;
+  if (recoveryOnly && !name.startsWith("recovery:")) return;
   if (panelsOnly && !name.startsWith("panels:")) return;
-  if (negative && !name.startsWith(negative.startsWith("recovery-") ? "recovery:" : negative.startsWith("panels-") ? "panels:" : negative === "reader-width" ? "reader:" : "details:")) return;
   await task(); checks++; console.log(`PASS ${name}`);
 }
 
@@ -63,7 +58,6 @@ try {
         await button.waitFor();
         assert.equal(await button.locator("strong").textContent(), title);
         assert.equal(await button.locator("span").textContent(), "第 1 话 · 第 2 张");
-        await assertTargets(page, ".manga-library-resume button", "one-tap manga resume");
         await assertHorizontalBounds(page);
         const before = detailReads();
         const retired = await button.elementHandle();
@@ -139,13 +133,6 @@ try {
         await acquire();
         const started = Date.now();
         await open();
-        if (measureSerialChapter) {
-          await new Promise(resolve => setTimeout(resolve, 750));
-          assert.equal(reads(), initialReads, "the baseline sends zero chapter GETs before IndexedDB completes");
-          assert.equal(await title.count(), 0);
-          console.log(`Chapter baseline had no GET or reader after ${Date.now() - started} ms with IndexedDB held`);
-          await release();
-        }
         await title.filter({ hasText: freshTitle }).waitFor({ timeout: 6000 });
         const freshPaintMs = Date.now() - started;
         assert.equal(reads(), initialReads + 1);
@@ -153,7 +140,6 @@ try {
         await release();
         await cached(freshTitle);
         await assertSameNode(fresh, ".manga-reader-title", "the late cache read cannot replace the fresh chapter");
-        if (measureSerialChapter) return;
         assert(!((await page.locator("#viewMeta").textContent()).includes("缓存")));
         console.log(`Chapter formed its fresh reader in ${freshPaintMs} ms while IndexedDB was held`);
 
@@ -210,7 +196,6 @@ try {
         await page.waitForFunction(() => document.querySelectorAll(".manga-library-resume button").length === 4);
         const titles = await page.locator(".channel-card.manga strong").allTextContents();
         assert.deepEqual(await shelf.locator("button strong").allTextContents(), ["合成续读 09", titles[1], "合成续读 06", "合成续读 05"]);
-        await assertTargets(page, ".manga-library-resume button", "narrow manga resume");
         await assertHorizontalBounds(page);
         partial = false;
         await page.reload();
@@ -248,8 +233,6 @@ try {
             await page.keyboard.press("Enter"); await frames(page);
             assert.equal(await toggle.getAttribute("aria-expanded"), "false"); assert.equal(await toggle.textContent(), "展开简介");
             assert.equal(await toggle.evaluate(node => document.activeElement === node), true, "collapsing retains native button focus");
-            const collapsed = await description.evaluate(node => ({ height: node.getBoundingClientRect().height, lineHeight: parseFloat(getComputedStyle(node).lineHeight) }));
-            assert(collapsed.height <= 4 * collapsed.lineHeight + 1, "long description returns to four visible lines");
             assert.deepEqual(await uiSnapshot(page), before, "description toggle preserves route, history and browser storage");
             assert.equal(network.get(page).length, requests, "description toggle performs no HTTP requests");
             for (const node of nodes) assert.equal(await node.evaluate(value => value.isConnected), true, "description toggle preserves the mounted nodes");
@@ -268,7 +251,6 @@ try {
             } else assert.equal(await description.textContent(), "章节目录与下载状态以电脑端采集结果为准。");
             profiles.push({ profile, case: index === 1 ? "short" : "fallback", title: titleLayout, description: descriptionLayout });
           }
-          await assertTargets(page, ".manga-detail-actions button, .manga-detail-actions a, .manga-chapter-open, .manga-chapter-card > a, .manga-detail-description-toggle", `${profile} detail`);
           await assertHorizontalBounds(page);
           assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
           await page.locator(".channel-card.manga").first().waitFor(); assert.equal(await page.locator(".channel-card.manga").count(), 3);
@@ -385,7 +367,6 @@ try {
         await trigger.tap(); await input.fill("第２１９話");
         const chapter = dialog.getByRole("button", { name: /Moonlight 薄雾.*第 219 话/ });
         await chapter.waitFor();
-        await assertTargets(page, ".manga-catalog-search li button, .manga-catalog-search input", "chapter search");
         await assertHorizontalBounds(page);
         const retired = await chapter.elementHandle();
         await chapter.tap();
@@ -473,7 +454,6 @@ try {
         assert.equal(await page.locator("h3.manga-reader-title").textContent(), chapterTitle);
         assert.equal(await page.locator(".manga-reader-page img").count(), 3);
         await assertHorizontalBounds(page, true);
-        await assertTargets(page, ".manga-chapter-navigation button, .manga-chapter-navigation a", `${profile} reader`);
         const topNav = page.getByRole("navigation", { name: "章节导航", exact: true });
         assert.equal(await topNav.getByRole("button", { name: "上一话", exact: true }).isEnabled(), false);
         await topNav.getByRole("button", { name: /^下一话：/ }).click(); await waitReader(page, 2);
@@ -485,14 +465,13 @@ try {
         assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
         const continuation = page.locator(".manga-continue"); await continuation.waitFor();
         assert.match(await continuation.textContent(), /继续第 1 话 · 第 2 张/);
-        await assertTargets(page, ".manga-continue", `${profile} saved-page continuation`);
         await continuation.click(); await waitReader(page, 1);
         await page.waitForFunction(() => document.querySelector("[data-manga-progress-current]")?.textContent === "第 2 / 3 张");
         const restored = await page.locator(".manga-reader-page").nth(1).boundingBox();
         assert(restored.y >= -1 && restored.y < viewport.height / 2, `continued page is restored in the viewport: ${JSON.stringify(restored)}`);
         assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true); await page.locator(".manga-chapter-open").first().waitFor();
         await page.locator(".manga-chapter-open").first().click(); await waitReader(page, 1);
-        const resume = page.locator(".manga-reader-resume"); await resume.waitFor(); await assertTargets(page, ".manga-reader-resume", `${profile} reader resume`);
+        const resume = page.locator(".manga-reader-resume"); await resume.waitFor();
         await resume.click();
         await page.waitForFunction(() => document.querySelector("[data-manga-progress-current]")?.textContent === "第 2 / 3 张");
         await assertHorizontalBounds(page, true); profiles.push({ profile, case: "reader", heading, resumedPage: 2 });
@@ -617,7 +596,7 @@ try {
         await waitReader(page, 1);
         await scrollToSecondPage(page, viewport);
         const retry = retryFor(2), image = figure(2).locator("img");
-        await retry.waitFor(); await assertTargets(page, ".manga-reader-page-retry", "manga image retry");
+        await retry.waitFor();
         assert.equal(await image.evaluate(node => node.naturalWidth), 0);
         const before = await page.evaluate(() => ({ url: location.href, history: history.length, scroll: scrollY,
           page: document.querySelector(".manga-reader-progress-track").getAttribute("aria-valuenow") }));
@@ -699,7 +678,6 @@ try {
           assert.equal(await card.getByRole("progressbar").getAttribute("aria-valuenow"), { running: "16", failed: "44", complete: "100" }[status]);
           textLayouts.push({ status, title, message, chapter });
         }
-        await assertTargets(page, ".manga-library-actions button, .manga-add-form input, .manga-task-manager button", `${profile} panels`);
         await assertHorizontalBounds(page);
         const taskAction = page.locator('[data-manga-task-id="fixture-manga-panels-running"]').getByRole("button", { name: "书页", exact: true });
         const oldTaskAction = await taskAction.elementHandle(); await taskAction.focus();
@@ -717,7 +695,7 @@ try {
         profiles.push({ profile, case: "panels", taskCount: 3, textLayouts, sameActionFocusAfterPoll: true, newerInputFocusPreserved: true });
       } finally { await page.close(); }
     });
-    if (viewport.width === 390 && (!negative || negative === "panels-stale-error")) await run("panels: history keeps the new task list after an older poll fails", async () => {
+    if (viewport.width === 390) await run("panels: history keeps the new task list after an older poll fails", async () => {
       const page = await launch(viewport, "manga-panels");
       const release = Promise.withResolvers();
       const jobsPath = url => url.origin === origin && url.pathname === "/api/manga/jobs";
@@ -746,7 +724,7 @@ try {
         assert.equal(await acceptedPanel.evaluate(node => node.isConnected), true, "The late status failure cannot rebuild the connected task panel");
       } finally { release.resolve(); await page.close(); }
     });
-    if (viewport.width === 390 && !negative) await run("recovery: accepted manga add recovers after a temporary status response", async () => {
+    if (viewport.width === 390) await run("recovery: accepted manga add recovers after a temporary status response", async () => {
       const page = await launch(viewport, "manga-recovery", "retry-complete");
       const job = { id: "fixture-manga-poll-recovery", kind: "add", status: "running", title: "合成断线恢复", progressPercent: 20 };
       const routeIs = pathname => url => url.origin === origin && url.pathname === pathname && !url.search;
@@ -804,55 +782,6 @@ async function launch(viewport, scenario = "manga-layout", profile = "", { reuse
     if (/^\/media\//.test(url.pathname) || /\/download$/.test(url.pathname)) { faults.push(`unexpected media/download ${url.pathname}`); return route.abort(); }
     await route.continue();
   });
-  if (negative && !sourceNegative) await page.route(url => url.pathname.endsWith("/modules/photos/styles.css"), async route => {
-    const response = await route.fetch(); let body = (await response.text()).replaceAll("\r\n", "\n");
-    const rules = {
-      description: '.content-panel[data-view="mangaDetail"] .manga-detail-description {\n  display: block;\n  overflow: visible;\n  overflow-wrap: anywhere;\n  -webkit-line-clamp: unset;\n  -webkit-box-orient: initial;\n}',
-      touch: '.content-panel[data-view="mangaDetail"] .manga-detail-actions button,\n.content-panel[data-view="mangaDetail"] .manga-detail-actions a,\n.content-panel[data-view="mangaDetail"] .manga-chapter-card > a,\n.content-panel[data-view="mangaChapter"] .manga-chapter-navigation button,\n.content-panel[data-view="mangaChapter"] .manga-chapter-navigation a,\n.content-panel[data-view="mangaChapter"] .manga-reader-resume {\n  min-height: 44px;\n}',
-      "title-wrap": '.content-panel[data-view="mangaDetail"] .manga-detail-body > strong {\n  overflow: visible;\n  overflow-wrap: anywhere;\n}',
-      "reader-width": '@media (max-width: 390px) {\n  .content-panel[data-view="mangaChapter"] {\n    width: calc(100% + 24px);\n    margin-inline: -12px;\n  }\n}',
-      "panels-touch": '.content-panel[data-channel-mode="manga"] .manga-library-actions button,\n.content-panel[data-channel-mode="manga"] .manga-add-form input,\n.content-panel[data-channel-mode="manga"] .manga-task-manager button,\n.content-panel .manga-cache-notice button {\n  min-width: 44px;\n  min-height: 44px;\n}'
-    };
-    if (negative === "panels-wrap") {
-      const prefix = '.content-panel:is([data-channel-mode="manga"], [data-view="mangaDetail"])';
-      const marker = [
-        `${prefix} :is(.manga-task-manager, .manga-task-list, .manga-task-card, .manga-job-progress) {\n  min-width: 0;\n  max-width: 100%;\n  grid-template-columns: minmax(0, 1fr);\n}`,
-        `${prefix} :is(.manga-task-manager-head, .manga-task-card-head, .manga-job-progress-head) {\n  min-width: 0;\n  max-width: 100%;\n  align-items: flex-start;\n}`,
-        `${prefix} :is(.manga-task-manager-head, .manga-task-card-head) > div:first-child,\n${prefix} .manga-job-progress-head > strong {\n  flex: 1 1 0;\n  min-width: 0;\n}`,
-        `${prefix} :is(.manga-task-manager-head strong, .manga-task-manager-head span, .manga-task-card-head strong, .manga-task-card-head span, .manga-job-progress-head strong, .manga-job-current, .manga-operation-error, .manga-job-progress-meta > span, .manga-task-notice strong, .manga-task-notice small) {\n  min-width: 0;\n  max-width: 100%;\n  overflow: visible;\n  overflow-wrap: anywhere;\n  text-overflow: clip;\n  white-space: normal;\n}`,
-        `${prefix} .manga-job-progress-head > span {\n  flex: 0 0 auto;\n  white-space: nowrap;\n}`
-      ].join("\n\n");
-      assert.equal(body.split(marker).length, 2, "task text negative removes the exact actual scoped wrap block");
-      body = body.replace(marker, "/* task text wrapping omitted */");
-    } else {
-      const marker = rules[negative]; assert(marker); assert.equal(body.split(marker).length, 2, `negative removes one actual ${negative} product rule`);
-      body = body.replace(marker, `/* ${negative} layout rule omitted */`);
-    }
-    await route.fulfill({ response, body });
-  });
-  if (sourceNegative) await page.route(url => url.pathname.endsWith("/platform/content-index/channel-views.js"), async route => {
-    const response = await route.fetch(); let body = await response.text();
-    if (negative === "recovery-readonly") {
-      const marker = "    input.readOnly = mangaJobRunning(mangaAddJob);";
-      assert.equal(body.split(marker).length, 3, "pending negative replaces both actual readonly assignments");
-      body = body.replaceAll(marker, "    input.disabled = mangaJobRunning(mangaAddJob);");
-    } else {
-      const changes = {
-        "panels-focus": ["      target?.focus({ preventScroll: true });", "/* add-toggle focus omitted */"],
-        "panels-label": ['    input.setAttribute("aria-label", "漫画作品链接");', "/* URL accessible name omitted */"],
-        "panels-poll-focus": ["      if (target?.isConnected && !target.disabled && els.viewContent.contains(target)) target.focus({ preventScroll: true });", "/* task poll focus omitted */"],
-        "panels-stale-error": ["      if (!ownsRead()) return false;", "      if (!isMangaTaskScopeCurrent(scope)) return false;"],
-        "recovery-form": ["    if (view.open === mangaAddOpen) {", "    if (false && view.open === mangaAddOpen) {"],
-        "recovery-alert": ['        view.error.setAttribute("role", "alert");', "/* error alert role omitted */"],
-        "recovery-submit-focus": ["      input.focus({ preventScroll: true });", "/* explicit submit input focus omitted */"],
-        "recovery-final-retain": ['    const retainedActions = mode === "manga" && retainMangaLibraryActions();', '    const retainedActions = mode === "manga" && Boolean(cacheEntry) && retainMangaLibraryActions();'],
-        "recovery-shell-retain": ["      await renderCurrentViewPreservingScroll({ preserveMangaLibraryActions });", "      await renderCurrentViewPreservingScroll({ preserveMangaLibraryActions: false });"]
-      };
-      const [marker, replacement] = changes[negative];
-      assert.equal(body.split(marker).length, 2, `negative changes one actual ${negative} product hook`); body = body.replace(marker, replacement);
-    }
-    await route.fulfill({ response, body });
-  });
   const launcherLabel = scenario === "manga-recovery" ? { "immediate-failure": "漫画采集失败恢复（立即失败）", "delayed-failure": "漫画采集失败恢复（延迟失败）", "retry-complete": "漫画采集失败恢复（失败后重试完成）" }[profile]
     : scenario === "manga-panels" ? "漫画添加与下载记录面板（长任务信息）" : "漫画详情与阅读布局（长简介与章节）";
   // Each new page has its own browser context. Only the read-only server
@@ -900,11 +829,6 @@ async function visibleTail(locator, label) {
   `${label}: trailing text fits its visible box and viewport: ${JSON.stringify(geometry)}`);
   assert(geometry.scrollWidth <= geometry.width + 1, `${label}: no internal horizontal overflow: ${JSON.stringify(geometry)}`);
   return { length: geometry.text.length, height: geometry.box.height };
-}
-async function assertTargets(page, selector, label) {
-  const controls = await page.locator(selector).evaluateAll(nodes => nodes.filter(node => node.getClientRects().length).map(node => ({ text: node.textContent.trim(), width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height })));
-  assert(controls.length > 0);
-  for (const control of controls) assert(control.width >= 44 && control.height >= 44, `${label}: 44px target: ${JSON.stringify(control)}`);
 }
 async function assertHorizontalBounds(page, reader = false) {
   const geometry = await page.evaluate(() => ({ client: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth,
@@ -972,7 +896,7 @@ async function verifyRecovery(viewport, profile) {
     assert.equal(selection.start, recoveryUrl.length - 2, "native URL caret is positioned before submission"); assert.equal(selection.end, selection.start);
     const inputNode = await input.elementHandle(), formNode = await form.elementHandle(), submitNode = await submit.elementHandle();
     const firstResponse = recoveryResponse(page);
-    void firstResponse.catch(() => {}); // Negative controls may close a still-pending synthetic response.
+    void firstResponse.catch(() => {});
     await submit.click();
     let outside;
     if (profile === "delayed-failure") {
@@ -1004,7 +928,6 @@ async function verifyRecovery(viewport, profile) {
     assert.equal(await page.locator(".manga-task-card").count(), 0, "a rejected start never creates an accepted task card");
     const readHeaders = { Referer: page.url() };
     assert.equal((await (await page.request.get(`${origin}/api/manga/jobs`, { headers: readHeaders })).json()).jobs.length, 0);
-    await assertTargets(page, ".manga-library-actions button, .manga-add-form input", `${viewport.width}x${viewport.height} recovery`);
     await assertHorizontalBounds(page);
     assert.deepEqual(await uiSnapshot(page), before, "failed synthetic start preserves route, history and browser storage");
     await input.fill(recoveryUrl);

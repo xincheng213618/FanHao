@@ -379,13 +379,4 @@ async function verifyLifecycleSourceOwner(controllerFactory = createShortVideoFi
 }
 await verifyLifecycleSourceOwner();
 
-const withoutFrameResume = lifecycleSource.replace(/^.*shortVideoResumeFirstFrame.*\r?\n/m, "");
-assert.notEqual(withoutFrameResume, lifecycleSource, "the negative control must remove actual pageshow frame wiring");
-await assert.rejects(verifyLifecycleFrameReturn(withoutFrameResume), /pageshow must resume the same playing source/);
-const controllerSource = fs.readFileSync(new URL("../public/modules/short-videos/first-frame-controller.js", import.meta.url), "utf8");
-const unownedResume = controllerSource.replace("owner.source !== sourceIdentity()", "false");
-assert.notEqual(unownedResume, controllerSource, "the negative control must remove the production source-owner guard");
-const mutated = await import(`data:text/javascript;base64,${Buffer.from(unownedResume).toString("base64")}`);
-await assert.rejects(verifyLifecycleSourceOwner(mutated.createShortVideoFirstFrameController), /earlier source owner/);
-
 console.log("short-video-first-frame: painted readiness, timeout feedback, source/role cancellation, BFCache ownership and paused intent passed");

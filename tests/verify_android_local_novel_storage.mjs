@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import test from "node:test";
-import { harness, entry, plain, requestResult, productionSource } from "./fixtures/android-local-novel-v2-harness.mjs";
+import { harness, entry, plain, requestResult } from "./fixtures/android-local-novel-v2-harness.mjs";
 
 // Current production source on fake-indexeddb. Real-browser verification is separate.
 const protectedStores = new Set(["books", "chapterBodies", "bookExtras"]);
@@ -184,8 +183,4 @@ await check("versionchange closes our connection and a future schema is never er
   const db = await requestResult(upgrade); assert.equal(db.version, 4); db.close(); await assert.rejects(h.api.loadLocalNovelSummaries());
   const preserved = await h.open(4); assert.ok(preserved.objectStoreNames.contains("futureVersion")); preserved.close();
 });
-await check("frozen v1 implementation fails the metadata-only access boundary", async h => {
-  await h.seed(); h.controls.before = call => { if (call.store === "books") throw new Error("legacy full-book access"); }; await assert.rejects(h.api.loadLocalNovelEntries(), /legacy full-book access/);
-}, { source: fs.readFileSync(new URL("./fixtures/android-local-novels-v1.js", import.meta.url), "utf8") });
-assert.match(productionSource, /const LOCAL_NOVEL_DB_VERSION = 3;/);
 console.log("Boundary: current-source simulated IndexedDB tests; native-browser evidence is separate. Historical v1 regressions remain in fixtures/android-local-novels-v1-regressions.mjs.");

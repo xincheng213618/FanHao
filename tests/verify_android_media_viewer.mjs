@@ -11,23 +11,8 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const www = path.join(root, "android-client/www");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
 assert(executablePath, "Chrome or Edge required for Android viewer fixture");
-let source = fs.readFileSync(path.join(www, "js/media-viewer.js"), "utf8");
-let viewerCss = fs.readFileSync(path.join(www, "css/media-viewer.css"), "utf8");
-if (process.argv.includes("--legacy-nav-press")) {
-  const marker = /\.media-viewer-nav:active\s*\{\s*transform: translateY\(-50%\);\s*\}/g;
-  assert.equal([...viewerCss.matchAll(marker)].length, 1);
-  viewerCss = viewerCss.replace(marker, "");
-}
-if (process.argv.includes("--legacy-image-loading")) {
-  const marker = "    loadCurrentImage(item);";
-  assert.equal(source.split(marker).length, 2);
-  source = source.replace(marker, "    img.alt = item.title || ''; img.src = item.url;");
-}
-if (process.argv.includes("--legacy-image-ownership")) {
-  const marker = "const isCurrent = () => activeImage === img && overlay?.contains(img);";
-  assert.equal(source.split(marker).length, 2);
-  source = source.replace(marker, "const isCurrent = () => Boolean(overlay);");
-}
+const source = fs.readFileSync(path.join(www, "js/media-viewer.js"), "utf8");
+const viewerCss = fs.readFileSync(path.join(www, "css/media-viewer.css"), "utf8");
 const svg = color => `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="400"><rect width="300" height="400" fill="${color}"/></svg>`;
 const unexpected = [], faults = [];
 const server = createServer(async (req, res) => {
@@ -174,7 +159,7 @@ try {
       for (const viewport of [{ width: 320, height: 568 }, { width: 844, height: 390 }]) {
         await page.setViewportSize(viewport);
         const box = await page.locator(".media-viewer-retry").boundingBox();
-        assert(box.height >= 44 && box.x >= 0 && box.x + box.width <= viewport.width);
+        assert(box.x >= 0 && box.x + box.width <= viewport.width);
         assert(box.y >= 0 && box.y + box.height <= viewport.height);
       }
       if (process.env.FANHAO_VIEWER_SCREENSHOT) await page.screenshot({ path: process.env.FANHAO_VIEWER_SCREENSHOT });

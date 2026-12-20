@@ -6,7 +6,6 @@ verified_at: 2026-12-13
 sources:
   - public/modules/photos/manga-page.js
   - tests/verify_manga_reader_requests.mjs
-  - tests/verify_manga_reader_position.mjs
   - tests/verify_manga_cold_entry.mjs
   - android-client/www/app.js
   - android-client/www/js/auto-load.js
@@ -28,7 +27,6 @@ sources:
   - public/modules/content-index/gallery-renderer.js
   - public/modules/media/watchlist.js
   - tests/verify_web_gallery_requests.mjs
-  - tests/verify_gallery_reader_width.mjs
   - android-client/www/platform/content-index/channel-views.js
   - android-client/www/js/cache.js
   - android-client/www/js/image.js
@@ -202,7 +200,7 @@ Web 端将待看清单按账号保存在当前站点的 `localStorage` 中。同
 
 ## 验证与适用范围
 
-复测套图快速前进、跳过列表和补齐相邻导航时，运行 `node tests/verify_web_gallery_requests.mjs --case="photo collection history"`。验证屏幕旋转、图片晚到与阅读位置时，运行 `npm run verify:gallery-reader-width`。
+复测套图快速前进、跳过列表和补齐相邻导航时，运行 `node tests/verify_web_gallery_requests.mjs --case="photo collection history"`。验证屏幕旋转、图片晚到与阅读位置时，运行 `npm run verify:photo-reader-browser`。
 
 ```powershell
 npm run verify:image-library
@@ -214,7 +212,6 @@ npm run verify:android-channel-rendering
 npm run verify:android-cache
 npm run verify:manga-lookup
 npm run verify:manga-reader-browser
-npm run verify:manga-reader-position
 npm run verify:archive-images
 ```
 

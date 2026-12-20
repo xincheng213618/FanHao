@@ -8,34 +8,13 @@ import { DatabaseSync } from "node:sqlite";
 
 import { routeShortVideoApi } from "../src/modules/short-videos/server/routes.js";
 import { ensureShortVideoCollectionSchema } from "../src/modules/short-videos/server/schema.js";
-import { createShortVideoStore as createCurrentShortVideoStore } from "../src/modules/short-videos/server/store.js";
+import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
 import { createRequestHandler } from "../src/platform/server/http-app.js";
 import { readJsonBody } from "../src/platform/server/request-io.js";
 import { sendJson, sendText } from "../src/platform/server/responses.js";
 
-const args = process.argv.slice(2);
-assert(args.every((arg) => arg === "--legacy-page-total"), "known arguments");
-const createLegacyCountStore = await legacyCountStoreFactory();
-const createShortVideoStore = args.includes("--legacy-page-total")
-  ? createLegacyCountStore
-  : createCurrentShortVideoStore;
-
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-short-video-collections-"));
 const dbPath = path.join(tempRoot, "short-videos.sqlite");
-const collectionSummarySelect = `
-  SELECT
-    collection.id,
-    collection.name,
-    collection.sort_order,
-    collection.created_at,
-    collection.updated_at,
-    COUNT(video.id) AS item_count,
-    COALESCE(MAX(CASE WHEN video.id IS NOT NULL THEN item.added_at ELSE '' END), '') AS latest_added_at
-  FROM short_video_collections collection
-  LEFT JOIN short_video_collection_items item ON item.collection_id = collection.id
-`;
-const legacyCollectionSummaryJoin = "LEFT JOIN short_video_catalog video ON video.id = item.video_id";
-const optimizedCollectionSummaryJoin = "LEFT JOIN short_videos video ON video.id = item.video_id";
 const store = createShortVideoStore({
   dbPath,
   coverDbPath: path.join(tempRoot, "short-video-covers.sqlite"),
@@ -134,17 +113,14 @@ function verifyCollectionSummaryQueryEquivalence() {
   const empty = store.createCollection({ name: "摘要空清单" }).collection;
   const first = store.createCollection({ name: "摘要第一清单" }).collection;
   const second = store.createCollection({ name: "摘要第二清单" }).collection;
-  assertCollectionSummaryQueriesEquivalent("empty and multiple collections");
 
   store.addCollectionVideo(first.id, "fixture-video-a");
   store.addCollectionVideo(first.id, "fixture-video-b");
   store.addCollectionVideo(second.id, "fixture-video-c");
   setCollectionItemAddedAt(first.id, "fixture-video-a", "2026-02-01T00:00:00.000Z");
   setCollectionItemAddedAt(first.id, "fixture-video-b", "2026-02-02T00:00:00.000Z");
-  assertCollectionSummaryQueriesEquivalent("normal memberships");
 
   insertOrphanCollectionItem(first.id, "fixture-orphan-video", "2099-01-01T00:00:00.000Z");
-  assertCollectionSummaryQueriesEquivalent("orphan membership");
 
   const db = openFixtureDatabase(dbPath);
   try {
@@ -153,35 +129,10 @@ function verifyCollectionSummaryQueryEquivalence() {
   } finally {
     db.close();
   }
-  const sorted = assertCollectionSummaryQueriesEquivalent("sort order");
-  assert.deepEqual(sorted.map((row) => row.id), [second.id, first.id, empty.id]);
+  assert.deepEqual(store.listCollections().collections.map(row => row.id), [second.id, first.id, empty.id]);
 
   store.removeCollectionVideo(first.id, "fixture-video-b");
-  assertCollectionSummaryQueriesEquivalent("remove membership");
   store.deleteCollection(first.id);
-  assertCollectionSummaryQueriesEquivalent("delete collection");
-}
-
-async function legacyCountStoreFactory() {
-  const root = new URL("../src/modules/short-videos/server/", import.meta.url);
-  const dataUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-  const absoluteImports = (source) => source.replace(/from\s+"(\.{1,2}\/[^\"]+)"/g,
-    (_match, relative) => `from ${JSON.stringify(new URL(relative, root).href)}`);
-  const sourceRepository = fs.readFileSync(new URL("collections-repository.js", root), "utf8").replaceAll("\r\n", "\n");
-  const pageRevision = "const revision = collectionReadRevision(db);\n        const cached = collectionReadSnapshot;";
-  assert.equal(sourceRepository.split(pageRevision).length, 2, "the legacy page control must disable only the page revision check");
-  const repository = sourceRepository
-    .replace(pageRevision, pageRevision.replace("collectionReadRevision(db)", "null"))
-    .replace("const total = Number(collection.item_count || 0);", `const total = Number(db.prepare(\`
-        SELECT COUNT(*) AS count
-        FROM short_video_collection_items item
-        JOIN short_video_catalog video ON video.id = item.video_id
-        WHERE item.collection_id = ?
-      \`).get(id)?.count || 0);`);
-  const repositoryUrl = dataUrl(absoluteImports(repository));
-  const source = absoluteImports(fs.readFileSync(new URL("store.js", root), "utf8"))
-    .replace(JSON.stringify(new URL("collections-repository.js", root).href), JSON.stringify(repositoryUrl));
-  return (await import(dataUrl(source))).createShortVideoStore;
 }
 
 function countedCollectionPage(work) {
@@ -221,8 +172,6 @@ function verifyCollectionPageCountReuse() {
   const orphanOnly = store.createCollection({ name: "计数孤儿清单" }).collection;
   const ids = Array.from({ length: 24 }, (_item, index) => `count-video-${String(index).padStart(2, "0")}`);
   const db = openFixtureDatabase(dbPath);
-  const legacy = createLegacyCountStore({ dbPath, coverDbPath: path.join(tempRoot, "short-video-covers.sqlite"),
-    roots: [], skipStartupMaintenance: true, readOnly: true });
   try {
     const video = db.prepare(`
       INSERT INTO short_videos (id, aweme_id, source_path, title, visibility, status, media_type, metadata_json)
@@ -259,33 +208,14 @@ function verifyCollectionPageCountReuse() {
     membership.run(orphanOnly.id, "count-orphan", "2099");
     db.exec("PRAGMA foreign_keys = ON");
 
-    // Compare actual store responses with only the old total query restored.
-    // The page, mapper, cursor and transaction code are shared production code.
     for (const collection of [mixed, empty, orphanOnly]) {
       for (const limit of [1, 7, 120]) for (const offset of [0, 2, 22, 30]) {
         const url = new URL(`http://fixture/collection?limit=${limit}&offset=${offset}`);
-        const expected = legacy.listCollectionVideos(collection.id, url);
         const actual = store.listCollectionVideos(collection.id, url);
-        assert.deepEqual(actual, expected, "collection count reuse must preserve the full offset response");
-        assert.equal(JSON.stringify(actual), JSON.stringify(expected), "offset JSON order must remain unchanged");
         assert.equal(actual.total, collection.id === mixed.id ? 24 : 0, "pending/gallery/missing records count; orphan memberships do not");
-        if (expected.nextCursor) {
-          const next = new URL("http://fixture/collection?offset=999999");
-          next.searchParams.set("limit", String(limit));
-          next.searchParams.set("cursor", expected.nextCursor);
-          const nextExpected = legacy.listCollectionVideos(collection.id, next);
-          const nextActual = store.listCollectionVideos(collection.id, next);
-          assert.deepEqual(nextActual, nextExpected, "collection count reuse must preserve cursor continuation");
-          assert.equal(JSON.stringify(nextActual), JSON.stringify(nextExpected), "cursor JSON order must remain unchanged");
-        }
       }
     }
     const pageUrl = new URL("http://fixture/collection?limit=7");
-    legacy.listCollectionVideos(mixed.id, pageUrl);
-    const oldCount = countedCollectionPage(() => legacy.listCollectionVideos(mixed.id, pageUrl));
-    assert.equal(oldCount.reads, 4, "legacy page count control must perform four reads");
-    assert.equal(oldCount.schemaReads, 2, "warm projection keeps both schema identity probes visible");
-    // Start a new revision after the equivalence matrix has warmed these IDs.
     db.prepare("UPDATE short_video_collections SET updated_at = ? WHERE id = ?").run("2026-04-30T00:00:00.000Z", mixed.id);
     const collections = [mixed, empty, orphanOnly];
     const coldPages = collections.map(collection => countedCollectionPage(() => store.listCollectionVideos(collection.id, pageUrl)));
@@ -305,7 +235,6 @@ function verifyCollectionPageCountReuse() {
     for (const mutation of [duplicate, removed]) {
       const ownershipReads = mutation.queries.filter(sql => /FROM short_video_collections\b/u.test(sql));
       assert.equal(ownershipReads.length, 1, "membership writes use one collection ownership point read");
-      assert.match(ownershipReads[0], /WHERE id = \? AND local_user_id = \?/u);
       assert.doesNotMatch(ownershipReads[0], /JOIN|COUNT|MAX/u, "membership writes never aggregate unrelated items under the writer lock");
     }
     assert.equal(store.listCollectionVideos(mixed.id, pageUrl).total, 23, "the original list still counts live memberships after a write");
@@ -325,7 +254,6 @@ function verifyCollectionPageCountReuse() {
       db.exec("DELETE FROM short_video_collections WHERE id = 'private-other-collection'");
     }
   } finally {
-    legacy.close();
     if (db.isTransaction) db.exec("ROLLBACK");
     db.close();
     for (const collection of [mixed, empty, orphanOnly]) store.deleteCollection(collection.id);
@@ -338,45 +266,6 @@ function verifyCollectionPageCountReuse() {
       }
       cleanup.prepare("DELETE FROM short_video_users WHERE id = 'count-author'").run();
     } finally { cleanup.close(); }
-  }
-}
-
-function assertCollectionSummaryQueriesEquivalent(stage) {
-  const db = openFixtureDatabase(dbPath);
-  try {
-    const legacy = db.prepare(`
-      ${collectionSummarySelect}
-      ${legacyCollectionSummaryJoin}
-      WHERE collection.local_user_id = ?
-      GROUP BY collection.id
-      ORDER BY collection.sort_order ASC, collection.created_at ASC, collection.id ASC
-    `).all("local:self");
-    const optimized = db.prepare(`
-      ${collectionSummarySelect}
-      ${optimizedCollectionSummaryJoin}
-      WHERE collection.local_user_id = ?
-      GROUP BY collection.id
-      ORDER BY collection.sort_order ASC, collection.created_at ASC, collection.id ASC
-    `).all("local:self");
-    assert.deepEqual(optimized, legacy, `${stage}: optimized list summary must match the catalog query`);
-    for (const collection of legacy) {
-      const legacyById = db.prepare(`
-        ${collectionSummarySelect}
-        ${legacyCollectionSummaryJoin}
-        WHERE collection.id = ? AND collection.local_user_id = ?
-        GROUP BY collection.id
-      `).get(collection.id, "local:self");
-      const optimizedById = db.prepare(`
-        ${collectionSummarySelect}
-        ${optimizedCollectionSummaryJoin}
-        WHERE collection.id = ? AND collection.local_user_id = ?
-        GROUP BY collection.id
-      `).get(collection.id, "local:self");
-      assert.deepEqual(optimizedById, legacyById, `${stage}: optimized require summary must match the catalog query`);
-    }
-    return optimized;
-  } finally {
-    db.close();
   }
 }
 

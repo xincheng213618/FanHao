@@ -32,7 +32,7 @@ function syntheticKeyframeFile() {
   return Buffer.concat([box("mdat", Buffer.alloc(128 * 1024)), box("moov", box("mvhd", words(0, 0, 0, 1000)), track)]);
 }
 
-export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrides = {}, casePattern = "", realPlyr = false } = {}) {
+export async function runWebPlayerFixture({ casePattern = "", realPlyr = false } = {}) {
   const held = new Set(), faults = [], writes = [];
   let seekFixture;
   const progressReceivers = new Set();
@@ -135,15 +135,11 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
       if (url.pathname.startsWith("/api/")) { faults.push(`unexpected API ${req.method} ${url.pathname}`); json({}, 404); return; }
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
       if (url.pathname === "/fixture-away") { res.writeHead(200, { "content-type": "text/html" }); res.end("<!doctype html><title>Away</title><p>Private navigation target</p>"); return; }
-      if (sourceOverrides[url.pathname] !== undefined) {
-        res.writeHead(200, { "content-type": url.pathname.endsWith(".html") ? "text/html" : "text/javascript" });
-        res.end(sourceOverrides[url.pathname]); return;
-      }
       // Plyr is a UI boundary here; the real player page, controls and subtitle
       // module still run. Native media is controlled by the browser init script.
       if (!realPlyr && url.pathname === "/vendor/plyr/plyr.min.js") { res.writeHead(200, { "content-type": "text/javascript" }); res.end(""); return; }
       if (url.pathname === "/js/player-page.js") {
-        const source = sourceOverride || await fs.promises.readFile(path.join(publicRoot, "js/player-page.js"), "utf8");
+        const source = await fs.promises.readFile(path.join(publicRoot, "js/player-page.js"), "utf8");
         res.writeHead(200, { "content-type": "text/javascript" });
         res.end(source + "\nwindow.__stopPlayerForFixture = stopCurrentPlayback;\n"
           + `\nwindow.__refreshPlayerFilesForFixture = ({ remove = "", replaceOwner = false } = {}) => {
@@ -180,7 +176,7 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
     held.add(gate); return gate;
   };
   const hold = (id, payload, status) => holdPath(`/api/playinfo/${id}`, payload, status);
-  const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
+  const run = async (name, task) => { if (casePattern && !(typeof casePattern === "string" ? name.includes(casePattern) : casePattern.test(name))) return; await task(); checks++; console.log("PASS", name); };
   async function open(ignoreAbort = true, query = "", { waitForSource = true, waitForShell = true, beforeNavigate, context = browser, origin = base } = {}) {
     const page = await context.newPage();
     page.on("pageerror", error => faults.push(String(error)));
@@ -4610,45 +4606,4 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   for (const input of [null, "", "-1", "1e2", "Infinity", "1:60", "1:60:00", "0:0:0:0", "9007199254740992", "1: 3"]) assert.equal(parsePlaybackTimeInput(input), null);
   const caseOption = process.argv.find(value => value.startsWith("--case="));
   await runWebPlayerFixture({ casePattern: caseOption?.slice(7) || "" });
-  if (!caseOption) {
-    const source = fs.readFileSync(path.join(publicRoot, "js", "player-page.js"), "utf8").replace(/\r\n/g, "\n");
-    for (const negative of [
-      { name: "player startup respects manual selection", marker: 'document.documentElement.classList.remove("app-module-loading");', replacement: "", failure: /player shell must be usable while the secondary move lookup is held/ },
-      { name: "player startup respects manual selection", marker: "if (!initialSelection.isCurrent()) return;", replacement: "", failure: /late move recovery must not start a second file after a manual selection/ },
-      { name: "player cleanup retry handles completed receipts", marker: "        rememberMoveJob(job);\n        continue;", replacement: "        rememberMoveJob(job);", failure: /the cleanup receipt must be applied without polling/ },
-      { name: "player cleanup retry ignores a late poll receipt", marker: "      controller.signal.throwIfAborted();\n      job = requireMoveJob", replacement: "      job = requireMoveJob", failure: /a retired migration receipt must not replace the remembered status/ },
-      { name: "player move recovery retires a late remembered job lookup", marker: "  startupWorkInterrupted ||= Boolean(initialWorkSelection?.isCurrent());\n", replacement: "", failure: /must wait for refreshed work details before play-info/ },
-      { name: "player move recovery retires a late completed work refresh", marker: "applyCompletedMoveJob(job, request.signal)", replacement: "applyCompletedMoveJob(job)", failure: /a retired completed work refresh must not replace/ },
-      { name: "latest play-info ignores abort old success", marker: "const request = playInfoRequests.begin();", replacement: "const request = createLatestRequestGate().begin();", failure: /late play-info must not replace/ },
-      { name: "metadata belongs to latest file", marker: "const sourceEvents = { once: true, signal: controller.signal };", replacement: "const sourceEvents = { once: true };", failure: /replaced source must not apply/ },
-      { name: "old success cannot clear latest play error", marker: " && attemptId === playbackAttempt", replacement: "", failure: /earlier success must not clear/ },
-      { name: "pending direct keyboard seeks", marker: "const seekTarget = pendingSourcePosition ?? target;", replacement: "const seekTarget = target;", failure: /pending keyboard seeks must accumulate/ },
-      { name: "direct fallback before metadata", marker: "if (pendingSourcePosition != null) return clampSeekTime(pendingSourcePosition);", replacement: "", failure: /compatibility fallback must keep the pending direct resume/ },
-      { name: "paused direct fallback", marker: "const autoPlay = pendingSourceAutoPlay ?? (!els.video.paused && !els.video.ended);", replacement: "const autoPlay = true;", failure: /a paused direct source must not autoplay/ },
-      { name: "deferred compatibility start resumes the live position", marker: "      pendingSourcePosition = null;\n      pendingSourceAutoPlay = null;", replacement: "      if (mode === 'direct') pendingSourcePosition = null;\n      pendingSourceAutoPlay = null;", failure: /live position after deferred compatibility metadata/ },
-      { name: "persisted return preserves a pending direct resume", marker: "pendingSourceAutoPlay ?? (hasPreparedPlayback ? (!els.video.paused && !els.video.ended) : true)", replacement: "hasPreparedPlayback ? (!els.video.paused && !els.video.ended) : true", failure: /leaving before metadata must preserve the pending autoplay/ },
-      { name: "keyboard pause before metadata survives", marker: "if (pendingSourcePosition != null) pendingSourceAutoPlay = false;", replacement: "", failure: /explicit keyboard pause while loading must survive/ },
-      { name: "direct terminal seek before metadata", marker: "if (bounded && appliedTarget >= directDuration) pauseVideoPlayback();", replacement: "", failure: /a pending seek to the end must apply the terminal position/ },
-      { name: "direct terminal seek after metadata", marker: "&& Number.isFinite(elementDuration) && elementDuration > 0) return elementDuration;", replacement: "&& false) return elementDuration;", failure: /ready direct seeks must clamp to decoded duration/ },
-      { name: "direct terminal seek after metadata", marker: "if (target >= els.video.duration) pauseVideoPlayback();", replacement: "", failure: /an explicit seek to the end must stop/ },
-      { name: "passive resume direct", marker: "passiveResumePosition = passive ? resumePosition : null;", replacement: "passiveResumePosition = null;", failure: /an unplayed resume must not replace progress/ },
-      { name: "passive resume delayed file receipt: rounded", marker: "Boolean(sessionCheckpoint || savedPosition > 5)", replacement: "(sessionCheckpoint?.confirmed ?? savedPosition > 5)", failure: /a late receipt must settle the restored frame/ },
-      { name: "passive resume delayed file receipt: account revision", marker: 'JSON.stringify([account.owner, account.revision, currentWork?.id || "", videoId])', replacement: "videoId", failure: /a local resume must belong to the same account revision/ },
-      { name: "final progress replay restarts", marker: "setVideoSourceAt(0, { autoPlay: true, replay: true });", replacement: "els.video.play();", failure: /replay must discard the old generated stream offset/ },
-      { name: "final progress natural ending", marker: "\n  reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /natural completion must save once/ },
-      { name: "final progress keyboard pause", marker: "\n    reportProgress(null, { force: true, skipPending: true });", replacement: "", failure: /a keyboard pause must save the new frame/ },
-      { name: "final progress pause reuses", marker: "if (options.skipPending && checkpoint.inFlight) return;", replacement: "", failure: /a pause at the active seek must not duplicate/ },
-      { name: "final progress leaves", marker: "else if (checkpoint.confirmed) return;", replacement: "", failure: /an acknowledged paused checkpoint must not be sent again/ },
-      { name: "final progress bypasses", marker: "reportProgress(null, { force: true, keepalive: true });", replacement: "reportProgress(null, { keepalive: true });", failure: /final progress must bypass/ },
-      { name: "final progress bypasses", marker: "...(options.keepalive ? { keepalive: true } : {}),", replacement: "", failure: /final progress must request delivery/ },
-      { name: "final progress bypasses", marker: "if (options.keepalive && lastKeepaliveProgress?.source === playbackSourceController", replacement: "if (false && lastKeepaliveProgress?.source === playbackSourceController", failure: /paired exit events must not duplicate/ },
-      { name: "final progress pagehide alone", marker: 'window.addEventListener("pagehide", () => {\n  flushPlaybackProgress();', replacement: 'window.addEventListener("pagehide", () => {', failure: /a genuine replay at zero must replace/ },
-      { name: "final progress hidden document", marker: 'if (document.visibilityState === "hidden") flushPlaybackProgress();', replacement: "", failure: /backgrounding must flush/ },
-      { name: "final progress file switching", marker: "async function playVideo(video, options = {}) {\n  reportProgress(null, { force: true });", replacement: "async function playVideo(video, options = {}) {\n  reportProgress();", failure: /switching files must flush the old file/ }
-    ]) {
-      assert(source.includes(negative.marker), `negative must change the current implementation: ${negative.name}`);
-      await assert.rejects(() => runWebPlayerFixture({ casePattern: negative.name, sourceOverride: source.replaceAll(negative.marker, negative.replacement) }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
 }

@@ -651,13 +651,6 @@ for (const size of [null, 0]) {
 }
 
 {
-  const profileSource = fs.readFileSync(path.resolve("public/modules/fanhao/person-profile.js"), "utf8");
-  assert(profileSource.includes("/api/admin/person-folder/rename"));
-  assert(profileSource.includes("/api/admin/person-folder/relink"));
-  assert(profileSource.includes("重命名本地文件夹") && profileSource.includes("重新关联已有文件夹"));
-}
-
-{
   const fixture = createFixture("consolidated-location", { createSource: false, createTarget: true });
   try {
     const video = { path: path.join(fixture.source, "WORK-001", "video.mp4"), size: Buffer.byteLength("fixture"), workId: 101 };

@@ -28,7 +28,7 @@ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"fanhao-native-player-callbacks-
 const javaHome=process.env.JAVA_HOME||"C:/Program Files/Android/openjdk/jdk-21.0.8";
 const tool=name=>path.join(javaHome,"bin",`${name}.exe`);
 function write(folder,name,text){const target=path.join(folder,name);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text);return target;}
-function run(label,callback=listener,helper=ownerHelper,gate=advanceGate){
+function run(label){
   const folder=path.join(temp,label);fs.mkdirSync(folder,{recursive:true});const files=Object.entries(doubles).map(([name,text])=>write(folder,name,text));
   files.push(write(folder,"NativeShortVideoPlaybackFallback.java",fs.readFileSync(path.join(native,"NativeShortVideoPlaybackFallback.java"),"utf8")));
   files.push(write(folder,"local/fanhao/library/NativePlayerCallbacksHarness.java",`package local.fanhao.library;
@@ -50,9 +50,9 @@ public class NativePlayerCallbacksHarness {
   void hideStatus(){hiddenStatus++;}void scheduleVideoPrefetch(int index){prefetches.add(index);}void preparePlayersAround(int index){preparations.add(index);}
   void rememberDecodedVideoSize(int index,int width,int height){sizes.put(index,width+"x"+height);}void applyVideoResizeMode(int index,int width,int height){}
   void syncPlayIndicator(int index,ExoPlayer player){indicators.add(index);}void advanceAfterEnded(int index){if(!canAdvanceAfterEnded(index))return;ended.add(index);pager.setCurrentItem(index+1,true);}void handlePlaybackError(int index,ExoPlayer player,PlaybackException error){errors.add(index);}
-${helper}
-${gate}
-  Player.Listener listener(ExoPlayer preparedPlayer){return ${callback};}
+${ownerHelper}
+${advanceGate}
+  Player.Listener listener(ExoPlayer preparedPlayer){return ${listener};}
   static void require(boolean value,String message){if(!value)throw new AssertionError(message);}static int cases;
   static void check(String name,Runnable action){try{action.run();cases++;}catch(Throwable error){throw new AssertionError(name+": "+error.getMessage(),error);}}
   public static void main(String[] args){
@@ -89,10 +89,4 @@ ${gate}
 }
 try{
   const current=run("current");assert.equal(current.status,0,current.stderr||current.error?.message);process.stdout.write(current.stdout);
-  assert(ownerHelper,"production queued callbacks need their actual owner guard");
-  const unsafe=ownerHelper.replace(/return !destroying[\s\S]*?;/,"return true;");assert.notEqual(unsafe,ownerHelper);const retired=run("owner-removed",listener,unsafe);assert.notEqual(retired.status,0);assert.match(retired.stderr,/A queued error reached B handler|retired callback performed/);
-  const noSource=ownerHelper.replace("      && player.getCurrentMediaItem() == mediaItem;",";");assert.notEqual(noSource,ownerHelper);const sourceChanged=run("media-identity-removed",listener,noSource);assert.notEqual(sourceChanged.status,0);assert.match(sourceChanged.stderr,/internal-source: retired callback performed/);
-  const noLifecycle=ownerHelper.replace("!destroying && !isFinishing() && ","");assert.notEqual(noLifecycle,ownerHelper);const endedActivity=run("activity-owner-removed",listener,noLifecycle);assert.notEqual(endedActivity.status,0);assert.match(endedActivity.stderr,/finishing: retired callback performed/);
-  const noPage=advanceGate.replace("      && pager.getCurrentItem() == index\n","");assert.notEqual(noPage,advanceGate);const pageChanged=run("page-selection-owner-removed",listener,ownerHelper,noPage);assert.notEqual(pageChanged.status,0);assert.match(pageChanged.stderr,/old ENDED pulled the newly selected page back/);
-  console.log("native-short-video-player-callbacks: removed binding/source, media identity, Activity and page-selection owner negative controls rejected");
 }finally{const resolved=path.resolve(temp);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});}

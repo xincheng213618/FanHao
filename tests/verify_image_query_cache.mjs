@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
@@ -19,14 +18,6 @@ const storage = createImageGalleryDbService({ dbPath, ensureDataDir() {} });
 let writer;
 const originalParse = JSON.parse, originalNow = Date.now;
 try {
-  let metadataFactory = createGalleryMetadataService;
-  if (process.argv.includes("--legacy-failure-revision")) {
-    let old = fs.readFileSync(new URL("../src/modules/media/server/gallery-metadata-service.js", import.meta.url), "utf8");
-    assert.ok(old.includes("clocks, failureEpochs]") && old.includes("data_version, failureEpochs]"));
-    old = old.replace("clocks, failureEpochs]", "clocks]").replace("data_version, failureEpochs]", "data_version]")
-      .replace('"../../../../lib/gallery-metadata-revision.js"', JSON.stringify(new URL("../lib/gallery-metadata-revision.js", import.meta.url).href));
-    ({ createGalleryMetadataService: metadataFactory } = await import(`data:text/javascript;base64,${Buffer.from(old).toString("base64")}`));
-  }
   const db = storage.getDb();
   writer = new DatabaseSync(dbPath);
   const insertMovie = db.prepare("INSERT INTO movie_metadata(media_id,movie_title,douban_title,rating,status,updated_at,year,genres_json,info_json,json_ld_json) VALUES(?,?,?,?,?,?,?,?,?,?)");
@@ -53,7 +44,7 @@ try {
     } });
     return observed.get(active);
   };
-  const metadata = metadataFactory({ getImageGalleryDb: observedDb, createId: (_prefix, key) => key, notFound() {} });
+  const metadata = createGalleryMetadataService({ getImageGalleryDb: observedDb, createId: (_prefix, key) => key, notFound() {} });
   const measuredMetadata = { ...metadata,
     listRevision(mode) { const stamp = metadata.listRevision(mode), action = afterProbe; afterProbe = null; action?.(); return stamp; },
     publicMovie(row) { counts.movies++; const action = duringPublication; duringPublication = null; action?.(); return metadata.publicMovie(row); },

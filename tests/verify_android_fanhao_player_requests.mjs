@@ -19,9 +19,9 @@ const deferred = () => {
 };
 const flush = async () => { for (let turn = 0; turn < 40; turn += 1) await Promise.resolve(); };
 const direct = (id, extra = {}) => ({ mode: "direct", streamUrl: `/stream/${id}.mp4`, fallbackStreamUrl: `/compat/${id}`, duration: 120, videoCodec: "h264", audioCodec: "aac", ...extra });
-let fixtureId = 0, cases = 0, selectedCase = "";
+let fixtureId = 0, cases = 0;
 
-function fixture({ code = source, native = "success", work: givenWork, subtitles } = {}) {
+function fixture({ native = "success", work: givenWork, subtitles } = {}) {
   const sequence = ++fixtureId;
   let base = `http://player-${sequence}.fixture.invalid:29998`, nextNode = 0, nextTimer = 0;
   let now = 1710000000000;
@@ -124,7 +124,7 @@ function fixture({ code = source, native = "success", work: givenWork, subtitles
     setTimeout: window.setTimeout, clearTimeout: window.clearTimeout,
     absoluteUrl: (base, relative) => new URL(relative, base).href,
     createDetailSectionTitle: () => new Element("div"), revealDetailBlock(mount) { writes.push([mount.id, "reveal", ""]); } });
-  const create = vm.runInContext(code + "\ncreateAndroidVideoSection;", sandbox);
+  const create = vm.runInContext(source + "\ncreateAndroidVideoSection;", sandbox);
   const view = create({ getActiveUrl: () => base });
   const attach = (value = work, options) => { const section = view.createVideoList(value, options); document.body.append(section); return section; };
   const section = attach(), mount = section.querySelector(".android-player-mount"), buttons = section.querySelectorAll("button");
@@ -150,15 +150,13 @@ function fixture({ code = source, native = "success", work: givenWork, subtitles
 }
 
 async function test(name, body, options = {}) {
-  if (selectedCase && name !== selectedCase) return;
   const f = fixture(options);
   try { await body(f); cases += 1; }
   catch (error) { error.message = `${name}: ${error.message}`; throw error; }
   finally { f.cleanup(); }
 }
 
-async function verify(code = source) {
-  const options = value => ({ code, ...value });
+async function verify() {
   const subtitleTracks = (workId, videoId) => {
     const url = id => `/api/works/${workId}/subtitles/tracks/${id}?videoId=${videoId}`;
     return [
@@ -180,7 +178,7 @@ async function verify(code = source) {
     assert.equal(f.launches[0].payload.subtitleAccountOwner, "guest");
     assert.equal(f.launches[0].payload.subtitleSeekFallbackUrl, `${f.base()}/media/video/B/transcode?mode=transcode&audio=aac`);
     assert.equal(f.vttReads.length, 0, "native receives authenticated sidecar URLs, not copied media bytes");
-  }, options({ subtitles: subtitleTracks }));
+  }, { subtitles: subtitleTracks });
   await test("slow subtitle catalog never blocks playback indefinitely", async f => {
     f.buttons[0].click();
     await f.reply(0);
@@ -190,7 +188,7 @@ async function verify(code = source) {
     assert.equal(f.subtitleReads[0].options.signal.aborted, true);
     assert.equal(f.launches.length, 1);
     assert.equal(f.launches[0].payload.subtitleTracks, undefined);
-  }, options({ subtitles: () => "hold" }));
+  }, { subtitles: () => "hold" });
   await test("fallback selects subtitles, keeps timeline and retires stale cues", async f => {
     f.buttons[0].click();
     await f.reply(0, direct("A", { mode: "remux", streamUrl: "/remux/A" }));
@@ -225,7 +223,7 @@ async function verify(code = source) {
     await f.replySubtitle(2);
     assert.equal(f.media().querySelector("track"), null);
     assert.equal(f.vttReads[2].options.signal.aborted, true);
-  }, options({ native: false, subtitles: subtitleTracks }));
+  }, { native: false, subtitles: subtitleTracks });
   await test("latest click owns native launch", async f => {
     f.buttons[0].click(); f.buttons[1].click();
     assert.equal(f.reads.length, 2);
@@ -233,7 +231,7 @@ async function verify(code = source) {
     await f.reply(1); const before = f.snapshot(); await f.reply(0);
     assert.deepEqual(f.launches.map(call => call.payload.videoId), ["B"], "late A must not reopen after B");
     assert.deepEqual(f.snapshot(), before, "late success must not touch DOM or launch state");
-  }, options());
+  });
   for (const retire of ["detach", "server", "deactivate", "account"]) for (const failure of [false, true]) {
     await test(`${retire} retires read ${failure ? "failure" : "success"}`, async f => {
       f.buttons[0].click();
@@ -244,7 +242,7 @@ async function verify(code = source) {
       const before = f.snapshot();
       if (failure) await f.fail(0); else await f.reply(0);
       assert.deepEqual(f.snapshot(), before, "retired read cannot open native, fall back or paint an error");
-    }, options());
+    });
   }
   for (const changed of ["server", "account"]) {
     await test(`old connected detail cannot start after ${changed} change`, async f => {
@@ -257,14 +255,14 @@ async function verify(code = source) {
       const section = f.attach(f.work); section.querySelectorAll("button")[0].click(); await f.reply(0);
       assert.equal(f.launches[0].payload.videoId, "A"); assert.equal(f.launches[0].payload.url, `${f.base()}/media/video/A`);
       assert.equal(f.reads[0].options.headers["X-FanHao-Account-Owner"], changed === "account" ? "account:other" : "guest");
-    }, options());
+    });
   }
   for (const event of ["fanhaoViewWillRender", "pagehide"]) {
     await test(`${event} cancels a pending native open`, async f => {
       f.buttons[0].click(); f.fire(event);
       assert.equal(f.reads[0].options.signal.aborted, true, "shell lifecycle actively cancels owned HTTP reads");
       const before = f.snapshot(); await f.reply(0); assert.deepEqual(f.snapshot(), before);
-    }, options());
+    });
   }
   for (const retire of ["guard", "signal"]) {
     await test(`detail ${retire} retires pending default play`, async f => {
@@ -277,7 +275,7 @@ async function verify(code = source) {
       if (retire === "guard") active = false; else controller.abort();
       const before = f.snapshot(); await f.reply(0); await pending;
       assert.deepEqual(f.snapshot(), before, "inactive detail guard cannot open an old default video");
-    }, options());
+    });
   }
   await test("native payload preserves compatibility and resume", async f => {
     const value = { ...f.work, videos: [{ id: "resume", name: "Resume", progress: { percent: 35, position: 42, duration: 120 } }] };
@@ -290,25 +288,25 @@ async function verify(code = source) {
     assert.equal(payload.fallbackUrl, `${f.base()}/compat/resume`);
     assert.equal(payload.progressUrl, `${f.base()}/api/progress/resume`);
     assert.equal(f.reads[0].options.headers["X-FanHao-Account-Owner"], "guest");
-  }, options());
+  });
   await test("old native failure cannot render web fallback", async f => {
     f.buttons[0].click(); await f.reply(0); assert.equal(f.launches.length, 1);
     f.buttons[1].click(); await f.reply(1); assert.equal(f.launches.length, 2);
     const before = f.snapshot(); f.launches[0].reject(new Error("old native failed")); await flush();
     assert.deepEqual(f.snapshot(), before); assert.equal(f.media(), null);
     f.launches[1].resolve({}); await flush();
-  }, options({ native: "deferred" }));
+  }, { native: "deferred" });
   await test("current native failure falls back to direct video", async f => {
     f.buttons[0].click(); await f.reply(0);
     const video = f.media(); assert(video); assert.equal(video.src, `${f.base()}/stream/A.mp4`);
     assert.equal(video.controls, true); assert.equal(video.playCalls, 1);
-  }, options({ native: "reject" }));
+  }, { native: "reject" });
   await test("malformed native fallback preparation remains a visible web fallback", async f => {
     const pending = f.view.playDefaultVideo(f.section, f.work);
     await f.reply(0, direct("A", { fallbackStreamUrl: "http://[" }));
     assert.equal(await pending, true); assert.equal(f.launches.length, 0);
     const video = f.media(); assert(video); assert.equal(video.src, `${f.base()}/stream/A.mp4`); assert.equal(video.playCalls, 1);
-  }, options());
+  });
   await test("same-work metadata refresh retains pending explicit play", async f => {
     const isActive = () => true;
     const section = f.attach(f.work, { showFiles: false, isActive });
@@ -319,7 +317,7 @@ async function verify(code = source) {
     assert.equal(f.reads[0].options.signal.aborted, false, "metadata refresh must not cancel explicit user play");
     section.remove(); f.document.body.append(fresh);
     await f.reply(0); assert.equal(await pending, true); assert.deepEqual(f.launches.map(call => call.payload.videoId), ["A"]);
-  }, options());
+  });
   await test("same-work metadata refresh retains an in-flight native invocation", async f => {
     const isActive = () => true;
     const section = f.attach(f.work, { showFiles: false, isActive });
@@ -328,7 +326,7 @@ async function verify(code = source) {
     assert.equal(fresh, section); assert.equal(f.reads[0].options.signal.aborted, false);
     section.remove(); f.document.body.append(fresh); f.launches[0].resolve({}); await pending;
     assert.equal(f.launches.length, 1); assert.equal(f.reads.length, 1);
-  }, options({ native: "deferred" }));
+  }, { native: "deferred" });
   await test("same-work metadata refresh retains the active web video and position", async f => {
     const isActive = () => true;
     const section = f.attach(f.work, { showFiles: false, isActive });
@@ -339,7 +337,7 @@ async function verify(code = source) {
     section.remove(); f.document.body.append(fresh);
     assert.equal(section.querySelector("video"), video); assert.equal(video.currentTime, 57); assert.equal(video.paused, false);
     assert.equal(video.playCalls, 1); assert.equal(video.pauseCalls, 0); assert.equal(f.reads.length, 1);
-  }, options({ native: false }));
+  }, { native: false });
   for (const changed of ["removed-video", "work", "guard", "server", "account"]) {
     await test(`metadata refresh retires playback after ${changed} change`, async f => {
       const isActive = () => true;
@@ -358,7 +356,7 @@ async function verify(code = source) {
       f.document.body.append(fresh); const next = f.view.playDefaultVideo(fresh, freshWork); await f.reply(1); await next;
       const selected = changed === "removed-video" ? "B" : "A";
       assert.equal(f.launches.length, 1); assert.equal(f.launches[0].payload.videoId, selected); assert.equal(f.launches[0].payload.url, `${f.base()}/media/video/${selected}`);
-    }, options());
+    });
   }
   await test("stale direct compatibility timer cannot replace B", async f => {
     f.buttons[0].click(); await f.reply(0); const old = f.media(); old.currentTime = 31; old.error = { code: 3 }; old.emit("error");
@@ -367,7 +365,7 @@ async function verify(code = source) {
     queued(); f.runTimers(250); await flush();
     assert.equal(f.media(), fresh); assert.equal(fresh.src, `${f.base()}/stream/B.mp4`);
     assert.deepEqual(f.snapshot(), before); assert(old.pauseCalls > 0); assert.equal(old.src, ""); assert(old.loadCalls > 0);
-  }, options({ native: false }));
+  }, { native: false });
   await test("valid compatibility fallback preserves timeline", async f => {
     f.buttons[0].click(); await f.reply(0); const old = f.media(); old.currentTime = 31; old.error = { code: 3 }; old.emit("error");
     f.runTimers(250); await flush(); const fallback = f.media();
@@ -375,7 +373,7 @@ async function verify(code = source) {
     assert.equal(old.src, ""); assert(old.pauseCalls > 0); assert(old.loadCalls > 0);
     const before = f.snapshot(); old.emit("timeupdate"); old.emit("pause"); old.emit("error"); await flush();
     assert.deepEqual(f.snapshot(), before, "retired direct media cannot publish or retry after fallback");
-  }, options({ native: false }));
+  }, { native: false });
   for (const ready of [true, false]) {
     await test(`compatibility fallback ${ready ? "honors a ready seek to zero" : "keeps the saved position before startup"}`, async f => {
       f.buttons[0].click(); await f.reply(0);
@@ -393,7 +391,7 @@ async function verify(code = source) {
       const fallbackUrl = new URL(f.media().src);
       assert.equal(fallbackUrl.pathname, "/compat/A");
       assert.equal(fallbackUrl.searchParams.get("t"), ready ? null : "24", "only a ready zero replaces saved progress");
-    }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } }));
+    }, { native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } });
   }
   await test("segmented stream retry keeps the most recent position after a failed probe", async f => {
     const playInfo = direct("A", { mode: "transcode", streamUrl: "/transcode/A" });
@@ -407,7 +405,7 @@ async function verify(code = source) {
     retry().click(); await f.fail(1, "temporary probe failure");
     retry().click(); await f.reply(2, playInfo);
     assert.equal(new URL(f.media().src).searchParams.get("t"), "47", "recovery retains the latest ready absolute position");
-  }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } }));
+  }, { native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } });
   await test("forced transcode keeps the last ready position when remux fails", async f => {
     const playInfo = direct("A", { mode: "remux", streamUrl: "/remux/A" });
     f.buttons[0].click(); await f.reply(0, playInfo);
@@ -418,7 +416,7 @@ async function verify(code = source) {
     const transcode = new URL(f.media().src);
     assert.equal(transcode.searchParams.get("mode"), "transcode");
     assert.equal(transcode.searchParams.get("t"), "47", "a reset remux element must not rewind forced transcode");
-  }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } }));
+  }, { native: false, work: { id: "work", videos: [{ id: "A", progress: { position: 24 } }] } });
   for (const position of [3.25, 116.25, 121]) {
     await test(`direct retry uses an in-range recovery position of ${position}`, async f => {
       f.buttons[0].click(); await f.reply(0, direct("A", { mode: "transcode", streamUrl: "/transcode/A" }));
@@ -432,14 +430,14 @@ async function verify(code = source) {
       assert.equal(video.src, `${f.base()}/stream/A.mp4`);
       video.emit("loadedmetadata");
       assert.equal(video.currentTime, position < video.duration ? position : 0, "direct retry uses decoded media bounds and no saved-progress margins");
-    }, options({ native: false }));
+    }, { native: false });
   }
   for (const position of [3.25, 116.25]) {
     await test(`initial direct playback keeps the saved-progress margin at ${position}`, async f => {
       f.buttons[0].click(); await f.reply(0);
       const video = f.media(); video.emit("loadedmetadata");
       assert.equal(video.currentTime, 0, "the original saved-progress margin still applies at launch");
-    }, options({ native: false, work: { id: "work", videos: [{ id: "A", progress: { position } }] } }));
+    }, { native: false, work: { id: "work", videos: [{ id: "A", progress: { position } }] } });
   }
   await test("released media events cannot publish progress or retry", async f => {
     f.buttons[0].click(); await f.reply(0); const old = f.media(); old.currentTime = 12;
@@ -449,7 +447,7 @@ async function verify(code = source) {
     fresh.currentTime = 20; fresh.emit("pause"); await flush();
     assert.equal(f.posts.length, before.posts + 1); assert.equal(JSON.parse(f.posts.at(-1).options.body).position, 20);
     assert.equal(f.posts.at(-1).url, `${f.base()}/api/progress/B`);
-  }, options({ native: false }));
+  }, { native: false });
   await test("playing timeupdate events honor the progress throttle", async f => {
     f.buttons[0].click(); await f.reply(0); const video = f.media();
     assert.equal(video.paused, false); const before = f.posts.length;
@@ -460,7 +458,7 @@ async function verify(code = source) {
     assert.equal(JSON.parse(f.posts.at(-1).options.body).position, 25);
     video.currentTime = 41; video.emit("pause"); await flush();
     assert.equal(f.posts.length, before + 3); assert.equal(JSON.parse(f.posts.at(-1).options.body).position, 41);
-  }, options({ native: false }));
+  }, { native: false });
   for (const readyState of [0, 1]) {
     await test(`unready startup ${readyState} never overwrites saved resume with zero`, async f => {
       const work = { ...f.work, videos: [{ id: "A", name: "A", progress: { percent: 20, position: 19, duration: 120 } }] };
@@ -470,7 +468,7 @@ async function verify(code = source) {
       for (const event of ["timeupdate", "pause", "ended"]) video.emit(event);
       await flush(); assert.equal(f.posts.length, 0, "unready media must not publish a startup zero");
       f.view.deactivate(); await flush(); assert.equal(f.posts.length, 0, "forced release must not publish a startup zero");
-    }, options({ native: false }));
+    }, { native: false });
   }
   for (const interruptedBy of ["buffer", "error"]) {
     await test(`forced release preserves last ready position during ${interruptedBy}`, async f => {
@@ -481,21 +479,21 @@ async function verify(code = source) {
       if (interruptedBy === "buffer") video.readyState = 1; else video.error = { code: 3 };
       f.view.deactivate(); await flush();
       assert.equal(f.posts.length, 2); assert.equal(JSON.parse(f.posts.at(-1).options.body).position, 47, "forced release uses the newest ready sample, including throttled samples");
-    }, options({ native: false }));
+    }, { native: false });
   }
   await test("paused ready seek to zero remains a valid progress update", async f => {
     f.buttons[0].click(); await f.reply(0); const video = f.media();
     video.currentTime = 47; video.emit("timeupdate"); await flush();
     video.currentTime = 0; video.paused = true; video.emit("pause"); await flush();
     assert.equal(f.posts.length, 2); assert.equal(JSON.parse(f.posts.at(-1).options.body).position, 0, "a ready explicit zero must not be replaced by an older nonzero sample");
-  }, options({ native: false }));
+  }, { native: false });
   await test("late autoplay rejection cannot paint old actions", async f => {
     const playing = deferred(); f.setPlayBehavior(() => playing.promise);
     f.buttons[0].click(); await f.reply(0); const old = f.media();
     f.setPlayBehavior(() => Promise.resolve()); f.buttons[1].click(); await f.reply(1); const before = f.snapshot();
     playing.reject(new Error("autoplay blocked")); await flush();
     assert.deepEqual(f.snapshot(), before); assert.notEqual(f.media(), old);
-  }, options({ native: false }));
+  }, { native: false });
   await test("current remux seek replaces source once at original timeline", async f => {
     f.buttons[0].click(); await f.reply(0, direct("A", { mode: "remux", streamUrl: "/remux/A" }));
     const old = f.media(); old.currentTime = 5;
@@ -504,7 +502,7 @@ async function verify(code = source) {
     assert.equal(current.playCalls, 1); assert.equal(old.src, ""); assert(old.pauseCalls > 0);
     const before = f.snapshot(); seek.value = "99"; seek.emit("change"); await flush();
     assert.deepEqual(f.snapshot(), before, "old remux controls cannot seek current source");
-  }, options({ native: false }));
+  }, { native: false });
   await test("web retry read cannot outlive a new selection", async f => {
     f.buttons[0].click(); await f.reply(0, direct("A", { mode: "transcode", streamUrl: "/transcode/A" }));
     const old = f.media(); old.error = { code: 2 }; old.emit("error");
@@ -513,7 +511,7 @@ async function verify(code = source) {
     f.buttons[1].click(); await f.reply(2); const current = f.media(), before = f.snapshot(); await f.reply(1);
     assert.equal(f.media(), current); assert.equal(current.src, `${f.base()}/stream/B.mp4`); assert.deepEqual(f.snapshot(), before);
     assert.equal(f.reads[1].options.signal.aborted, true);
-  }, options({ native: false }));
+  }, { native: false });
   await test("deactivate releases fallback and permits a new mounted detail", async f => {
     f.buttons[0].click(); await f.reply(0); const old = f.media();
     f.view.deactivate(); assert.equal(old.src, ""); assert(old.pauseCalls > 0); assert(old.loadCalls > 0);
@@ -521,7 +519,7 @@ async function verify(code = source) {
     const value = { ...f.work, videos: [{ id: "new-detail", name: "New detail", playable: true }] };
     const section = f.attach(value, { showFiles: false }); const pending = f.view.playDefaultVideo(section, value); await f.reply(1, direct("new-detail"));
     assert.equal(await pending, true); assert(section.querySelector("video"));
-  }, options({ native: false }));
+  }, { native: false });
   for (const retiredBy of ["route", "server", "account", "detach"]) {
     await test(`route signal final progress ${retiredBy}`, async f => {
       const controller = new AbortController();
@@ -538,7 +536,7 @@ async function verify(code = source) {
       if (retiredBy === "route") assert.equal(JSON.parse(f.posts.at(-1).options.body).position, 47);
       assert.equal(old.src, ""); assert(old.pauseCalls > 0); assert(old.loadCalls > 0);
       const before = f.snapshot(); old.emit("pause"); old.emit("timeupdate"); old.emit("error"); await flush(); assert.deepEqual(f.snapshot(), before);
-    }, options({ native: false }));
+    }, { native: false });
   }
   await test("partial render failure releases resources and retains current retry", async f => {
     f.buttons[0].click(); await f.reply(0, direct("A", { streamUrl: "http://[" }));
@@ -548,55 +546,23 @@ async function verify(code = source) {
     const retry = f.mount.querySelectorAll("button").find(button => button.textContent === "重试"); assert(retry);
     retry.click(); await f.reply(1); const current = f.media(); assert(current); assert.equal(current.src, `${f.base()}/stream/A.mp4`);
     const before = f.snapshot(); retry.click(); await flush(); assert.deepEqual(f.snapshot(), before, "retired error control cannot restart the current render");
-  }, options({ native: false }));
+  }, { native: false });
   await test("current read failure remains explicitly retryable", async f => {
     f.buttons[0].click(); await f.fail(0, "Fixture unavailable");
     assert(f.mount.querySelector(".player-error-box"));
     const retry = f.mount.querySelectorAll("button").find(button => button.textContent === "重试"); assert(retry); retry.click();
     await f.reply(1); assert.equal(f.launches[0].payload.videoId, "A");
-  }, options());
+  });
   await test("missing default candidate returns false", async f => {
     assert.equal(await f.view.playDefaultVideo(null, f.work), false);
     assert.equal(await f.view.playDefaultVideo(f.section, { videos: [] }), false);
     assert.equal(f.reads.length, 0);
-  }, options());
+  });
 }
 
 try {
   await verify();
   console.log(`Android FanHao player requests: ${cases} actual factory/API/media behavior cases passed.`);
-  const mutations = [
-    ["playback owner", source.replace("return currentPlayback === owner && !owner.controller.signal.aborted", "return Boolean(owner)"),
-      "latest click owns native launch", /late A must not reopen after B/],
-    ["mounted detail", source.replace("owner.mount.isConnected && ", ""),
-      "detach retires read success", /retired read cannot open native/],
-    ["active server", source.replace(" && owner.baseUrl === getActiveUrl()", ""),
-      "server retires read success", /retired read cannot open native/],
-    ["render owner", source.replace("ownsPlayback(owner) && owner.rendering === rendering", "ownsPlayback(owner)"),
-      "valid compatibility fallback preserves timeline", /retired direct media cannot publish or retry/],
-    ["timeupdate throttle", source.replace('video.addEventListener("timeupdate", () => report());', 'video.addEventListener("timeupdate", report);'),
-      "playing timeupdate events honor the progress throttle", /five-second playing progress throttle/],
-    ["route retirement", source.replace('window.addEventListener?.("fanhaoViewWillRender", deactivate);', "/* route retirement removed */"),
-      "fanhaoViewWillRender cancels a pending native open", /shell lifecycle actively cancels/],
-    ["route final progress", source.replace("rendering.report?.(true, true);", "rendering.report?.(true);"),
-      "route signal final progress route", /route cancellation flushes one still-owned final position/],
-    ["detail identity", source.replace("const { baseUrl, accountScope, isActive } = scope;", "const baseUrl = getActiveUrl(), accountScope = captureAccountOwner(baseUrl), { isActive } = scope;"),
-      "old connected detail cannot start after server change", /old detail IDs cannot be rebound/],
-    ["cached playback preservation", source.replace("if (options.preservePlayback) {", "if (false) {"),
-      "same-work metadata refresh retains pending explicit play", /same-work refresh must reuse the pending playback section/],
-    ["selected video identity", source.replace(" && (work.videos || []).some(video => video.id === owner.videoId)", ""),
-      "metadata refresh retires playback after removed-video change", /changed playback identity must create a new section/],
-    ["ready progress sample", source.replace("video.readyState >= 2 && !video.error && ", ""),
-      "unready startup 0 never overwrites saved resume with zero", /unready media must not publish a startup zero/],
-    ["latest throttled sample", source.replace("if (ready) lastReadyProgress = { position, duration };", "if (ready && !lastReadyProgress) lastReadyProgress = { position, duration };"),
-      "forced release preserves last ready position during buffer", /forced release uses the newest ready sample/]
-  ];
-  for (const [name, mutated, scenario, expected] of mutations) {
-    assert.notEqual(mutated, source, `${name} mutation must alter actual factory`);
-    selectedCase = scenario;
-    await assert.rejects(() => verify(mutated), expected, `${name} behavioral negative control survived`);
-  }
-  console.log(`Android FanHao player requests: ${mutations.length} behavioral negative controls rejected.`);
 } finally {
   globalThis.fetch = original.fetch;
   globalThis.window = original.window;

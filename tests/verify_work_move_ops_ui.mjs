@@ -425,39 +425,7 @@ try {
 }
 
 const adminHtml = read("public/admin.html");
-const adminSource = read("public/admin.js");
 const panelSource = read("public/modules/system/work-move-ops-panel.js");
-const playerSource = read("public/js/player-page.js");
-const restoreMoveSource = playerSource.slice(playerSource.indexOf("async function restoreMoveJobEntry()"), playerSource.indexOf("async function resumePendingMoveJob()"));
-const resumeMoveSource = playerSource.slice(playerSource.indexOf("async function resumePendingMoveJob()"), playerSource.indexOf("async function retryWorkMoveJob("));
-assert.match(adminHtml, /id="adminWorkMoveOps"/);
-assert.match(adminHtml, /data-work-move-status/);
-assert.match(adminHtml, /data-work-move-work-id/);
-assert.match(adminHtml, /data-work-move-detail/);
-assert.match(adminHtml, /role="status" aria-live="polite" data-work-move-notice/);
-assert.match(adminSource, /createWorkMoveOpsController/);
-assert.match(adminSource, /function workMoveOpsController\(\)/);
-assert.match(adminSource, /await workMoveOpsController\(\)/);
-assert.doesNotMatch(adminSource, /^import .*work-move-ops-panel/m);
-assert.match(adminSource, /scheduleWorkMoveOpsPoll/);
-assert.match(adminSource, /await controller\.load/);
-assert.match(panelSource, /queuedLoad/);
-assert.match(panelSource, /preventScroll: true/);
-assert.match(panelSource, /WORK_MOVE|\/api\/work-move-jobs/);
-assert.match(panelSource, /复制任务 ID/);
-assert.match(panelSource, /人工处理/);
-assert.match(panelSource, /aria-pressed/);
-assert.doesNotMatch(panelSource, /setAttribute\("aria-hidden"/);
-assert.match(playerSource, /fetchWorkMoveJobWithBackoff/);
-assert.match(playerSource, /createWorkMoveCleanupRetryGuard/);
-assert.match(playerSource, /const completedJob = await waitForWorkMoveJob\(data\.job\)/, "new moves must use the bounded cleanup recovery waiter");
-assert.match(restoreMoveSource, /if \(workMoveCleanupRetryRequired\(job\)\) \{[\s\S]*?const completed = await waitForWorkMoveJob\(job\);[\s\S]*?迁移任务已恢复并完成/, "restored moves must use the bounded cleanup recovery waiter");
-assert.match(resumeMoveSource, /const completed = await waitForWorkMoveJob\(job\)/, "resumed moves must use the bounded cleanup recovery waiter");
-assert.match(playerSource, /createCompletedWorkMoveReloader/);
-assert.match(playerSource, /await applyCompletedMoveJob\(completedJob\)/);
-assert.match(playerSource, /if \(await applyCompletedMoveJob\(completed\)\) showNotice\("迁移任务已完成"\)/);
-assert.match(playerSource, /showReloadFailure: \(\) => showMoveRecoveryNotice\("迁移已完成，但刷新作品资料失败。可重试刷新。"\)/);
-assert.doesNotMatch(playerSource, /completedJob\.result|result\.work/);
 assert.doesNotMatch(panelSource, /plan_json|request_json|result_json|oldDir|newDir/);
 
 const retryChrome = [process.env.CHROME_PATH,

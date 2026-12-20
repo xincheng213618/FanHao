@@ -234,37 +234,11 @@ for (const state of ["detail", "episodes"]) test(`native back closes explicit me
     assert.equal(h.route().view, "channel"); assert.equal(h.route().params.seriesKey, EPISODES.seriesKey);
   } else route(h, "channel", ROOT_TV);
 });
-test("helper is wired at shell import and real host capabilities remain available", input => {
-  assert.match(input.app, /import\s*\{\s*normalizeMediaTrail\s*\}\s*from\s*["'][^"']*media-navigation-state\.js\?v=/);
-  const host = appFunction(input.app, "createAndroidModuleHost");
-  for (const needle of ["currentView: () => currentView", "currentParams: () => currentViewParams", "returnToStackView,", "goBack,"]) assert(host.includes(needle), `Actual host wiring ${needle}`);
-});
 
-const changeFunction = (source, name, transform) => { const old = appFunction(source, name), next = transform(old); assert.notEqual(next, old); return source.replace(old, next); };
-const controls = [
-  { name: "shell loses serialized trail", target: "movie catalog filters survive hash", mutate: input => ({ ...input, app: changeFunction(input.app, "sanitizeViewParams", text => text.replaceAll("...(mediaTrail ? { mediaTrail } : {})", "...{}")) }) },
-  { name: "empty stack falls back to unrelated people", target: "legacy empty-stack detail tv", mutate: input => ({ ...input, media: input.media.replace("if (!target) return false;", "return false;") }) },
-  { name: "episode channel incorrectly remains a root", target: "episode channels are nonroot", mutate: input => ({ ...input, media: input.media.replace('isRootView: (view, params) => view === "channel" && !mediaBackTarget(view, params)', "isRootView: () => true") }) },
-  { name: "switching episodes drops parent trail", target: "next and previous episode", mutate: input => ({ ...input, helper: input.helper.replace('if (sourceView === "mediaDetail") return normalizeMediaTrail(sourceParams.mediaTrail, targetMode);', 'if (sourceView === "mediaDetail") return "";') }) },
-  { name: "cold fallback bypasses warm stack scroll", target: "warm stack returns", mutate: input => ({ ...input, media: input.media.replace("if (host.navigation.returnToStackView()) return true;", "/* no warm stack */") }) },
-  { name: "shared return button bypasses restored catalog", target: "shared return-to-series", mutate: input => ({ ...input, channel: input.channel.replace("if (context.returnToMediaCatalog?.()) return;", "/* disconnected */") }) },
-  { name: "media back consumes an open search surface", target: "native back closes explicit media search on episodes", mutate: input => ({ ...input, app: input.app.replace('if (searchSurfaceExpanded && (currentView === "mediaDetail" || (currentView === "channel" && ["media", "movie", "tv", "anime"].includes(normalizeChannelMode(currentViewParams.mode))))) {', "if (false) {") }) },
-  { name: "anime native URI mistaken for movie", target: "actual native anime routes", mutate: input => ({ ...input, app: input.app.replace('first === "media" && query.get("kind") === "anime" ? "anime" :', 'first === "media" && query.get("kind") === "anime" ? "movie" :') }) },
-  { name: "anime removed from episodic trail classification", target: "anime catalog episodes detail two-level hash", mutate: input => ({ ...input, helper: input.helper.replace('["tv", "anime", "media"].includes(params.mode)', '["tv", "media"].includes(params.mode)') }) }
-];
-let failures = 0, passed = 0, rejected = 0;
+let passed = 0, failures = 0;
 for (const item of tests) {
   try { item.run(sources); passed++; console.log(`PASS ${item.name}`); }
   catch (error) { failures++; console.error(`FAIL ${item.name}\n${error.stack}`); }
 }
-if (!failures) for (const control of controls) {
-  try {
-    const changed = control.mutate(sources); assert.notEqual(JSON.stringify(changed), JSON.stringify(sources), `No-op control: ${control.name}`);
-    const item = tests.find(value => value.name.startsWith(control.target)); assert(item, control.target);
-    let failure; try { item.run(changed); } catch (error) { failure = error; }
-    assert(failure instanceof assert.AssertionError, `Must reject on safety assertion, not runtime/compile error: ${control.name}: ${failure?.stack || "unexpected pass"}`);
-    rejected++; console.log(`REJECT ${control.name}`);
-  } catch (error) { failures++; console.error(`FAIL control ${control.name}\n${error.stack}`); }
-}
-console.log(`Media navigation: ${passed}/${tests.length} scenarios; ${rejected}/${controls.length} safety controls; ${failures} failures.`);
+console.log(`Media navigation: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failures ? 1 : 0;

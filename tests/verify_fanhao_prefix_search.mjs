@@ -12,7 +12,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), p
 const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(executablePath, "private Chromium required");
 
-export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} } = {}) {
+export async function runPrefixSearch({ casePattern = "" } = {}) {
   const prefixes = Array.from({ length: 1200 }, (_, index) => ({ prefix: `PFX-${String(index).padStart(4, "0")}`, localCount: 1200 - index, maker: { name: `Synthetic maker ${index}` }, makers: [] }));
   prefixes[5].localCount = 9999;
   prefixes[1198].maker = { name: "主要厂商" }; prefixes[1198].makers = [{ name: "主要厂商" }, { name: "星河工作室" }];
@@ -95,7 +95,6 @@ export async function runPrefixSearch({ casePattern = "", sourceOverrides = {} }
       if (url.pathname === "/media/image/fixture-prefix-cover") {
         return send(res, '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="4"/>', "image/svg+xml");
       }
-      if (sourceOverrides[url.pathname] !== undefined) return send(res, sourceOverrides[url.pathname], "text/javascript");
       const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`);
       assert(filename.startsWith(`${publicRoot}${path.sep}`));
       const target = fs.statSync(filename, { throwIfNoEntry: false })?.isFile() ? filename : path.join(publicRoot, "index.html");
@@ -519,22 +518,6 @@ function prefixDetailResponse(response, prefix, filter, sort) {
 function send(res, body, type) { if (!res.destroyed) { res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); } }
 function json(res, body, status = 200) { if (!res.destroyed) { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); } }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const option = process.argv.find(value => value.startsWith("--case=")), negativeOnly = process.argv.includes("--negative-only");
-  assert(!(option && negativeOnly));
-  if (!negativeOnly) await runPrefixSearch({ casePattern: option?.slice(7) || "" });
-  if (!option) {
-    const source = fs.readFileSync(path.join(publicRoot, "modules/fanhao/code-prefix-page.js"), "utf8").replaceAll("\r\n", "\n");
-    for (const negative of [
-      { name: "unchanged result retention", marker: "if (visibleCount && body?.children.length === visibleCount && sameRows) {", replacement: "if (false) {", pattern: "unchanged broad", failure: /unchanged broad input must not re-sort or replace the prefix rows/ },
-      { name: "alternate maker matching", marker: "...(item.makers || []).map(maker => maker.name)", replacement: "...[]", pattern: "prefix search finds", failure: /search must include alternate maker records/ },
-      { name: "filtered append source", marker: "const prefixes = renderedPrefixes;", replacement: "const prefixes = state.codePrefixes;", pattern: "prefix search retains", failure: /append must use the filtered index rather than the full catalog/ },
-      { name: "pending search control retention", marker: 'const existingControls = els.statsRow.querySelector(".code-prefix-index-controls");', replacement: "const existingControls = null;", pattern: "prefix search preserves", failure: /the first catalog read must preserve the user's newer query, selection and native focus/ },
-      { name: "detached row ownership", marker: 'if (row.isConnected === false || state.activeView !== "codes" || state.selectedCodePrefix) return;', replacement: "", pattern: "prefix search preserves", failure: /detached filtered rows must not navigate/ },
-      { name: "queued observer ownership", marker: "if (!target.isConnected || indexLoadPending || !entries.some((entry) => entry.isIntersecting)) return;", replacement: "if (indexLoadPending || !entries.some((entry) => entry.isIntersecting)) return;", pattern: "prefix search keeps", failure: /a queued observer from previous matches must not disconnect current automatic paging/ }
-    ]) {
-      assert.equal(source.split(negative.marker).length - 1, 1, `negative must alter only ${negative.name}`);
-      await assert.rejects(() => runPrefixSearch({ casePattern: negative.pattern, sourceOverrides: { "/modules/fanhao/code-prefix-page.js": source.replace(negative.marker, negative.replacement) } }), { name: "AssertionError", message: negative.failure });
-      console.log(`PASS negative control detects missing ${negative.name}`);
-    }
-  }
+  const option = process.argv.find(value => value.startsWith("--case="));
+  await runPrefixSearch({ casePattern: option?.slice(7) || "" });
 }

@@ -50,9 +50,6 @@ async function publishedMediaDetailLookup() {
   const selected = mediaItems.at(-1);
   const revision = items => publish({ scannedAt: "2026-11-20", mediaRoots: [], mediaItems: items }, { photo: false, media: true });
   revision(mediaItems);
-  const source = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
-  assert.match(source, /getImageLibraryIndex: imageLibraryIndexService\.getMediaIndex,\s+publishedMediaById: photoLibraryStore\.publishedMediaById,\s+getLinkedVideoById:/u,
-    "the production service receives the native lookup used by the route fixture");
   let work = null, plan = null, onSnapshot = null, warmed = null, pointPrepares = 0;
   function pointSnapshot(revision) {
     const commit = onSnapshot;

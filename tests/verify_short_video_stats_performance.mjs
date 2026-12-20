@@ -6,7 +6,6 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
-import { pathToFileURL } from "node:url";
 import { createShortVideoCatalogWorkerClient } from "../src/modules/short-videos/server/catalog-worker-client.js";
 import { createShortVideoListStatsService } from "../src/modules/short-videos/server/list-stats-service.js";
 import { videoFilter } from "../src/modules/short-videos/server/query-contract.js";
@@ -35,7 +34,6 @@ async function runFixtureVerification() {
   let authorSearchColdMs = 0;
   try {
     verifyAuthorFacetCoveringIndex(fixture.dbPath);
-    await verifyProjectedStatsRoutes(fixture);
     await verifyStatsZeroUsesWorker();
     await verifyRouteErrorMapping();
     await verifyRecommendedFailureMapping();
@@ -46,6 +44,8 @@ async function runFixtureVerification() {
         ["default-liked", new URLSearchParams()],
         ["all", new URLSearchParams("source=all")],
         ["liked-video", new URLSearchParams("source=liked&media=video")],
+        ["video", new URLSearchParams("source=all&media=video")],
+        ["following", new URLSearchParams("source=following&media=video")],
         ["history", new URLSearchParams("source=history")],
         ["fts-query", new URLSearchParams("source=all&q=needle-fixture")],
         ["like-query", new URLSearchParams("source=all&q=针")],
@@ -84,7 +84,7 @@ async function runFixtureVerification() {
       const listService = createShortVideoListStatsService({ store: listStore, catalogWorker: client });
       try {
         ({ authorPageColdMs, authorResolveColdMs, authorSearchColdMs } = verifyAuthorPageColdPerformance(listStore));
-        for (const [name, params] of cases.filter(([caseName]) => ["default-liked", "history", "fts-query", "author-name"].includes(caseName))) {
+        for (const [name, params] of cases.filter(([caseName]) => ["default-liked", "all", "video", "following", "history", "fts-query", "author-name"].includes(caseName))) {
           const legacyParams = new URLSearchParams(params);
           legacyParams.set("limit", "12");
           legacyParams.set("facets", "0");
@@ -273,62 +273,6 @@ function verifyProjectedStatsNative() {
       CREATE VIEW short_video_catalog AS SELECT * FROM short_video_catalog_base`);
     compare("original");
   } finally { store.close(); }
-}
-
-async function verifyProjectedStatsRoutes(fixture) {
-  const moduleUrl = new URL("../src/modules/short-videos/server/", import.meta.url);
-  const source = name => fs.readFileSync(new URL(name, moduleUrl), "utf8").replaceAll("\r\n", "\n");
-  const absolute = text => text.replace(/from "(\.\.?\/[^"\n]+)"/gu, (_, relative) =>
-    "from " + JSON.stringify(new URL(relative, moduleUrl).href));
-  const statsSource = source("stats-query.js");
-  const original = statsSource.replace(/const row = simple\n[\s\S]*?: database\.prepare\(sql\)\.get\(\.\.\.filter\.args\);/u,
-    "const row = database.prepare(sql).get(...filter.args);");
-  assert.notEqual(original, statsSource);
-  const statsUrl = pathToFileURL(path.join(fixture.root, "baseline-stats.mjs"));
-  const workerUrl = pathToFileURL(path.join(fixture.root, "baseline-worker.mjs"));
-  fs.writeFileSync(statsUrl, absolute(original));
-  fs.writeFileSync(workerUrl, absolute(source("list-worker.js").replace('"./stats-query.js"', JSON.stringify(statsUrl.href))));
-  const clients = [
-    createShortVideoCatalogWorkerClient({ dbPath: fixture.dbPath, workerUrl }),
-    createShortVideoCatalogWorkerClient({ dbPath: fixture.dbPath })
-  ];
-  let stamp = 0;
-  const services = clients.map(catalogWorker => createShortVideoListStatsService({ catalogWorker, store: {
-    catalogStamp: () => String(stamp),
-    listVideos() { assert.fail("fixture must use the actual worker route"); }
-  } }));
-  async function route(service, query) {
-    const res = {};
-    const url = new URL(`http://fixture/api/short-videos?limit=48&facets=0${query}`);
-    const start = performance.now();
-    assert(await routeShortVideoApi({ method: "GET" }, res, url, {
-      listVideos: input => service.list(input),
-      sendJson: (response, status, data) => Object.assign(response, { status, data })
-    }));
-    assert.equal(res.status, 200);
-    return { res, elapsed: performance.now() - start };
-  }
-  try {
-    const metrics = {};
-    for (const [name, query] of [["liked", ""], ["all", "&source=all"], ["video", "&source=all&media=video"],
-      ["following", "&source=following&media=video"]]) {
-      stamp++;
-      assert.deepEqual((await route(services[0], query)).res, (await route(services[1], query)).res);
-      const times = [[], []];
-      for (let pair = 0; pair < 5; pair++) {
-        stamp++;
-        const replies = [];
-        for (const mode of pair % 2 ? [1, 0] : [0, 1]) {
-          replies[mode] = await route(services[mode], query);
-          times[mode].push(replies[mode].elapsed);
-        }
-        assert.deepEqual(replies[0].res, replies[1].res);
-      }
-      metrics[name] = times.map(values => round(values.sort((a, b) => a - b)[2]));
-    }
-    console.log(JSON.stringify({ check: "short-video-stats-projection", videos: PRODUCTION_VIDEO_COUNT,
-      medianPairedRouteMs: metrics, floatingPointAndOverflow: true, duplicateLegacyJoin: true }));
-  } finally { await Promise.all(clients.map(client => client.stop())); }
 }
 
 function verifyAuthorPageColdPerformance(store) {

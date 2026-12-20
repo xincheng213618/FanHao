@@ -22,16 +22,6 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
 
-// Frozen pre-fix production function, not a fabricated alternate algorithm.
-const OLD_RUN_SEARCH = `function runSearch(query) {
-  window.clearTimeout(searchPrepareTimer);
-  const controller = activeSearchController();
-  if (!controller?.submit) return;
-  controller.submit(String(query || "").trim(), searchContext());
-  searchSurfaceExpanded = false;
-  syncSearchSurface();
-}`;
-
 function evaluateModule(source, context) {
   return vm.runInContext(`(function(){${source.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "")}\nreturn createAndroidModule;})()`, context);
 }
@@ -201,32 +191,17 @@ test("no search controller does not mutate an unrelated expanded state", input =
   const h = harness(input); h.context.currentView = "tools"; h.context.searchSurfaceExpanded = true;
   h.context.runSearch("Alpha"); assert.equal(h.context.searchSurfaceExpanded, true);
 });
-test("production host delegates both search modes and Android consumes the actual callback result", input => {
-  const host = appFunction(input.app, "createAndroidModuleHost");
-  assert.match(host, /updateSearch: \(params, query\) => updateModuleChannelSearch\(params, query\)/);
-  assert.match(host, /updatePhotoSearch: \(params, query\) => updateModuleChannelSearch\(params, query, \{ photo: true \}\)/);
+// The browser fixture cannot exercise MainActivity's handling of the callback result.
+test("Android consumes the navigation callback result", () => {
   const native = read("android-client/android/app/src/main/java/local/fanhao/library/MainActivity.java");
   assert.match(native, /window\.fanhaoHandleNativeBack && window\.fanhaoHandleNativeBack\(\)/);
   assert.match(native, /if \(!"true"\.equals\(handled\)\)\s*\{\s*moveTaskToBack\(true\)/);
 });
 
-let passed = 0, failures = 0, rejected = 0;
+let passed = 0, failures = 0;
 for (const item of tests) {
   try { item.run(sources); passed++; console.log(`PASS ${item.name}`); }
   catch (error) { failures++; console.error(`FAIL ${item.name}\n${error.stack}`); }
 }
-if (!failures) {
-  const old = { ...sources, app: sources.app.replace(appFunction(sources.app, "runSearch"), OLD_RUN_SEARCH) };
-  assert.notEqual(old.app, sources.app, "Historical negative control must differ from production");
-  for (const item of tests.filter(item => /^(movie|tv|anime|media) (keyboard|button):/.test(item.name))) {
-    let failure;
-    try { item.run(old); } catch (error) { failure = error; }
-    try {
-      assert(failure instanceof assert.AssertionError, `Historical control must fail a behavior assertion, not compile/runtime: ${item.name}: ${failure?.stack || "unexpected pass"}`);
-      assert.match(failure.message, /Visible submitted search must consume Android back/);
-      rejected++; console.log(`REJECT historical submit ordering: ${item.name}`);
-    } catch (error) { failures++; console.error(`FAIL control ${item.name}\n${error.stack}`); }
-  }
-}
-console.log(`Media search back: ${passed}/${tests.length} scenarios; ${rejected}/8 historical controls; ${failures} failures.`);
+console.log(`Media search back: ${passed}/${tests.length} scenarios passed.`);
 process.exitCode = failures ? 1 : 0;

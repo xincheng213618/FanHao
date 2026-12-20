@@ -12,16 +12,12 @@ import { verificationJavaEnvironment } from "../android-client/scripts/verificat
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nativeRoot = path.join(root, "android-client/android/app/src/main/java/local/fanhao/library");
 const source = fs.readFileSync(path.join(nativeRoot, "FanHaoNovelPlugin.java"), "utf8");
-const historical = JSON.parse(fs.readFileSync(path.join(root, "tests/fixtures/native-text-intents-before-claim.json"), "utf8"));
-const legacy = process.argv.includes("--legacy");
 function method(name) {
-  if (legacy) return historical.methods[name];
   const found = source.match(new RegExp(`^  (?:private |public |protected )?(?:static )?[\\w<>\\[\\]]+ ${name}\\([^]*?\\n  \\}`, "m"));
   assert(found, `Missing production method: ${name}`);
   return found[0];
 }
-const field = legacy ? "private static Intent pendingTextIntent = null;"
-  : source.match(/^  private static final PendingTextImportQueue<Intent, JSObject> pendingTextIntents[^\r\n]+/m)?.[0];
+const field = source.match(/^  private static final PendingTextImportQueue<Intent, JSObject> pendingTextIntents[^\r\n]+/m)?.[0];
 assert(field, "Production queue field missing");
 const production = `package local.fanhao.library;
 import java.util.*;
@@ -30,7 +26,7 @@ public class FanHaoNovelPlugin {
   ${field}
 ${method("capturePendingTextIntent")}
 ${method("consumePendingTextFile")}
-${legacy ? "" : method("readPendingTextResult")}
+${method("readPendingTextResult")}
 ${method("clearPendingIntent")}
   final Activity activity;
   final Context context = new Context();
@@ -53,7 +49,8 @@ ${method("clearPendingIntent")}
     return new JSObject(true, intent.text);
   }
   static void testReset() {
-    ${legacy ? "pendingTextIntent = null;" : "if (pendingTextIntents.isBusy()) throw new AssertionError(\"Prior test leaked an active claim\"); for (var claim = pendingTextIntents.claim(); claim != null; claim = pendingTextIntents.claim()) pendingTextIntents.complete(claim);"}
+    if (pendingTextIntents.isBusy()) throw new AssertionError("Prior test leaked an active claim");
+    for (var claim = pendingTextIntents.claim(); claim != null; claim = pendingTextIntents.claim()) pendingTextIntents.complete(claim);
   }
 }
 class Context { String getPackageName() { return "local.fanhao.library"; } }
@@ -105,7 +102,7 @@ try {
     pluginPath, path.join(nativeRoot, "PendingTextImportQueue.java"),
     path.join(root, "tests/fixtures/NativeTextIntentClaimsHarness.java")], { encoding: "utf8", timeout: 30000 });
   assert.equal(compile.status, 0, compile.error || compile.stderr);
-  const run = spawnSync(javaTool("java"), ["-cp", taskTemp, "local.fanhao.library.NativeTextIntentClaimsHarness", ...(legacy ? ["--legacy"] : [])], { encoding: "utf8", timeout: 30000 });
+  const run = spawnSync(javaTool("java"), ["-cp", taskTemp, "local.fanhao.library.NativeTextIntentClaimsHarness"], { encoding: "utf8", timeout: 30000 });
   process.stdout.write(run.stdout || "");
   process.stderr.write(run.stderr || "");
   assert.equal(run.status, 0, run.error || "Native claim fixture failed");
@@ -117,10 +114,4 @@ try {
     const cleanup = spawnSync("powershell.exe", ["-NoProfile", "-Command", `Remove-Item -LiteralPath '${exact.replace(/'/g, "''")}' -Recurse -Force`], { encoding: "utf8", timeout: 10000 });
     assert.equal(cleanup.status, 0, cleanup.error || cleanup.stderr);
   } else fs.rmSync(exact, { recursive: true, force: true });
-}
-if (!legacy) {
-  const control = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--legacy"], { cwd: root, encoding: "utf8", timeout: 30000 });
-  process.stdout.write(control.stdout || "");
-  process.stderr.write(control.stderr || "");
-  assert.equal(control.status, 0, control.error || "Frozen legacy controls failed");
 }

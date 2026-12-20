@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -9,26 +9,12 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert(executablePath, "installed Chromium required");
-const path = "android-client/www/platform/content-index/channel-views.js";
-const original = execFileSync("git", ["show", `f110040d02b1eb579461248da9960e97370fa4d2:${path}`], { cwd: root, encoding: "utf8" });
-const current = fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const method = /^  async function renderMediaDetail\([\s\S]*?(?=^  function renderGalleryMedia\()/m;
-const currentMethod = /^  async function renderMediaDetail\([\s\S]*?(?=^  function (?:applyGalleryMediaMeta|renderGalleryMedia)\()/m;
-assert(method.test(original) && currentMethod.test(current));
-const legacy = current.replace(currentMethod, () => original.match(method)[0]);
 const server = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"],
   { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serverExit = once(server, "exit");
-const measureEpisodeEntry = process.argv.includes("--measure-episode-list-entry");
-const onlyEpisodeEntry = measureEpisodeEntry || process.argv.includes("--episode-list-entry-only");
+const onlyEpisodeEntry = process.argv.includes("--episode-list-entry-only");
 const seriesKey = "synthetic-detail-reuse-series";
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const args = process.argv.slice(2);
-assert(args.every(arg => ["--baseline-only", "--current-first", "--episode-list-entry-only", "--measure-episode-list-entry"].includes(arg)));
-const baselineOnly = args.includes("--baseline-only");
-const variants = baselineOnly ? [true] : args.includes("--current-first") ? [false, true] : [true, false];
-const cases = onlyEpisodeEntry ? [] : variants.map(previous => ({ previous, episodeEntryOnly: false }));
-if (onlyEpisodeEntry || !baselineOnly) cases.push({ previous: false, episodeEntryOnly: true });
 let browser;
 try {
   const origin = await new Promise((resolve, reject) => {
@@ -43,7 +29,7 @@ try {
     server.once("exit", code => { clearTimeout(timer); reject(Error(`private fixture exited (${code})`)); });
   });
   browser = await chromium.launch({ executablePath, headless: true });
-  for (const { previous, episodeEntryOnly } of cases) {
+  for (const episodeEntryOnly of onlyEpisodeEntry ? [true] : [false, true]) {
     const total = episodeEntryOnly ? 960 : 480, position = episodeEntryOnly ? 730 : 250;
     const episodes = Array.from({ length: total }, (_, index) => ({
       id: `synthetic-reuse-${index + 1}`, seriesKey, seriesName: "合成影集", type: "tv", mediaKind: "tv",
@@ -61,8 +47,6 @@ try {
     let phase = "cold";
     page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== origin, route => route.abort());
-    if (previous) await page.route(url => url.pathname.endsWith("/platform/content-index/channel-views.js"),
-      route => route.fulfill({ contentType: "text/javascript", body: legacy }));
     await page.route(url => url.pathname === endpoint, async route => {
       const currentPhase = phase;
       details.push(currentPhase);
@@ -133,22 +117,19 @@ try {
         assert.match(await ready.textContent(), new RegExp(`第 ${position} / ${total} 集`));
         const measured = scans.filter(scan => scan.phase === "episode-list-stable");
         assert.equal(details.filter(value => value === "episode-list-stable").length, 1);
-        console.log(JSON.stringify({ entry: measureEpisodeEntry ? "baseline" : "current", elapsedMs,
+        console.log(JSON.stringify({ elapsedMs,
           offsets: measured.map(read => read.offset), rows: measured.reduce((sum, read) => sum + read.count, 0),
           bytes: measured.reduce((sum, read) => sum + read.bytes, 0) }));
-        if (measureEpisodeEntry) assert.deepEqual(measured.map(read => read.offset), [0, 240, 480, 720]);
-        else {
-          assert.deepEqual(measured.map(read => [read.offset, read.count]), [[position - 2, 3]]);
-          phase = "episode-list-browse";
-          await page.locator(".media-back-action").tap();
-          await selected.waitFor();
-          await page.waitForLoadState("networkidle");
-          phase = "episode-list-shifted";
-          await selected.evaluate(card => card.click());
-          await ready.waitFor();
-          assert.match(await ready.textContent(), new RegExp(`第 ${position - 1} / ${total} 集`));
-          assert.deepEqual(scans.filter(scan => scan.phase === "episode-list-shifted").map(read => read.offset), [position - 2, 0, 240, 480, 720]);
-        }
+        assert.deepEqual(measured.map(read => [read.offset, read.count]), [[position - 2, 3]]);
+        phase = "episode-list-browse";
+        await page.locator(".media-back-action").tap();
+        await selected.waitFor();
+        await page.waitForLoadState("networkidle");
+        phase = "episode-list-shifted";
+        await selected.evaluate(card => card.click());
+        await ready.waitFor();
+        assert.match(await ready.textContent(), new RegExp(`第 ${position - 1} / ${total} 集`));
+        assert.deepEqual(scans.filter(scan => scan.phase === "episode-list-shifted").map(read => read.offset), [position - 2, 0, 240, 480, 720]);
         assert.deepEqual(faults, []);
         continue;
       }
@@ -156,23 +137,20 @@ try {
       await page.goto(url.href);
       const card = page.locator(".media-episode-card");
       const readyNav = page.locator(".media-episode-nav[data-state=ready]");
-      if (!previous) phase = "cold-offline";
+      phase = "cold-offline";
       await card.tap();
-      if (!previous) {
-        const retry = page.getByRole("button", { name: "重新读取详情", exact: true });
-        await retry.waitFor();
-        assert.match(await page.getByRole("alert").textContent(), /合成离线/);
-        const failedUrl = page.url();
-        const historyLength = await page.evaluate(() => history.length);
-        phase = "cold";
-        await retry.tap();
-        await readyNav.waitFor();
-        assert.equal(page.url(), failedUrl);
-        assert.equal(await page.evaluate(() => history.length), historyLength);
-        assert.deepEqual(details.slice(0, 2), ["cold-offline", "cold"]);
-        console.log("Android Chromium cold detail retries the selected episode in place without adding a history entry");
-      }
+      const retry = page.getByRole("button", { name: "重新读取详情", exact: true });
+      await retry.waitFor();
+      assert.match(await page.getByRole("alert").textContent(), /合成离线/);
+      const failedUrl = page.url();
+      const historyLength = await page.evaluate(() => history.length);
+      phase = "cold";
+      await retry.tap();
       await readyNav.waitFor();
+      assert.equal(page.url(), failedUrl);
+      assert.equal(await page.evaluate(() => history.length), historyLength);
+      assert.deepEqual(details.slice(0, 2), ["cold-offline", "cold"]);
+      console.log("Android Chromium cold detail retries the selected episode in place without adding a history entry");
       assert.match(await readyNav.textContent(), /第 250 \/ 480 集/);
       const cacheModule = await page.evaluate(() => performance.getEntriesByType("resource")
         .find(entry => new URL(entry.name).pathname.endsWith("/js/cache.js"))?.name);
@@ -224,16 +202,16 @@ try {
       const postRefreshMs = Math.round(performance.now() - started);
       const retainedNav = await mounted.evaluate(node => node.isConnected);
       const retainedPlay = await playSurface.evaluate(node => node.isConnected);
-      assert.equal(retainedNav, !previous);
-      assert.equal(retainedPlay, !previous);
+      assert.equal(retainedNav, true);
+      assert.equal(retainedPlay, true);
       const reads = scans.filter(scan => scan.phase === "warm");
-      assert.deepEqual(reads.map(read => read.offset), previous ? [0, 240, 0, 240] : [0, 240]);
+      assert.deepEqual(reads.map(read => read.offset), [0, 240]);
       assert.equal(details.filter(value => value === "warm").length, 1, "fresh detail itself remains required");
       assert.deepEqual(faults, []);
-      console.log(JSON.stringify({ variant: previous ? "baseline" : "current", postRefreshMs, retainedNav, retainedPlay,
+      console.log(JSON.stringify({ postRefreshMs, retainedNav, retainedPlay,
         requests: reads.length, rows: reads.reduce((sum, item) => sum + item.count, 0),
         bytes: reads.reduce((sum, item) => sum + item.bytes, 0) }));
-      if (!previous) {
+      {
         await reopen("fast-fresh");
         const pendingNav = await page.locator(".media-episode-nav").elementHandle();
         await waitConfirmed();

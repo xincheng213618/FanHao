@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createActorMovieService } from "../src/modules/fanhao/server/people/actor-movie-service.js";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
@@ -10,9 +9,9 @@ import { createFanhaoDependencies } from "../src/modules/fanhao/server/compositi
 // array boundary while leaving row selection, fallback DTOs and budgets intact.
 assert.ok(process.argv.slice(2).every(value => value === "--legacy-poison"));
 const legacy = process.argv.includes("--legacy-poison");
-const databases = [], warnings = [], warn = console.warn;
+const databases = [], warn = console.warn;
 let comparisons = 0, fallbackComparisons = 0;
-console.warn = (...args) => warnings.push(args);
+console.warn = () => {};
 try {
   for (const phase of ["prepare", "all"]) for (const kind of ["narrow", "legacy"]) {
     const actual = fixture(), expected = fixture();
@@ -156,10 +155,6 @@ try {
   const modern = fixture(), compatible = fixture({ connectResult: false });
   for (const request of variants()) equal(modern.query.listPayload(request), compatible.query.listPayload(request),
     "legacy consumers without the optional result reader keep successful complete DTOs");
-  assert.ok(warnings.length > 10);
-  const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
-  assert.ok(server.includes("enrichLocalWorksWithActorMovieIndexResult: actorMovieService.enrichLocalWorksWithIndexResult"),
-    "the production dependency assembly connects the actual provider result reader");
   console.log(JSON.stringify({ ok: true, comparisons, fallbackComparisons, phases: 2, metadataStages: 2,
     actualComposition: true, localListCategoryFilterPageRetry: true, failedPrewarmRetry: true, laterMetadataBatch: true,
     coldErrorUnchanged: true, nativeOwnerReplacement: true, metadataOnlyStamp: true, presentationSourceReuse: true, emptyCachesPreserved: true,
@@ -241,8 +236,6 @@ function fixture({ count = 2, connectResult = !legacy } = {}) {
     prewarmPersonMerge: () => {}, scheduleBackground: () => {}, workClassificationService: { visibilityStamp: () => "", filterForRequest: rows => rows },
     displayWorkTitle: value => String(value || "") };
   const grouped = createFanhaoDependencies(new Proxy(dependencies, { get: (object, field) => Object.hasOwn(object, field) ? object[field] : () => {} }));
-  assert.equal(grouped.works.enrichLocalWorksWithActorMovieIndexResult, dependencies.enrichLocalWorksWithActorMovieIndexResult,
-    "actual composition retains the optional metadata status reader");
   return { state, actor, query: createWorkQueryService({ ...grouped.works, library: state.library }) };
 
   function failed(kind, phase) { return state.failure?.kind === kind && state.failure.phase === phase

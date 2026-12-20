@@ -1,31 +1,10 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createAccessAnalyticsService } from "../src/modules/system/server/access-analytics-service.js";
 
 // Actual service and native in-memory SQLite; no logs, library or live server.
 const args = process.argv.slice(2);
-assert.ok(args.every(value => ["--legacy-close", "--concurrent-only"].includes(value)));
-let createService = createAccessAnalyticsService;
-if (args.includes("--legacy-close")) {
-  const url = new URL("../src/modules/system/server/access-analytics-service.js", import.meta.url);
-  const source = fs.readFileSync(url, "utf8");
-  const start = source.indexOf("  async function close() {");
-  const end = source.indexOf("\n  return { attach,", start);
-  assert.ok(start > 0 && end > start);
-  const previous = source.slice(0, start) + `  async function close() {
-    if (closed) return;
-    if (flushTimer) clearTimeout(flushTimer);
-    flushTimer = null;
-    await queueFlush();
-    closed = true;
-    ipRegionService.close?.();
-    db.close();
-    db = null;
-  }
-` + source.slice(end);
-  createService = (await import(`data:text/javascript;base64,${Buffer.from(previous).toString("base64")}`)).createAccessAnalyticsService;
-}
+assert.ok(args.every(value => value === "--concurrent-only"));
 const RealDate = globalThis.Date;
 globalThis.Date = class extends RealDate {
   constructor(...values) { super(...(values.length ? values : ["2026-10-13T04:00:00.000Z"])); }
@@ -150,7 +129,7 @@ function fixture(lookup = async ip => geo(ip), flags = {}) {
     close();
     if (target.failDb === "after") { target.failDb = null; throw target.dbError; }
   };
-  target.service = createService({ dbPath: ":memory:", createDatabase: () => db, flushIntervalMs: 60_000,
+  target.service = createAccessAnalyticsService({ dbPath: ":memory:", createDatabase: () => db, flushIntervalMs: 60_000,
     ipRegionService: {
       lookup: async ip => { target.lookups++; return lookup(ip); },
       close: () => { target.geoCloses++; if (target.failGeo) { target.failGeo = false; throw target.geoError; } },

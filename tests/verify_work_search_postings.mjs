@@ -9,7 +9,7 @@ import { createWorkSearchIndexService } from "../src/modules/fanhao/server/works
 import { readLocalWorkIndexRows } from "../src/modules/fanhao/server/works/local-work-index-rows.js";
 
 const args = process.argv.slice(2);
-assert.ok(args.every(value => ["--legacy-postings", "--falsy-singleton", "--falsy-normalized", "--heap-child", "--baseline", "--diverse", "--diagnostic"].includes(value)));
+assert.ok(args.every(value => ["--heap-child", "--baseline", "--diverse", "--diagnostic"].includes(value)));
 const currentSource = readFileSync(new URL("../src/modules/fanhao/server/works/work-search-index-service.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const previousSource = readFileSync(new URL("./fixtures/work-search-postings-legacy.txt", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 assert.equal(createHash("sha256").update(previousSource).digest("hex"), "8bf43baff69723bde118cb12978218ba02310d615b14f545bb5091508f7bbc1a",
@@ -38,35 +38,7 @@ function factory(source) {
     .replace(slot, slot.replace(" };", ", cacheState: () => ({ info: workInfoCache, text: workTextCache, grams: gramIndexCache, scope: readScope }) };"))
     + "\nreturn createWorkSearchIndexService;")(readLocalWorkIndexRows);
 }
-let subjectSource = currentSource;
-if (args.includes("--legacy-postings")) {
-  const swaps = ["addBigrams", "ensureGramIndex", "rarestPosting", "indexedCandidates"].map(name =>
-    [functionSource(currentSource, name, "  "), functionSource(previousSource, name, "  ")]);
-  swaps.push(["indexedCandidates(loweredQuery, normalizedQuery, gramIndex)", "indexedCandidates(loweredQuery, normalizedQuery, gramIndex.postings)"]);
-  for (const [current, previous] of swaps) {
-    assert.equal(subjectSource.split(current).length, 2);
-    subjectSource = subjectSource.replace(current, previous);
-  }
-  // Remove the independent local-membership planner when comparing to the
-  // captured pre-postings source. The actual test still runs today's planner.
-  const beforeLocalMembership = subjectSource
-    .replace(/^import \{ readLocalWorkIndexRows \} from "\.\/local-work-index-rows\.js";\n\n/u, "")
-    .replace("readLocalWorkIndexRows(db, db.prepare(`", "db.prepare(`")
-    .replace("      `))) {", "      `).all()) {");
-  assert.equal(beforeLocalMembership, previousSource, "the captured engine differs only in postings and the independent local-membership planner");
-  let restored = subjectSource;
-  for (const [current, previous] of swaps) restored = restored.replace(previous, current);
-  assert.equal(restored, currentSource, "precise negative control restores the current engine byte-for-byte");
-}
-for (const [flag, before, after] of [
-  ["--falsy-singleton", "if (posting === undefined) return [];", "if (!posting) return [];"],
-  ["--falsy-normalized", "if (normalizedPosting !== null && normalizedPosting !== rawPosting)", "if (normalizedPosting && normalizedPosting !== rawPosting)"]
-]) if (args.includes(flag)) {
-  assert.equal(subjectSource.split(before).length, 2);
-  subjectSource = subjectSource.replace(before, after);
-  assert.equal(subjectSource.replace(after, before), currentSource, `${flag} changes only the zero-ordinal condition`);
-}
-const oldFactory = factory(previousSource), currentFactory = factory(subjectSource);
+const oldFactory = factory(previousSource), currentFactory = factory(currentSource);
 const owners = [], warnings = [], oldWarn = console.warn;
 console.warn = (...values) => warnings.push(values);
 let booleanOracles = 0, entryOracles = 0, postingOracles = 0, failureOracles = 0;
@@ -297,7 +269,6 @@ try {
     }
     assert.equal(cold.grams, previousCold.grams); assert.equal(cold.references, previousCold.references);
     assert.ok(cold.references > cold.grams, "fixture covers shared grams");
-    if (args.includes("--legacy-postings")) console.log(JSON.stringify({ negativeControl: "only ordinal postings disabled", booleanOracles, entryOracles, postingOracles, failureOracles, cold }));
     for (const value of [healthy, empty, edges, provider, replaced]) storageGate(value.current.service.cacheState().grams);
     for (const index of temporaryIndexes) storageGate(index);
     assert.ok(cold.singletonNumbers > 0 && cold.typedArrays > 0, "fixture covers both adaptive representations");

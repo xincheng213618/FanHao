@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createShortVideoStore } from "../src/modules/short-videos/server/store.js";
 import { ensureCoreImageStore } from "../src/platform/server/core-image-store.js";
@@ -12,29 +11,6 @@ import { localImageDiskIdentity } from "../src/platform/server/local-image-read-
 // SQLite is :memory: only; every media filesystem operation is controlled.
 const repository = path.resolve(import.meta.dirname, "..");
 const casePattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-const negativeMetadata = process.argv.includes("--legacy-image-metadata");
-const negativeSource = process.argv.includes("--without-source-guard");
-const negativeDiskKey = process.argv.includes("--without-disk-cache-identity");
-let createStore = createShortVideoStore;
-if (negativeMetadata || negativeSource || negativeDiskKey) {
-  const file = path.join(repository, "src/modules/short-videos/server/store.js");
-  let source = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
-  if (negativeMetadata) source = source.replace(
-    "      size: stat.size,\n      modifiedAt,\n      cacheMtime: JSON.stringify([modifiedAt, Number(stat.mtimeMs ?? stat.mtime.getTime()), String(stat.dev ?? \"\"), String(stat.ino ?? \"\")]),",
-    "      // Controlled old producer: missing source size and timestamp."
-  );
-  if (negativeSource) source = source.replace(
-    "        if (db !== database) return false;",
-    "        // Controlled missing source ownership."
-  ).replace("return JSON.stringify(readSource()) === identity;", "return true;");
-  if (negativeDiskKey) source = source.replace(
-    "cacheMtime: JSON.stringify([modifiedAt, Number(stat.mtimeMs ?? stat.mtime.getTime()), String(stat.dev ?? \"\"), String(stat.ino ?? \"\")]),",
-    "cacheMtime: modifiedAt,"
-  );
-  source = source.replace(/from\s+(["'])(\.[^"']+)\1/g, (_match, _quote, relative) =>
-    `from ${JSON.stringify(pathToFileURL(path.resolve(path.dirname(file), relative)).href)}`);
-  ({ createShortVideoStore: createStore } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`));
-}
 
 function deferred() {
   let resolve, reject;
@@ -119,7 +95,7 @@ async function fixture(run) {
     if (capturing) database = this;
     return saved.prepare.call(this, sql, ...args);
   };
-  const store = createStore({ dbPath: ":memory:", roots: [], skipStartupMaintenance: true,
+  const store = createShortVideoStore({ dbPath: ":memory:", roots: [], skipStartupMaintenance: true,
     coverDbPath: path.join(base, "cover-database-must-never-open.sqlite") });
   function open() {
     capturing = true;

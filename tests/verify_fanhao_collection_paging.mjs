@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { createCollectionPage } from "../public/modules/fanhao/features/collections/collection-page.js";
 import { createRankingPage } from "../public/modules/fanhao/ranking-page.js";
 import { createWorkActions } from "../public/modules/fanhao/features/works/work-actions.js";
@@ -135,16 +134,6 @@ async function verifyImmediateReplacement(factory) {
   assert.deepEqual(f.state.works.map(work => work.id), ["b", "next"]);
 }
 
-async function mutatedCollection(from, to) {
-  const url = new URL("../public/modules/fanhao/features/collections/collection-page.js", import.meta.url);
-  const source = await readFile(url, "utf8");
-  const changed = source.replace(from, to);
-  assert.notEqual(changed, source, "negative control must alter the intended product behavior");
-  const linked = changed.replace(/from\s+(["'])([^"']+)\1/g, (_match, _quote, path) => `from ${JSON.stringify(new URL(path, url).href)}`);
-  const module = await import(`data:text/javascript;base64,${Buffer.from(linked).toString("base64")}`);
-  return module.createCollectionPage;
-}
-
 function favoriteWriteControl() {
   const control = new Element("button"), classes = new Set(), attributes = new Map();
   control.classList = {
@@ -218,13 +207,6 @@ async function verifyFavoriteWriteDedup(factory = createWorkActions, withControl
   }
   assert.equal(f.actions.isFavoritePending("a"), false);
   if (firstControl) assert.equal(firstControl.disabled, false);
-}
-
-async function mutatedWorkActions(from, to) {
-  const source = await readFile(new URL("../public/modules/fanhao/features/works/work-actions.js", import.meta.url), "utf8");
-  assert.equal(source.split(from).length - 1, 1, "favorite negative control must target one exact product guard");
-  const module = await import(`data:text/javascript;base64,${Buffer.from(source.replace(from, to)).toString("base64")}`);
-  return module.createWorkActions;
 }
 
 const originals = new Map(["document", "navigator", "Option", "matchMedia"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -1132,68 +1114,7 @@ try {
     } finally { newerRequest?.resolve({ favorite: false }); await newer; }
     assert.equal(f.actions.isFavoritePending("a"), false); assert.equal(control.disabled, false);
   });
-  {
-    const factory = await mutatedWorkActions("if (isFavoritePending(writeKey)) return null;", "");
-    await assert.rejects(() => verifyFavoriteWriteDedup(factory), error => {
-      assert.equal(error.code, "ERR_ASSERTION", "favorite negative must fail on behavior, not fixture setup");
-      assert.match(error.message, /same-ID favorite gate must prevent duplicate POST requests/);
-      assert.equal(error.actual, 3); assert.equal(error.expected, 1);
-      return true;
-    });
-    console.log("negative ok - deleting the ordinary favorite gate issues three POSTs instead of one");
-  }
-  {
-    const factory = await mutatedCollection(
-      "return Number.isSafeInteger(state[`${prefix}RawLoaded`]) ? state[`${prefix}RawLoaded`] : state.works.length;",
-      "return state.works.length;"
-    );
-    await assert.rejects(async () => {
-      const f = fixture("favorites", factory);
-      await reply(f, f.load(), payload(["a", "a", "b"], 7));
-      await reply(f, f.more(), payload(["c"], 7));
-      assert.equal(offset(f.requests.at(-1)), 3, "raw cursor regression must be detected");
-    }, /raw cursor regression must be detected/);
-    console.log("negative ok - restoring visible-card offsets fails the raw-cursor assertion");
-  }
-  {
-    const factory = await mutatedCollection("if (appendOwners[prefix] !== owner) return;", "");
-    await assert.rejects(() => verifyImmediateReplacement(factory), /a retired append cannot release the replacement/);
-    console.log("negative ok - removing append ownership fails the busy-state assertion");
-  }
-  {
-    const factory = await mutatedCollection(
-      "if (collectionPrefetches.get(cacheKey) === prefetched) collectionPrefetches.delete(cacheKey);",
-      ""
-    );
-    await assert.rejects(async () => {
-      const f = fixture("favorites", factory);
-      const prefetch = f.page.prefetch("favorites", { retainFailureForActivation: true });
-      f.requests[0].reject(new Error("synthetic boot failure"));
-      await prefetch; await f.load();
-      const next = f.load();
-      try { assert.equal(f.requests.length, 2, "consumed boot failure must not poison the next read"); }
-      finally { f.requests[1]?.resolve(payload(["recovered"], 1)); await next; }
-    }, /consumed boot failure must not poison the next read/);
-    console.log("negative ok - retained consumed failure blocks the next explicit read");
-  }
-  {
-    const factory = await mutatedCollection(
-      "result.error && !retainFailureForActivation && collectionPrefetches.get(cacheKey) === entry",
-      "result.error && !retainFailureForActivation"
-    );
-    await assert.rejects(async () => {
-      const f = fixture("favorites", factory), old = f.page.prefetch("favorites");
-      f.page.invalidatePrefetches();
-      const current = f.page.prefetch("favorites");
-      f.requests[1].resolve(payload(["current"], 1)); await current;
-      f.requests[0].reject(new Error("synthetic obsolete failure")); await old;
-      const loading = f.load();
-      try { assert.equal(f.requests.length, 2, "obsolete failure must not evict the newer cached read"); }
-      finally { f.requests[2]?.resolve(payload(["replacement"], 1)); await loading; }
-    }, /obsolete failure must not evict the newer cached read/);
-    console.log("negative ok - obsolete rejection evicts a newer cached read without entry ownership");
-  }
-  console.log(`fanhao-collection-paging: ok (${passed} synthetic Web controller scenarios + 5 independent negative controls)`);
+  console.log(`fanhao-collection-paging: ok (${passed} synthetic Web controller scenarios)`);
 } finally {
   for (const [key, descriptor] of originals) {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor);

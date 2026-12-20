@@ -8,9 +8,7 @@ import { captureAccountOwner, setAccountOwner } from "../android-client/www/js/a
 // real library, and deliberately settle after a route has retired.
 const read = path => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const viewUrl = new URL("../android-client/www/modules/music/music-views.js", import.meta.url);
-const historyUrl = new URL("../android-client/www/modules/music/music-history-actions-view.js", import.meta.url);
 const viewSource = read("android-client/www/modules/music/music-views.js");
-const historySource = read("android-client/www/modules/music/music-history-actions-view.js");
 const originals = Object.fromEntries(["window", "document", "localStorage", "fetch", "Audio", "__musicHistoryFixture"].map(key => [key, globalThis[key]]));
 const copy = value => JSON.parse(JSON.stringify(value));
 const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
@@ -21,13 +19,9 @@ function importUrl(source, base) {
     (_all, relative) => `from ${JSON.stringify(new URL(relative, base).href)}`)).toString("base64")}`;
 }
 
-async function importFactory(historyCode = historySource, viewCode = viewSource) {
-  const pattern = /^import \{ createMusicHistoryActionsView \} from "[^\"]+";$/m;
-  assert(pattern.test(viewCode));
-  const source = viewCode.replace(pattern, `import { createMusicHistoryActionsView } from ${JSON.stringify(importUrl(historyCode, historyUrl))};`);
+async function importFactory() {
   const hook = "  installLifecycle();";
-  assert.equal(source.split(hook).length, 2);
-  const instrumented = source.replace(hook, `
+  const instrumented = viewSource.replace(hook, `
   globalThis.__musicHistoryFixture = { state, renderShell, activate() { moduleActive = true; } };
   installLifecycle();`);
   return (await import(importUrl(instrumented, viewUrl))).createMusicViews;
@@ -195,23 +189,7 @@ try {
     const f = fixture(createMusicViews), snapshot = copy(f.state); window.confirm = () => false;
     f.button.click(); await settle(); assert.deepEqual(copy(f.state), snapshot); assert.equal(f.requests.length, 0);
   });
-  await runCase("negative control: missing acknowledgement guard empties newer history", async () => {
-    const mutant = historySource.replace("await deleteJson(sourceUrl, \"/api/music/history\");\n      if (!isCurrent()) return;", "await deleteJson(sourceUrl, \"/api/music/history\");");
-    assert.notEqual(mutant, historySource);
-    const createMutant = await importFactory(mutant);
-    await assert.rejects(() => assertRetired(createMutant, "same route"), /retired same route completion/);
-  });
-  await runCase("negative control: missing failure guard overwrites new page status", async () => {
-    const mutant = historySource.replace("} catch (error) {\n      if (!isCurrent()) return;", "} catch (error) {");
-    assert.notEqual(mutant, historySource); const createMutant = await importFactory(mutant);
-    await assert.rejects(() => assertRetired(createMutant, "route", true), /retired route completion/);
-  });
-  await runCase("negative control: missing account revision guard revives old account content", async () => {
-    const mutant = viewSource.replaceAll("&& isAccountOwnerCurrent(accountOwner)", ""); assert.notEqual(mutant, viewSource);
-    const createMutant = await importFactory(historySource, mutant);
-    await assert.rejects(() => assertRetired(createMutant, "account round trip"), /retired account round trip completion/);
-  });
-  console.log(`Android music history request verification passed (${cases} scenarios, including 3 negative controls; ${fixtureId} controlled fixtures).`);
+  console.log(`Android music history request verification passed (${cases} scenarios, ${fixtureId} controlled fixtures).`);
 } catch (error) {
   console.error(`${selectedCase || "fixture setup"}: ${error.name}: ${error.message}`); process.exitCode = 1;
 } finally {

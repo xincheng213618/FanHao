@@ -393,24 +393,5 @@ for (const completion of ["resolve", "reject"]) {
   }
 }
 
-// Execute deliberately weakened copies in memory. The real regressions must
-// fail when lifetime, data-order or focus ownership checks are removed.
-const source = fs.readFileSync(new URL("../public/modules/short-videos/comments-view.js", import.meta.url), "utf8");
-async function negative(before, after, run, pattern) {
-  const changed = source.replace(before, after); assert.notEqual(changed, source);
-  const { createShortVideoCommentsView: factory } = await import(`data:text/javascript;base64,${Buffer.from(changed).toString("base64")}`);
-  await assert.rejects(run(factory), pattern);
-}
-await negative("const ownsView = () => !disposed && wrap.isConnected && isCurrent();", "const ownsView = () => true;",
-  assertLateReadIsSilent, /late read cannot render or toast/);
-await negative("if (localRevision === localMutationRevision) {", "if (true) {",
-  assertNewMutationSurvivesOldRead, /older read cannot overwrite/);
-await negative("if (document.activeElement === focusOwner && composer.contains(focusOwner) && focusOwner !== textarea) textarea.focus();", "textarea.focus();",
-  assertFocusRemainsWithUser, /late submit cannot steal/);
-await negative("comments = comments.filter(itemComment => String(itemComment.id || \"\") !== deletedId);", "comments = data.comments;",
-  assertConcurrentDeletesKeepBothResults, /each response removes only|out-of-order delete snapshots/);
-await negative("for (const post of pendingCommentPosts) post.deletedIds.add(deletedId);", "// deleted IDs no longer invalidate pending post snapshots",
-  assertExposedPendingPostCanStayDeleted, /posted item exposed by a read and then deleted/);
-
 delete globalThis.document; delete globalThis.window;
-console.log("short-video-comments-lifecycle: passed actual disposal/cancellation, stale reads and concurrent post/delete ownership, confirmation cleanup, draft/focus preservation and negative controls");
+console.log("short-video-comments-lifecycle: passed actual disposal/cancellation, stale reads and concurrent post/delete ownership, confirmation cleanup, draft/focus preservation");

@@ -1,9 +1,4 @@
 // Frozen verbatim from src/modules/novels/server/store.js, 2026-08-30.
-// The verifier compares LF-normalized function text AND SHA-256 with production.
-export const legacySourceHashes = Object.freeze({
-  clampReadingProgress: "05d4603b07fe8f05e2315d142a58e56dc247b8f5fcbb7aca202fb131e612503c",
-  chapterId: "0491a0e61ea6199731987984ae6c36ea28f1dfc7f7f1c6105d82c88f019caa30",
-});
 
 function clampReadingProgress(database, bookId, chapterCount) {
   const progress = database

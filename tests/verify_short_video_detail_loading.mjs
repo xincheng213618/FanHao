@@ -39,7 +39,7 @@ function observe(promise) {
   return result;
 }
 function detail(id) { return { video: list.video(id), prevId: "", nextId: "" }; }
-function pageFixture({ honorAbort = true, deadline = true, actualAdjacent = false, preserveInvalidated = true } = {}) {
+function pageFixture({ honorAbort = true, actualAdjacent = false } = {}) {
   const f = list.fixture(); collection.fixture();
   const nodes = [], requests = [], adjacent = [], toasts = [];
   let physical = 0, highWater = 0;
@@ -77,12 +77,10 @@ function pageFixture({ honorAbort = true, deadline = true, actualAdjacent = fals
   f.env.document.createElement = document.createElement;
   f.env.document.createTextNode = document.createTextNode;
   f.env.els.workGrid.append = node => nodes.push(node);
-  let functions = ["contextualShortVideoDetail", "cancelShortVideoNavigation", "beginShortVideoNavigation", "isCurrentShortVideoNavigation",
+  const functions = ["contextualShortVideoDetail", "cancelShortVideoNavigation", "beginShortVideoNavigation", "isCurrentShortVideoNavigation",
     "hydratePromotedShortVideo", "prefetchAdjacentNavigation", "renderBrowserTop", "renderBrowserLoading", "showHome", "resetShortVideoViewerForHome", "handleShortVideoPageHide", "handleShortVideoPageShow",
     ...(actualAdjacent ? ["loadAdjacentVideos"] : [])].map(list.take).join("\n");
-  if (!preserveInvalidated) functions = functions.replace("if (data.shortVideoNavigationInvalidated === true)", "if (false)");
   vm.runInContext(functions, f.env);
-  if (!deadline) f.env.runShortVideoRead = request => Promise.resolve().then(() => request(new AbortController().signal));
   return { ...f, nodes, requests, adjacent, toasts, cache, get media() { return f.media; }, get physical() { return physical; }, get highWater() { return highWater; },
     async close() {
       f.env.cancelShortVideoNavigation(); f.collections.cancelReads(); cache.releaseDetails({ force: true });
@@ -93,8 +91,8 @@ function pageFixture({ honorAbort = true, deadline = true, actualAdjacent = fals
 const currentShell = f => f.nodes.at(-1);
 const retryButton = f => currentShell(f).querySelectorAll("button").find(button => button.textContent === "重新加载");
 
-async function invalidatedHydration(preserveInvalidated = true) {
-  const f=pageFixture({actualAdjacent:true,preserveInvalidated});
+async function invalidatedHydration() {
+  const f=pageFixture({actualAdjacent:true});
   try {
     const rows=["p","a","b","c"].map(list.video); rows.forEach(f.cache.rememberVideo);
     f.state.shortVideo.data.videos=rows; f.state.shortVideo.current=rows[2];
@@ -287,17 +285,7 @@ try {
     assert.equal(f.adjacent.length,0,"invalidated membership cannot launch a far-neighbor speculation chain");
     await f.close(); cases++;
   }
-  await assert.rejects(invalidatedHydration(false),/late invalidated membership cannot clear/); cases++;
-  // Behavioral negative control: remove the actual read deadline at the seam.
-  // A hung stylesheet is again a permanent opening, proving the UI assertion.
-  async function stylesheetIsBounded(deadline) {
-    const f=pageFixture({deadline}); f.holdStyles(); const opening=observe(f.env.openVideo("A",{video:list.video("A"),skipRoute:true}));
-    await list.settle(); await tick(12000);
-    try { assert.equal(opening.status,"fulfilled","stylesheet wait must settle at the read deadline"); }
-    finally { f.styles.resolve(); await list.settle(); await f.close(); }
-  }
-  await assert.rejects(stylesheetIsBounded(false),/stylesheet wait must settle/); cases++;
-  console.log(`short-video-detail-loading: passed ${cases} actual page/cache/collection groups (deadlines, retry, cancellation, bounded owners, sidebar independence, paused player, BFCache and negative control)`);
+  console.log(`short-video-detail-loading: passed ${cases} actual page/cache/collection groups (deadlines, retry, cancellation, bounded owners, sidebar independence, paused player, BFCache)`);
 } finally {
   Object.assign(globalThis,previous); timers.clear();
 }

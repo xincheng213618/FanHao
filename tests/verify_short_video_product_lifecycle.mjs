@@ -17,8 +17,6 @@ const productSource = fs.readFileSync(productPath, "utf8");
 const moduleSource = fs.readFileSync(modulePath, "utf8");
 const originalOpen = fs.promises.open;
 const selected = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-const withoutFileLifecycle = process.argv.includes("--without-file-lifecycle");
-const withoutGenerationGuard = process.argv.includes("--without-generation-guard");
 const unexpected = [];
 const onUnexpected = error => unexpected.push(error);
 process.on("unhandledRejection", onUnexpected);
@@ -75,7 +73,6 @@ async function fixture({ cache, realHandle = false, holdOpen = false, holdBody =
       const files = createFileServer({ ...options, stopTimeoutMs });
       const start = files.start;
       files.start = (...args) => { state.fileStarts++; return start(...args); };
-      if (withoutFileLifecycle) { files.beginStop = () => {}; files.stop = async () => {}; }
       return files;
     }
   };
@@ -84,10 +81,6 @@ async function fixture({ cache, realHandle = false, holdOpen = false, holdBody =
     const pattern = new RegExp(`import \\{ ${name} \\} from "[^"]+";`);
     assert.ok(pattern.test(source), `${name}: actual dependency must be present`);
     source = source.replace(pattern, `const ${name} = (...args) => globalThis[${JSON.stringify(key)}].${field}(...args);`);
-  }
-  if (withoutGenerationGuard) {
-    source = source.replace(/if \(intent !== lifecycleGeneration\) throw stoppedError\(\);/g, "")
-      .replace(/if \(intent !== lifecycleGeneration \|\| (filesStarted|runtimeStarted) === false\)/g, "if ($1 === false)");
   }
   const namespace = await import(`data:text/javascript;base64,${Buffer.from(absoluteImports(source, productPath)).toString("base64")}`);
   globalThis[key].productFactory = namespace.createShortVideoProduct;

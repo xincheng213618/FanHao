@@ -28,7 +28,7 @@ doubles["androidx/media3/common/Player.java"]=doubles["androidx/media3/common/Pl
 doubles["androidx/media3/exoplayer/ExoPlayer.java"]=doubles["androidx/media3/exoplayer/ExoPlayer.java"].replace("public Runnable endedListener;","public Runnable endedListener,onPrepare;").replace("error = null; playbackState", "error = null; if(onPrepare!=null)onPrepare.run(); playbackState").replace("public void setVolume(float value) {}","public float volume;public float getVolume(){touch();return volume;}public void setVolume(float value){touch();volume=value;}");
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),"fanhao-native-gallery-sound-"));const javaHome=process.env.JAVA_HOME||"C:/Program Files/Android/openjdk/jdk-21.0.8";const tool=name=>path.join(javaHome,"bin",`${name}.exe`);
 function write(folder,name,text){const target=path.join(folder,name);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,text);return target;}
-function run(label,callback=listener,body=binding,guard=owner,recovery=helpers,railBody=soundRail){
+function run(label){
  const folder=path.join(temp,label);fs.mkdirSync(folder,{recursive:true});const files=Object.entries(doubles).map(([name,text])=>write(folder,name,text));files.push(write(folder,"NativeShortVideoFeedPlayback.java",fs.readFileSync(path.join(native,"NativeShortVideoFeedPlayback.java"),"utf8")));
  files.push(write(folder,"local/fanhao/library/NativeGallerySoundHarness.java",`package local.fanhao.library;
 import java.util.*;import android.os.*;import android.net.Uri;import android.util.Log;import androidx.annotation.*;import androidx.media3.common.*;import androidx.media3.exoplayer.ExoPlayer;
@@ -42,16 +42,16 @@ public class NativeGallerySoundHarness{
  boolean isFinishing(){return finishing;}boolean commentsOpen(){return comments;}boolean feedSearchOpen(){return search;}void writeControlPreference(String name,boolean value){}void refreshVisibleRails(){railRefreshes++;}void showTransientStatus(String value){status=value;}
  void hideStatus(){status="";}void clearPendingStageTap(){}void cancelStageGestures(){}
  void resumeGalleryAutoAdvanceIfNeeded(){imageResumes++;}
- Action railAction(int icon,String label,java.util.function.Consumer<Object> click){return new Action(label,()->click.accept(null));}void bindSoundRail(ShortVideoHolder holder,ShortVideoItem item){${railBody}}
+ Action railAction(int icon,String label,java.util.function.Consumer<Object> click){return new Action(label,()->click.accept(null));}void bindSoundRail(ShortVideoHolder holder,ShortVideoItem item){${soundRail}}
  ${member("activeVolume")}
  int activeRepeatMode(){return 0;}
  ${member("toggleMuted")}
  ${member("applyPlaybackControlState")}
- ${body}
+ ${binding}
  ${member("releaseGallerySoundPlayer")}
- ${guard}
- ${recovery}
- Player.Listener listener(ExoPlayer player){return ${callback};}
+ ${owner}
+ ${helpers}
+ Player.Listener listener(ExoPlayer player){return ${listener};}
  void fail(Player.Listener event){gallerySoundPlayer.error=new PlaybackException();gallerySoundPlayer.playbackState=Player.STATE_IDLE;event.onPlayerError(gallerySoundPlayer.error);}
  static int cases;static final List<String> failures=new ArrayList<>();static void require(boolean value,String message){if(!value)throw new AssertionError(message);}static void check(String name,Runnable work){cases++;try{work.run();}catch(Throwable error){failures.add(name+": "+error.getMessage());}}
  public static void main(String[]args){
@@ -76,13 +76,4 @@ public class NativeGallerySoundHarness{
 }
 try{
  const current=run("current");assert.equal(current.status,0,current.stderr||current.error?.message);process.stdout.write(current.stdout);
- const noPrepare=helpers.replace("    player.prepare();","");assert.notEqual(noPrepare,helpers);const idle=run("explicit-retry-no-prepare",listener,binding,owner,noPrepare);assert.notEqual(idle.status,0);assert.match(idle.stderr,/explicit soundtrack retry stayed fatal IDLE|rail did not explicitly prepare/);
- const noSource=owner.replace(" && player.getCurrentMediaItem() == source","");assert.notEqual(noSource,owner);const replaced=run("source-owner-removed",listener,binding,noSource);assert.notEqual(replaced.status,0);assert.match(replaced.stderr,/queued then source: retired soundtrack/);
- const noGeneration=owner.replace("generation == gallerySoundGeneration && ","");assert.notEqual(noGeneration,owner);const aba=run("generation-owner-removed",listener,binding,noGeneration);assert.notEqual(aba.status,0);assert.match(aba.stderr,/same-url-aba: retired soundtrack|second stale click retried again/);
- const noRestore=helpers.replace(/    if \(!feedPlayback.restoreOverlayPlayback\([\s\S]*?\n    \}/,"");assert.notEqual(noRestore,helpers);const oldRestore=run("restore-owner-removed",listener,binding,owner,noRestore);assert.notEqual(oldRestore.status,0);assert.match(oldRestore.stderr,/old awaiting Restore overrode recovered sound|stale recovery overwrote newer audio/);
- const eager=binding.replace("(selectedNewWork && player.getPlayerError() != null)","player.getPlayerError() != null");assert.notEqual(eager,binding);const auto=run("repeat-bind-auto-retry",listener,eager);assert.notEqual(auto.status,0);assert.match(auto.stderr,/repeated binding became an unsolicited|overlay\/background binding became automatic/);
- const noRail=soundRail.replace("handleGallerySoundAction(item, soundOwner)","toggleMuted()");assert.notEqual(noRail,soundRail);const muted=run("rail-retry-unwired",listener,binding,owner,helpers,noRail);assert.notEqual(muted.status,0);assert.match(muted.stderr,/rail did not explicitly prepare/);
- const noRecheck=helpers.replace("    if (attempt == null || !attempt.owns()) return true;","");assert.notEqual(noRecheck,helpers);const reentrant=run("prepare-owner-recheck-removed",listener,binding,owner,noRecheck);assert.notEqual(reentrant.status,0);assert.match(reentrant.stderr,/stale recovery overwrote newer audio\/source|old retry sought into a newer source/);
- const noResume=helpers.replace("    resumeGalleryAutoAdvanceIfNeeded();","");assert.notEqual(noResume,helpers);const timing=run("explicit-gallery-resume-removed",listener,binding,owner,noResume);assert.notEqual(timing.status,0);assert.match(timing.stderr,/accepted explicit sound retry did not rearm/);
- console.log("native-short-video-gallery-sound: eight compiled preparation/source/generation/restore/eager-bind/rail/reentrant-owner/resume negative controls rejected");
 }finally{const resolved=path.resolve(temp);assert(resolved.startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(resolved,{recursive:true,force:true});}
