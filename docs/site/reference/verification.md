@@ -158,11 +158,25 @@ sources:
   - tests/verify_short_video_retry_intent.mjs
   - tests/verify_short_video_store.mjs
   - tests/verify_short_video_incremental_sync.mjs
+  - tests/verify_short_video_follow_sync.mjs
+  - tests/verify_short_video_management.mjs
+  - tests/verify_short_video_workspace.mjs
+  - tests/verify_javdb_sidecars.py
+  - tests/verify_mp4_frame_order.mjs
+  - tests/verify_frame_order_workbench.mjs
+  - tests/verify_work_info_detail_cache.mjs
+  - tests/verify_product_boundaries.mjs
+  - tests/fixtures/product-process.mjs
+  - tests/verify_core_image_store.mjs
+  - tests/verify_work_info_cache_recovery.mjs
+  - tests/verify_library_refresh_receipts.mjs
+  - tests/verify_media_intake.mjs
   - src/modules/short-videos/download-manager/tests/test_manager_library_sync.py
   - tests/verify_short_video_delete_jobs.mjs
   - tests/verify_work_move_jobs.mjs
   - tests/verify_file_workflows.mjs
   - tests/verify_duplicate_model.mjs
+  - tests/verify_duplicate_index_cleanup.mjs
   - tests/verify_duplicates.mjs
   - tests/verify_duplicate_identity.mjs
   - tests/verify_duplicates_browser.mjs
@@ -354,7 +368,7 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 
 计划会列出变更文件、模块入口和去重后的命令数量。选择规则按具体模块优先匹配，Android 小说、音乐、媒体、图片和短视频各自运行安全核心与相关行为。共享壳、桥接、Gradle 或发布工具变更运行完整 Android 检查。只有选中带同步前置步骤的检查时，计划才会标出 `sync:cache` 生成文件写入。无法归类的源码会提示原因，并运行完整门禁。
 
-独立下载管理器的源码与验证工具选择 `verify:douyin-manager` 和导入检查，不连带执行主服务短视频与 Android 门禁。共享媒体响应、文件服务和媒体 Worker 的改动会额外选择图库、视频播放、音乐和封面行为检查。
+下载管理器默认选择 `verify:douyin-manager` 和导入检查。管理器数据库、HTTP 接口和关注回执等跨进程改动还会选中相应的短视频专项。共享媒体响应、文件服务和媒体 Worker 的改动会额外选择图库、视频播放、音乐和封面行为检查。
 
 主资料库网页核心检查使用 `npm run verify:web-core`，可加 `-- --plan` 先查看 23 个入口、28 条去重命令；覆盖共同启动恢复、列表、播放器、图库、漫画、小说、音乐和人物资料的私有 fixture。需要 Chrome/Edge，过程中不启动正式服务或运行 Android 界面/构建门禁；完整应用检查继续使用 `verify:full`。
 网页搜索、阅读和播放器的交互专项见[网页交互验证](web-verification.md)，包含各浏览器 fixture 的适用范围与用例边界。
@@ -378,12 +392,17 @@ npm run verify:changed -- --files src/modules/novels/server/store.js public/modu
 | `npm run verify:short-video-collection-rendering`、`npm run verify:short-video-author-rendering` | Web清单、作者和关注页保留已有卡片、滚动及焦点，仅追加新项；清单删除只移除目标。作者保原排序、去重、显示和旧控件归属，新筛选首屏失败后重试首屏，不混入旧页。清单新卡复用实际封面队列，作者头像保留原生懒加载。 | 完整旧/当前owner、实际入口、私有Chromium、合成API/SVG及CSS；清单48→1008和作者每页96项核对节点预算、原响应/行为及退回整页渲染负控。图片使用生产src和解码路径，夹具不补写；不证明真机或实际网络提速。 |
 | `npm run verify:short-video-client` | Web/原生短视频结构、分页、动作和来源/视图归属；视频/图集恢复、首帧/封面、焦点/中断、手势、取消、有限解码/预取与缓存启动；检查点、会话容量/过期、正常退出、跨JVM恢复、保屏和有限缓冲。`verify:android-short-video-author-rendering` 另验作者/关注分页复用卡片，保原排序、去重、汇总、点击与旧请求归属；首屏/重新校验保持完整渲染；新筛选首屏失败后，空匹配或旧列表已到底仍能重试首屏并替换旧数据，同条件分页失败保原位置重试。 | 包含源码、临时`javac`/`java`和本机HTTP夹具，需下述JDK/Android依赖。作者专项使用完整旧/当前模块及受控DOM/API，20页追加的创建预算与恢复整页渲染负控；不替换卡片/加载功能。预取/解码保留物理槽至读取结束；Bundle替身与字节预算不证明Parcel大小，跨JVM、受控实例和保屏状态不代表系统杀进程、真机布局、熄屏或耗电验收。 |
 | `npm run verify:short-video-watch-write` | SQLite 竞争、提交回执、超时与停止恢复。 | 临时 SQLite、真实 Worker 与故障 fixture。 |
+| `npm run verify:short-video-follow-sync` | 作者关注事务、丢失和过期回执、锁竞争、重启恢复及离线高清重下。 | 临时 SQLite、Python 管理器处理器和随机本机端口。 |
+| `npm run verify:short-video-management`、`npm run verify:short-video-workspace` | 下载管理、权限、分页、合成视频播放和续看。 | 需要 Python、FFmpeg 及可用的 Chromium，使用隔离目录和本机测试服务。 |
+| `npm run verify:frame-order`、`npm run verify:javdb-sidecars` | 帧序检查、重试、工作台和资料旁文件。 | 前者使用合成媒体、FFmpeg、ffprobe 和 Chromium，后者使用 Python 临时目录与 SQLite。 |
+| `npm run verify:library-refresh` | [馆藏刷新回执](../architecture/product-boundaries.md)的事务回滚、重开、旧请求、并发提交和写锁。 | 临时 SQLite 和合成变更，不启动服务。 |
+| `npm run verify:work-info-cache`、`npm run verify:products` | 作品详情缓存、人物头像回退、独立产品隔离、人物链接保存及馆藏刷新失败恢复后的作品详情。 | 临时库与本机测试服务。可另行[复测刷新耗时](../architecture/product-boundaries.md#复测刷新耗时)，索引初始化和回滚见 `node tests/verify_core_image_store.mjs`。 |
 | `npm run verify:short-video-delete-jobs` | 删除恢复与幂等协议。 | 临时文件/数据库、进程和 Worker；会在 fixture 内移动或删除文件。 |
 | `npm run verify:short-video-runtime` | 运行队列与生命周期、流畅版固定文件版本、未就绪响应、低分辨率兼容转码、转码源版本与文件替换校验、断连与停机取消等待，以及启动片段缓存的取消、文件实际关闭、源版本校验与发布归属；启动缓存最多 6 个等待任务，已就绪的当前视频优先于列表预热。 | 创建临时媒体、缓存与数据库，使用受控文件句柄和流验证竞态，结束后清理；不启动正式服务。 |
 | `npm run verify:short-video-store`、`npm run verify:short-video-collections` | 导入、列表与状态契约；计数省去无关视图关联、相邻播放/预取排序。清单游标、详情及快照；`verify:short-video-collection-projection` 另核对仅缩窄普通视频元数据、保留封面和图集/旧值、重复JSON键、转义、异常、schema变化及恢复。 | 临时合成媒体、SQLite与真实mapper；唯一64KiB元数据的十页及详情比较完整旧响应和SQL到JS/JSON.parse字节，关闭投影负控应超预算；业务查询与额外schema探测分计，计时仅诊断，不代表磁盘读取字节或真实服务延迟；同步fixture使用下载器Python安装增量日志。 |
 | `npm run verify:short-video-sync` | 增量日志、分页初始化、无变化与单条更新的查询和逻辑 I/O 预算、删除与改名、回滚、并发提交、重启游标和来源代际变化。 | 临时 SQLite 和合成媒体；Python 运行实际迁移。Windows 用进程读取计数比较逻辑 I/O，不代表物理磁盘吞吐；不启动正式服务。下载器初始化另用 `tests.test_manager_library_sync` 和 `tests.test_manager_database_lifecycle` 验证。 |
 | `npm run verify:work-move-jobs`、`npm run verify:person-organization` | 作品移动作业与 UI；人物整理另查预览、分段、冲突、路径同步、目录发布日期、重试、使用已有资料与封面地址、无备份替换、旧封面与遗留文件清理、权限和焦点。 | 临时合成文件及 SQLite、Worker/任务子进程、可控图片下载和动态 HTTP/无头浏览器；不整理真实媒体，不访问外部封面站点。 |
-| `npm run verify:file-workflows`、`npm run verify:file-workflows-ui` | CLI 计划、校验后移动、已入库保护及中断恢复，以及视频洗版接口、任务和字幕操作。 | 使用临时合成文件和 SQLite 验证实际移动及恢复。 |
+| `npm run verify:file-workflows`、`npm run verify:file-workflows-ui` | CLI 计划、校验后移动、已入库保护、中断恢复、入库冲突定位、失败记录分页和字幕操作。 | 使用临时合成文件和 SQLite 验证实际移动及恢复，工作台需要浏览器。 |
 | `npm run verify:duplicates` | 番号与分卷候选、只读列表及候选路径可用性、完整 SHA256、网络文件身份碰撞、别名变化、子集比较、取消与停机、权限、搜索分页、播放与文件夹入口、保留和忽略、手动删除后的文件复核、失效索引事务清理与重启、收藏和观看记录保留、离线及链接保护、移动预留冲突与回滚、清理失败重试和窄屏布局。 | 临时 SQLite、合成文件、虚拟网络文件系统、独立 Worker、动态 loopback HTTP 与无头 Chrome/Edge；仅清理临时索引，不读取真实媒体，不执行媒体删除或打开真实文件夹。 |
 | `npm run verify:browser-behavior` | 浏览器中的页面行为、导航与异步状态。 | 默认本机临时 HTTP fixture，并启动无头 Chrome/Edge。 |
 | `npm run verify:accounts`、`npm run verify:account-state-revision` | 账号权限、设备会话、邀请码、密码重置及跨账号资料隔离；个人状态专项核对完整旧状态/错误、跨连接版本变化、正文传输预算和旧宽读取负控；客户端另查登录、注册、改密时逐字段显示/隐藏密码，鼠标和键盘不误提交、校验与提交值保留、新表单默认隐藏，以及管理重置和窄屏布局。 | 临时账号服务、原生 SQLite、合成账号和私有 Chromium；Web 与 Android 共用的账号组件保持一致，含 320px 密码控件实际操作，不访问真实账号或证明 Android 真机交互。 |
