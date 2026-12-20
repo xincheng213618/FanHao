@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
+import { markLibraryRefresh, refreshPendingLibrary } from "../library/refresh-receipts.js";
 
 const key = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
 const within = (value, root) => { const relative = path.relative(root, value); return relative === "" || !relative.startsWith("..") && !path.isAbsolute(relative); };
@@ -57,6 +58,9 @@ export function createDuplicateIndexCleanup({ getCoreDb, roots, onIndexChanged }
           removed.add(String(current.id));
         }
       }
+      // Recovery must not depend on finding the same missing paths again.
+      if (removed.size) markLibraryRefresh(db, "duplicates",
+        `清理了 ${removed.size} 条失效文件索引、${result.removedLocalWorkIds.length} 条目录索引`);
       db.exec("COMMIT");
     } catch (error) {
       try { db.exec("ROLLBACK"); } catch { /* Preserve the mutation failure. */ }
@@ -64,8 +68,10 @@ export function createDuplicateIndexCleanup({ getCoreDb, roots, onIndexChanged }
     }
     result.removedFileIds = [...removed];
     if (removed.size) {
-      try { if (onIndexChanged?.() === null) throw new Error("refresh failed"); }
-      catch { result.warnings.push({ error: "数据库已清理，馆藏缓存刷新失败；请重新加载馆藏。" }); }
+      result.libraryRefresh = refreshPendingLibrary(db, "duplicates", onIndexChanged);
+      if (result.libraryRefresh.state !== "current") {
+        result.warnings.push({ code: "DUPLICATE_REFRESH_PENDING", error: "索引已清理，馆藏刷新尚未确认。" });
+      }
     }
     return result;
   };

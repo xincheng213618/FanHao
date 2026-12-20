@@ -357,12 +357,60 @@ function openFolder(group, folder) {
     notes.set(group.id, "已请求在运行 FanHao 的电脑上打开所在文件夹。手动删除后，点“检查文件是否还在”。");
   });
 }
+// This receipt belongs to the library, independent of the visible query and
+// group. A late list response cannot reopen an acknowledged revision.
+let libraryReceipt;
+function displayLibraryRefresh(receipt, retried = false) {
+  if (!receipt || !active) return;
+  const panel = $("libraryRefresh"), status = $("libraryRefreshStatus"), retry = $("retryLibraryRefresh");
+  const valid = Number.isSafeInteger(receipt.revision) && receipt.revision >= 0 &&
+    (receipt.state === "current" && receipt.pending === false || receipt.state === "pending" && receipt.pending === true && receipt.revision > 0);
+  if (!valid || retried && receipt.revision === 0) {
+    panel.hidden = false;
+    panel.classList.add("pending");
+    retry.hidden = !libraryReceipt?.pending;
+    status.textContent = "馆藏刷新状态暂时不可用，请稍后重新读取索引。";
+    return;
+  }
+  if (libraryReceipt && (receipt.revision < libraryReceipt.revision ||
+    (receipt.revision === libraryReceipt.revision && !libraryReceipt.pending && receipt.pending))) return;
+  libraryReceipt = receipt;
+  panel.hidden = !receipt.pending && !retried;
+  panel.classList.toggle("pending", receipt.pending);
+  retry.hidden = !receipt.pending;
+  const message = retried ? "馆藏仍待刷新，请稍后重试。" : "馆藏待刷新。";
+  status.textContent = receipt.pending
+    ? `上次${receipt.reference}。${message}重试不会再次清理索引。`
+    : "馆藏已刷新。";
+}
+$("retryLibraryRefresh").addEventListener("click", async () => {
+  const button = $("retryLibraryRefresh"), pending = libraryReceipt;
+  if (button.disabled || !pending?.pending) return;
+  button.disabled = true;
+  button.textContent = "正在刷新馆藏…";
+  const request = new AbortController(), timer = setTimeout(() => request.abort(), CATALOG_TIMEOUT_MS);
+  try {
+    const result = await api("/api/fanhao/duplicates/refresh", {
+      method: "POST", body: { revision: pending.revision }, signal: request.signal
+    });
+    if (!result.libraryRefresh) throw new Error("刷新回执缺失");
+    displayLibraryRefresh(result.libraryRefresh, true);
+  } catch {
+    if (active && libraryReceipt === pending) $("libraryRefreshStatus").textContent = "索引已清理，未收到馆藏刷新确认。请稍后重试刷新。";
+  } finally {
+    clearTimeout(timer);
+    button.disabled = false;
+    button.textContent = "仅重试馆藏刷新";
+  }
+});
+const fileWarnings = result => (result.warnings || []).filter(warning => warning.code !== "DUPLICATE_REFRESH_PENDING");
 function recheckGroup(id) { return action(id, key("recheck", id), async () => {
   const version = view;
   const result = await api("/api/fanhao/duplicates/recheck", { method: "POST", body: { groupId: id } });
+  displayLibraryRefresh(result.cleanup?.libraryRefresh);
   if (!active || version !== view) return;
   if (String(result.group?.id) !== id) throw new Error("文件检查结果无效，请重试。");
-  const removed = result.missingFileIds?.length || 0, unknown = result.warnings?.length || 0;
+  const removed = result.missingFileIds?.length || 0, unknown = fileWarnings(result).length;
   notes.set(id, `检查完成：${removed ? `已移除 ${removed} 份确认不存在的文件。` : "未发现已删除的文件。"}${result.cleanup ? `已清理 ${result.cleanup.removedFileIds.length} 条失效文件索引、${result.cleanup.removedLocalWorkIds.length} 条目录索引。` : ""}${unknown ? `有 ${unknown} 项无法确认，请检查磁盘或索引状态。` : ""}${result.group.files.length < 2 ? "本组已不足两份，不再属于重复候选；重新读取索引后将移出列表。" : ""}`);
   const visible = groups.has(id);
   updateGroup(result.group);
@@ -461,6 +509,7 @@ async function readCatalog(request, force) {
     }
   };
   addPage(first, 0);
+  if (listRequest === request) displayLibraryRefresh(first.libraryRefresh);
   // Load only indexed metadata, in bounded batches, so browser-local review
   // choices can be sorted across the entire result before UI pagination.
   for (let start = INDEX_BATCH_SIZE; start < count; start += INDEX_BATCH_SIZE * 4) {
@@ -646,8 +695,10 @@ $("cleanup").addEventListener("click", async () => {
   $("cleanup").disabled = true; $("cleanup").textContent = "正在检查并清理…";
   try {
     const result = await api("/api/fanhao/duplicates/cleanup", { method: "POST", body: { q: cleanupQuery } });
+    displayLibraryRefresh(result.libraryRefresh);
+    const warnings = fileWarnings(result);
     const scope = cleanupQuery ? `搜索「${cleanupQuery}」的候选中，` : "全部候选中，";
-    status.textContent = `${scope}已清理 ${count(result.removedFileIds.length)} 条失效文件索引、${count(result.removedLocalWorkIds.length)} 条目录索引。作品资料、收藏和观看记录保留。${result.uncertainFiles ? ` ${count(result.uncertainFiles)} 份文件状态无法确认，已保留。` : ""}${result.warnings?.length ? ` ${result.warnings.map(warning => warning.error).join(" ")}` : ""}`;
+    status.textContent = `${scope}已清理 ${count(result.removedFileIds.length)} 条失效文件索引、${count(result.removedLocalWorkIds.length)} 条目录索引。作品资料、收藏和观看记录保留。${result.uncertainFiles ? ` ${count(result.uncertainFiles)} 份文件状态无法确认，已保留。` : ""}${warnings.length ? ` ${warnings.map(warning => warning.error).join(" ")}` : ""}`;
     if (catalog) catalog.at = -Infinity;
     if (active && cleanupView === view) await load({ force: true });
   } catch (error) { status.textContent = error.message || "索引清理失败，请重试。"; status.classList.add("error"); }

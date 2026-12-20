@@ -44,6 +44,9 @@ h1 { margin:5px 0 10px; font-size:clamp(26px,3vw,36px); line-height:1.35; }
 .review-export-dialog label { display:flex; align-items:center; gap:6px; }
 .review-export-dialog footer { display:flex; justify-content:flex-end; margin-top:16px; }
 .notice { color:var(--muted); margin:14px 0; overflow-wrap:anywhere; }
+.refresh-notice { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; margin:14px 0; padding:12px 16px; border:1px solid var(--line); border-radius:10px; color:var(--green); background:var(--soft); }
+.refresh-notice span { flex:1 1 280px; overflow-wrap:anywhere; }
+.refresh-notice.pending { border-color:#e1d0ad; color:var(--amber); background:#fbf5e8; }
 .notice.error,.group-error { color:#a94532; }
 .notice.empty { padding:50px 20px; border:1px dashed var(--line); border-radius:12px; text-align:center; }
 .groups { display:grid; gap:22px; }

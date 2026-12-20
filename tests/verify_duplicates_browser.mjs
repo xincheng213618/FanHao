@@ -22,6 +22,7 @@ const jobs = new Map(), requests = [];
 let failList = false, failProbe = true, failResolve = true, failProgress = true, failFolder = true, failCleanup = true;
 let sequence = 0;
 let heldHashRead = null, heldCleanup = null;
+let libraryRefresh, heldRefresh;
 let heldGroupResponse = null;
 let catalogDrift = null;
 function jobFiles(group, status) { return group.files.map((file, at) => ({ id: file.id, status: at === 2 ? "size_distinct" : status, ...(status === "hashed" && at < 2 ? { sha256: hash } : {}) })); }
@@ -173,7 +174,7 @@ const server = createServer(async (req, res) => {
       const newer = drift && (drift.settled || offset > 0);
       const selected = drift ? newer ? drift.current : drift.before : sourceGroups.filter((group) =>
         `${group.code} ${group.title} ${group.files.map((file) => file.path).join(" ")}`.toLowerCase().includes(query));
-      payload = failList ? { error: "候选索引读取测试失败" } : { summary, total: selected.length, offset, hasMore: offset + limit < selected.length,
+      payload = failList ? { error: "候选索引读取测试失败" } : { summary, total: selected.length, offset, libraryRefresh, hasMore: offset + limit < selected.length,
         groups: selected.slice(offset, offset + limit), ...(drift?.versioned ? { catalogRevision: newer ? "current-fixture-index" : "older-fixture-index" } : {}) };
       status = failList ? 503 : 200;
     } else if (url.pathname === "/api/open-folder") {
@@ -187,10 +188,23 @@ const server = createServer(async (req, res) => {
         await gate.release.promise;
       }
       if (failCleanup) { failCleanup = false; status = 503; payload = { error: "索引清理测试失败" }; }
+      else if (libraryRefresh?.pending) payload = { removedFileIds: ["1"], removedLocalWorkIds: [], libraryRefresh,
+        warnings: [{ code: "DUPLICATE_REFRESH_PENDING", error: "馆藏刷新尚未确认。" }], uncertainFiles: 0 };
       else payload = { removedFileIds: [], removedLocalWorkIds: [], warnings: [], uncertainFiles: 0 };
+    } else if (url.pathname === "/api/fanhao/duplicates/refresh") {
+      if (heldRefresh) {
+        heldRefresh.arrived.resolve();
+        await heldRefresh.release.promise;
+        heldRefresh = null;
+      }
+      payload = { libraryRefresh };
     } else if (url.pathname.endsWith("/recheck")) {
       const group = structuredClone(sourceGroups.find(item => item.id === body.groupId));
       const removed = group.files.splice(1); payload = { group, missingFileIds: removed.map(file => file.id), warnings: [] };
+      if (libraryRefresh?.pending) {
+        payload.warnings.push({ code: "DUPLICATE_REFRESH_PENDING", error: "馆藏刷新尚未确认。" });
+        payload.cleanup = { removedFileIds: payload.missingFileIds, removedLocalWorkIds: [], libraryRefresh };
+      }
     } else if (url.pathname.endsWith("/probe")) {
       await new Promise((resolve) => setTimeout(resolve, 130));
       if (failProbe && body.groupId === "g0") { payload = { error: "媒体参数读取测试失败" }; status = 503; failProbe = false; }
@@ -558,11 +572,17 @@ try {
   assert.equal(await group("g7").locator(".file-card").count(), 3);
   assert.equal(await group("g7").locator(".reference").count(), 1, "individual decisions also expire when that file changes");
   await search("TEST-009", "g8");
+  libraryRefresh = { state: "pending", pending: true, revision: 6, reference: "清理了 2 条失效文件索引、0 条目录索引" };
   await group("g8").getByRole("button", { name: "检查文件是否还在", exact: true }).click();
   await group("g8").getByText(/已移除 2 份确认不存在的文件/).waitFor();
+  await page.locator("#libraryRefreshStatus").filter({ hasText: "清理了 2 条失效文件索引" }).waitFor();
+  assert.doesNotMatch(await group("g8").innerText(), /项无法确认/, "pending refresh is not a file warning");
   assert.equal(await group("g8").locator(".file-card").count(), 1);
   assert(await group("g8").getByRole("button", { name: "校验文件内容", exact: true }).isDisabled());
+  libraryRefresh = { ...libraryRefresh, state: "current", pending: false };
   await search("TEST-001", "g0");
+  assert(await page.locator("#libraryRefresh").isHidden());
+  libraryRefresh = undefined;
   await start("g0");
   assert.equal(await group("g0").locator(".group-code-row .verified").count(), 0, "running hashes must not report identical content");
   await group("g0").locator(".group-code-row .verified").waitFor();
@@ -633,6 +653,51 @@ try {
     assert.match(await page.getByText(/已清理 0 条失效文件索引/).textContent(), /搜索「TEST-001」/);
     assert.equal(new URL(page.url()).searchParams.get("q"), "TEST-002");
   } finally { pendingCleanup.release.resolve(); }
+  const staleReceipt = { state: "pending", pending: true, revision: 7, reference: "清理了 1 条失效文件索引、0 条目录索引" };
+  libraryRefresh = staleReceipt;
+  const refreshStatus = page.locator("#libraryRefreshStatus");
+  const retryRefresh = page.getByRole("button", { name: "仅重试馆藏刷新", exact: true });
+  await cleanup.click();
+  await retryRefresh.waitFor();
+  await cleanup.waitFor();
+  assert.match(await refreshStatus.textContent(), /馆藏待刷新/);
+  assert.doesNotMatch(await page.locator("#cleanupStatus").textContent(), /馆藏刷新尚未确认/);
+  await page.goto(address + "?q=NO-MATCH");
+  await page.locator("#status.empty").waitFor();
+  assert.equal(await page.locator(".duplicate-group").count(), 0);
+  await retryRefresh.waitFor();
+  assert.match(await refreshStatus.textContent(), /清理了 1 条失效文件索引/);
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const postStart = requests.length;
+  const waiting = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+  heldRefresh = waiting;
+  try {
+    await retryRefresh.click();
+    await waiting.arrived.promise;
+    assert(await page.locator("#retryLibraryRefresh").isDisabled());
+  } finally { waiting.release.resolve(); }
+  await refreshStatus.filter({ hasText: "馆藏仍待刷新" }).waitFor();
+  libraryRefresh = undefined;
+  await retryRefresh.click();
+  await refreshStatus.filter({ hasText: "未收到馆藏刷新确认" }).waitFor();
+  libraryRefresh = { ...staleReceipt, state: "unavailable", pending: false, revision: 0 };
+  await retryRefresh.click();
+  await refreshStatus.filter({ hasText: "馆藏刷新状态暂时不可用" }).waitFor();
+  libraryRefresh = { ...staleReceipt, state: "current", pending: false };
+  await retryRefresh.click();
+  await refreshStatus.filter({ hasText: "馆藏已刷新。" }).waitFor();
+  assert.equal(await retryRefresh.count(), 0);
+  const retries = requests.slice(postStart).filter(({ method }) => method === "POST");
+  assert.deepEqual(retries.map(({ url, body }) => [url.pathname, body]),
+    Array.from({ length: 4 }, () => ["/api/fanhao/duplicates/refresh", { revision: 7 }]),
+    "retry must only refresh the library without rechecking files or repeating a completed cleanup");
+  libraryRefresh = staleReceipt;
+  await search("TEST-002", "g1");
+  assert.equal(await retryRefresh.count(), 0, "a stale response must not reopen a confirmed revision");
+  libraryRefresh = undefined;
+  console.log("PASS pending library refresh survives an empty list, retries without cleanup and ignores stale receipts");
   for (let index = 21; index <= 60; index++) {
     const extra = structuredClone(sourceGroups[0]); extra.id = `g${index}`; extra.code = `TEST-${String(index + 1).padStart(3, "0")}`;
     extra.files = extra.files.map((file, at) => ({ ...file, id: `${index}-${at}`, path: `X:\\NeutralBulk\\${extra.code}-${at}.mp4` })); sourceGroups.push(extra);
@@ -784,6 +849,7 @@ try {
   assert.equal(requests.length, allBefore);
 
   assert.deepEqual(errors, []); assert.deepEqual(remoteImages, [], "technical comparison must not request covers or photos");
-  assert(requests.filter(({ method }) => method === "POST").every(({ url }) => /\/(?:probe|resolve|check|cancel|recheck|cleanup|open-folder)$/.test(url.pathname)), "comparison does not expose media deletion mutations");
+  assert(requests.filter(({ method }) => method === "POST").every(({ url }) => /\/(?:probe|resolve|check|cancel|recheck|cleanup|open-folder)$/.test(url.pathname)
+    || url.pathname === "/api/fanhao/duplicates/refresh"), "comparison does not expose media deletion mutations");
   console.log("Duplicates browser checks passed: search/pagination, single-group review, CSV export, keyboard, cross-page continuation, reload and return, two-file comparison, record-level ignore/restore, file keeps, folder choices, recheck, probe/preview/retry, full-SHA identity, cancellation, scoped layout, stopped polling and no image requests.");
 } finally { await browser?.close(); await new Promise((resolve) => server.close(resolve)); }

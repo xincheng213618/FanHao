@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#1f7a62" />
     <title>重复文件比对 · FanHao</title>
-    <link rel="stylesheet" href="/modules/fanhao/duplicates/styles.css?v=20261113-duplicates-review-export-01" />
+    <link rel="stylesheet" href="/modules/fanhao/duplicates/styles.css?v=20261220-refresh-receipt" />
   </head>
   <body>
     <main>
@@ -45,6 +45,10 @@
         </div>
       </section>
       <div id="cleanupStatus" class="notice" role="status"></div>
+      <div id="libraryRefresh" class="refresh-notice" hidden>
+        <span id="libraryRefreshStatus" role="status"></span>
+        <button id="retryLibraryRefresh" type="button">仅重试馆藏刷新</button>
+      </div>
       <div id="status" class="notice" role="status" aria-live="polite"></div>
       <button id="retry" type="button" hidden>重新读取候选</button>
       <div id="results">
@@ -69,6 +73,6 @@
       <label><input id="reviewExportPaths" type="checkbox"> 包含完整路径</label>
       <footer><button id="downloadReviewExport" type="button">下载 CSV</button></footer>
     </dialog>
-    <script type="module" src="/modules/fanhao/duplicates/app.js?v=20261213-list-page"></script>
+    <script type="module" src="/modules/fanhao/duplicates/app.js?v=20261220-refresh-receipt"></script>
   </body>
 </html>

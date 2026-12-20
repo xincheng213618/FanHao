@@ -28,7 +28,7 @@ function fileTotals(files) {
 }
 
 export function createDuplicateService({ dbPath, roots, resolveWork, resolveVideo, videoProbeService,
-  cleanupMissing = null,
+  cleanupMissing = null, libraryRefresh = null,
   cacheMs = 30_000, workerTimeoutMs = 30_000, stopTimeoutMs = 5000,
   workerFactory = options => new Worker(new URL("./worker.js", import.meta.url), options), snapshotLoader = null } = {}) {
   let closing = false, cached = null, pending = null, workerOwner = null, checkOwner = null, probeTask = null, recheckTask = null;
@@ -156,8 +156,19 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
       pageIndexes.set(value, index);
     }
     const total = index.groups.length;
-    return structuredClone({ summary: index.summary, total, offset, hasMore: offset + limit < total, catalogRevision,
+    const page = structuredClone({ summary: index.summary, total, offset, hasMore: offset + limit < total, catalogRevision,
       groups: index.groups.slice(offset, offset + limit).map(present) });
+    if (offset === 0 && libraryRefresh) page.libraryRefresh = libraryRefresh.read();
+    return page;
+  }
+  function refresh(body) {
+    accepting();
+    const { revision } = body;
+    if (Object.keys(body).length !== 1 || !Number.isSafeInteger(revision) || revision < 1) {
+      throw failure("馆藏刷新记录无效。", 400, "DUPLICATE_REFRESH_INVALID");
+    }
+    if (!libraryRefresh) throw unavailable();
+    return { libraryRefresh: libraryRefresh.retry(revision) };
   }
   function buildPageIndex(value, query) {
     const absent = new Set(missing.keys());
@@ -425,5 +436,5 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     try { await Promise.race([Promise.allSettled(tasks), new Promise((_, reject) => { timer = setTimeout(() => reject(failure("比对读取尚未结束。", 503, "DUPLICATE_STOP_INCOMPLETE")), stopTimeoutMs); })]); }
     finally { clearTimeout(timer); }
   }
-  return { list, resolve, recheck, cleanup, probe, startCheck, check, cancel, beginStop, stop };
+  return { list, resolve, recheck, cleanup, refresh, probe, startCheck, check, cancel, beginStop, stop };
 }
