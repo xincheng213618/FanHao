@@ -114,6 +114,7 @@ function fixture({ reducedMotion = true } = {}) {
     shortVideoPlaybackLifecycleGeneration: 0, shortVideoPageSuspended: false,
     syncShortVideoModalPlayback() {}, cancelShortVideoPanelLoading() {},
     syncShortVideoNativePlaybackModes() {},
+    rememberFeedEntry() {},
     shortVideoWatchWriteController: null, shortVideoWheelController: null, queuedAdjacentDirection: 0, wheelLocked: false,
     authorPanelReturnFeed: null,
     touchGestureOwner: null, pointerGestureOwner: null, reelDragOwner: null,

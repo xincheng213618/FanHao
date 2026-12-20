@@ -1,6 +1,6 @@
 import { createApiClient } from "./js/api.js?v=20260812-collection-busy-01";
 import { normalizeRoute, routeFromUrl, routeUrl } from "./modules/short-videos/router.js?v=20260715-dedicated-router-01";
-import { createShortVideoPage } from "./modules/short-videos/short-video-page.js?v=20261112-feed-position-01";
+import { createShortVideoPage } from "./modules/short-videos/short-video-page.js?v=20261212-feed-home";
 import { allowShortVideoSpeculativePrewarm } from "./modules/short-videos/prewarm-policy.js?v=20261027-prewarm-budget-01";
 import { collectionFeedRouteSignature } from "./modules/short-videos/collection-navigation.js?v=20261027-collection-lifecycle-01";
 

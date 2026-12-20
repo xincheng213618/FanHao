@@ -126,14 +126,16 @@ export function createShortVideoInteractionState({ completedLimit = 256 } = {}) 
     record.metric = record.confirmedMetric == null ? null
       : Math.max(0, record.confirmedMetric + (record.desired === record.confirmed ? 0 : record.desired ? 1 : -1));
   };
-  const finish = (record, ok, error) => {
+  const finish = (record, ok, error, managerSync) => {
     record = rootRecord(record);
     record.pending = false;
     record.desired = record.value = record.confirmed;
     record.metric = record.confirmedMetric;
     record.epoch = ++epoch;
     touch(record); publish(record);
-    for (const waiter of record.waiters.splice(0)) waiter.resolve({ ...snapshot(record), ok, error, superseded: waiter.intent !== record.intent });
+    for (const waiter of record.waiters.splice(0)) {
+      waiter.resolve({ ...snapshot(record), ok, error, managerSync, superseded: waiter.intent !== record.intent });
+    }
     record.callbacks.clear(); trim();
   };
   const pump = async record => {
@@ -141,11 +143,12 @@ export function createShortVideoInteractionState({ completedLimit = 256 } = {}) 
     if (record.flights.size) return;
     const flight = { intent: record.intent, desired: record.desired, send: record.send, confirmed: record.confirmed };
     record.flights.add(flight);
-    let error = null;
+    let error = null, managerSync;
     try {
       const data = await flight.send(flight.desired);
       record = rootRecord(record);
       if (record.type === "follow") {
+        managerSync = data.managerSync;
         record = registerAuthor(record, { ownerUserId: data.targetUserId }, { id: data.targetUserId, secUid: data.secUid });
         record.confirmed = Boolean(data.active);
       } else {
@@ -171,7 +174,7 @@ export function createShortVideoInteractionState({ completedLimit = 256 } = {}) 
       void pump(record);
       return;
     }
-    finish(record, !error, error);
+    finish(record, !error, error, managerSync);
   };
   const mutate = (key, type, video, author, desired, { send, onChange = () => {} }) => {
     mergeVideo(video);

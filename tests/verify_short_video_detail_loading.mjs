@@ -58,6 +58,7 @@ function pageFixture({ honorAbort = true, deadline = true, actualAdjacent = fals
     isGalleryPost: () => true, galleryImageEntries: () => [], shortVideoCardCoverUrl: () => "", canSpeculate: () => true
   });
   Object.assign(f.env, {
+    rememberFeedEntry() {},
     shortVideoOpenReadController: null, shortVideoNavigationState: null, shortVideoAdjacentRequestId: 0,
     shortVideoWheelController: null, queuedAdjacentDirection: 0, shortVideoPageSuspended: false,
     shortVideoPlaybackLifecycleGeneration: 0, shortVideoInteractionState: { mergeVideo: value => value },

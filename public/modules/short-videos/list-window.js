@@ -13,7 +13,8 @@ export function createShortVideoListWindow(dependencies) {
     wasCoverLoaded
   } = dependencies;
 
-  const FEED_MIN_COLUMN_WIDTH = 320;
+  const FEED_MIN_COLUMN_WIDTH = 188;
+  const MOBILE_MIN_COLUMN_WIDTH = 140;
   const AUTHOR_MIN_COLUMN_WIDTH = 176;
   const COLUMN_GAP = 10;
   const ROW_GAP = 14;
@@ -84,10 +85,14 @@ export function createShortVideoListWindow(dependencies) {
   function measureGrid(grid) {
     const gridWidth = grid.clientWidth || grid.getBoundingClientRect().width || 800;
     const authorDetail = isAuthorDetailPage();
-    const minCardWidth = authorDetail ? AUTHOR_MIN_COLUMN_WIDTH : FEED_MIN_COLUMN_WIDTH;
+    const minCardWidth = authorDetail ? AUTHOR_MIN_COLUMN_WIDTH
+      : gridWidth < 580 ? MOBILE_MIN_COLUMN_WIDTH : FEED_MIN_COLUMN_WIDTH;
     columns = Math.max(1, Math.floor((gridWidth + COLUMN_GAP) / (minCardWidth + COLUMN_GAP)));
     cardWidth = (gridWidth - (columns - 1) * COLUMN_GAP) / columns;
-    if (!cardHeight) cardHeight = Math.round(cardWidth * (authorDetail ? 14 / 9 : 9 / 16)) + (authorDetail ? 56 : 62);
+    // Keep the 3:4 cover + two title lines + byline in sync with home.css.
+    const scale = authorDetail ? 1 : 64;
+    if (!cardHeight) cardHeight = Math.round(cardWidth * (authorDetail ? 14 / 9 : 4 / 3) * scale) / scale
+      + (authorDetail ? 56 : 70);
     rowHeight = cardHeight + ROW_GAP;
   }
 
@@ -99,6 +104,10 @@ export function createShortVideoListWindow(dependencies) {
     const totalRows = Math.ceil(itemCount / columns) || 1;
     const rawStartRow = Math.max(0, Math.floor((viewportTop - gridTop) / rowHeight));
     const rawEndRow = Math.min(totalRows, Math.ceil((viewportBottom - gridTop) / rowHeight));
+    if (!isAuthorDetailPage()) {
+      const spareRows = Math.floor(60 / columns) - Math.ceil((viewportBottom - viewportTop) / rowHeight) - 1;
+      bufferRows = Math.min(bufferRows, Math.max(1, Math.floor(spareRows / 2)));
+    }
     const startRow = Math.max(0, rawStartRow - bufferRows);
     const endRow = Math.min(totalRows, rawEndRow + bufferRows);
     return {
@@ -246,7 +255,8 @@ export function createShortVideoListWindow(dependencies) {
     const data = state.shortVideo?.data;
     if (data?.hasMore && !state.shortVideo.loading && !state.shortVideo.loadingMore) {
       const itemCount = coveredFeedVideos(data).length;
-      if (end >= itemCount - columns * APPEND_LOOKAHEAD_ROWS) {
+      const lookahead = isAuthorDetailPage() ? columns * APPEND_LOOKAHEAD_ROWS : Math.min(columns * 6, 24);
+      if (end >= itemCount - lookahead) {
         loadVideos({ append: true, keepCurrent: true }).catch(showError);
       }
     }

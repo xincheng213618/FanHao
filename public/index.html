@@ -97,7 +97,7 @@
         };
         document.addEventListener("DOMContentLoaded", renderStartupNotice, { once: true });
         const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(window.location.pathname);
-        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-df619ef1d013";
+        const shortVideoModuleUrl = "/short-video-app.min.js?v=bundle-13445f41568c";
         const preloadEntryModule = (href) => {
           const modulePreload = document.createElement("link");
           modulePreload.rel = "modulepreload";
@@ -116,7 +116,8 @@
           "/modules/short-videos/styles/viewer.css?v=20261202-player-rail-01",
           "/modules/short-videos/styles/gallery-navigation.css?v=20261118-gallery-idle-controls-02",
           "/modules/short-videos/styles/panels.css?v=20261202-player-rail-01",
-          "/modules/short-videos/styles/responsive.css?v=20261202-author-layout-01"
+          "/modules/short-videos/styles/responsive.css?v=20261202-author-layout-01",
+          "/modules/short-videos/styles/home.css?v=20261212-feed-02"
         ];
         const shortVideoViewerStyleUrls = [
           "/modules/short-videos/styles/viewer.css?v=20261202-player-rail-01",
@@ -207,8 +208,8 @@
           preloadEntryModule("/standalone-app.js?v=20261120-photo-resume-01");
         } else if (!shortVideoEntry) {
           // The shell imports the core dynamically, so preload both module URLs.
-          preloadEntryModule("/fanhao-app.js?v=20261210-quick-filters");
-          preloadEntryModule("/app.js?v=20261210-quick-filters");
+          preloadEntryModule("/fanhao-app.js?v=20261218-jasna");
+          preloadEntryModule("/app.js?v=20261218-jasna");
         }
       })();
     </script>
@@ -274,6 +275,7 @@
             <h3 id="fanhaoManagementLabel">管理</h3>
             <a class="view-tab fanhao-side-link" href="/disk-usage">存储空间</a>
             <a class="view-tab fanhao-side-link" href="/fanhao/duplicates">重复文件比对</a>
+            <a class="view-tab fanhao-side-link" href="/fanhao/frame-order">MP4 帧序检查</a>
             <a class="view-tab fanhao-side-link" href="/fanhao/file-workflows/intake">视频洗版</a>
             <a class="view-tab fanhao-side-link" href="/fanhao/file-workflows/intake?mode=subtitle" target="_blank" rel="noopener">字幕工作台</a>
           </div>
@@ -338,7 +340,7 @@
       const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(pathname);
       const standaloneEntry = /^\/(?:gallery|photo|photos|photo-sets|manga|media|video|videos|movie|movies|tv|novel|novels|music|musics|songs)(?:\/|$)/.test(pathname) || /^\/western\/.+/.test(pathname);
       if (shortVideoEntry) {
-        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-df619ef1d013");
+        const shortVideoModulePromise = import("/short-video-app.min.js?v=bundle-13445f41568c");
         shortVideoModulePromise.catch(() => window.__fanhaoReportStartupFailure?.());
         await window.__fanhaoStylesReady;
         try {
@@ -360,7 +362,7 @@
       } else {
         await window.__fanhaoStylesReady;
         try {
-          await import("/fanhao-app.js?v=20261210-quick-filters");
+          await import("/fanhao-app.js?v=20261218-jasna");
         } catch {
           window.__fanhaoReportStartupFailure?.();
         } finally {

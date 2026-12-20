@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <meta name="color-scheme" content="dark">
+  <title>下载管理 · 短视频</title>
+  <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/modules/short-videos/manage/manage.css">
+  <script type="module" src="/modules/short-videos/manage/manage.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="/short-videos"><span data-icon="play"></span>短视频</a>
+      <nav aria-label="短视频管理">
+        <a href="/short-videos/manage/downloads" aria-current="page">下载管理</a>
+        <a href="/short-videos/stats/likes">数据统计</a>
+        <a href="/short-videos/transcoding">转码管理</a>
+      </nav>
+      <a class="return" href="/short-videos"><span data-icon="chevronLeft"></span>返回观看</a>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="heading">
+      <h1>下载管理</h1>
+      <span id="freshness"></span>
+      <button id="refresh" type="button"><span data-icon="repeat"></span>刷新</button>
+      <button id="add" type="button" class="primary" disabled><span data-icon="download"></span>添加下载</button>
+    </div>
+    <p id="message" role="status" hidden></p>
+    <section id="restricted" hidden role="alert"><h2>暂时无法打开下载管理</h2><p></p></section>
+    <div id="workspace" hidden>
+      <div class="metrics" role="group" aria-label="按下载状态筛选">
+        <button type="button" data-status="" aria-pressed="true"><span>全部链接</span><strong>—</strong></button>
+        <button type="button" data-status="pending" aria-pressed="false"><span>待下载</span><strong>—</strong></button>
+        <button type="button" data-status="downloading" aria-pressed="false"><span>下载中</span><strong>—</strong></button>
+        <button type="button" data-status="downloaded" aria-pressed="false"><span>已下载</span><strong>—</strong></button>
+        <button type="button" data-status="failed" aria-pressed="false"><span>下载失败</span><strong>—</strong></button>
+      </div>
+      <button id="services-toggle" type="button" aria-expanded="false" aria-controls="services">
+        下载与同步 <span id="services-summary">读取中</span><span data-icon="chevronDown"></span>
+      </button>
+      <div class="columns">
+        <section class="panel records" aria-labelledby="records-title">
+          <div class="panel-heading">
+            <h2 id="records-title">下载记录</h2>
+            <form id="search" role="search">
+              <input id="query" type="search" maxlength="100" aria-label="搜索下载记录" placeholder="搜索作品、作者或作品 ID" autocomplete="off">
+              <button type="submit" aria-label="搜索"><span data-icon="search"></span></button>
+            </form>
+          </div>
+          <p class="context" id="filter-summary" role="status"></p>
+          <div id="results" aria-busy="true">
+            <table aria-labelledby="records-title" hidden>
+              <thead><tr><th>作品 / 作者</th><th>下载状态</th><th>本地库</th><th>操作</th></tr></thead>
+              <tbody id="rows"></tbody>
+            </table>
+            <div class="empty" id="empty" role="status">正在读取下载记录…</div>
+          </div>
+          <div class="pager">
+            <span id="page" aria-live="polite"></span>
+            <button id="prev" type="button" disabled>上一页</button>
+            <button id="next" type="button" disabled>下一页</button>
+          </div>
+        </section>
+        <aside id="services" aria-label="服务状态">
+          <section class="panel">
+            <div class="panel-heading"><h2>下载器</h2><span id="online" class="badge">连接中</span></div>
+            <dl>
+              <div><dt>主页采集</dt><dd id="collect">—</dd></div>
+              <div><dt>自动下载</dt><dd id="download">—</dd></div>
+              <div><dt>实时速度</dt><dd id="speed">—</dd></div>
+            </dl>
+            <p class="notice" id="manager-note" hidden></p>
+            <div class="tools" id="external" hidden>
+              <a data-manager="home">采集管理</a>
+              <a data-manager="profiles">作者主页</a>
+              <a data-manager="activity">任务日志</a>
+              <a data-manager="settings">登录与设置</a>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><h2>本地入库</h2><span id="sync-state" class="badge">读取中</span></div>
+            <dl>
+              <div><dt>自动同步</dt><dd id="interval">—</dd></div>
+              <div><dt>上次同步</dt><dd id="last">—</dd></div>
+            </dl>
+            <p class="context" id="sync-note">下载完成后，同步到本地库即可播放。</p>
+            <button id="sync" type="button" disabled><span data-icon="repeat"></span>立即同步</button>
+          </section>
+        </aside>
+      </div>
+    </div>
+  </main>
+  <dialog id="intake" aria-labelledby="intake-title">
+    <form id="add-form">
+      <div class="panel-heading">
+        <h2 id="intake-title">添加抖音下载</h2>
+        <button type="button" id="dismiss" aria-label="关闭"><span data-icon="close"></span></button>
+      </div>
+      <label for="share">作品链接、分享文字或作者主页</label>
+      <textarea id="share" rows="4" maxlength="4096" spellcheck="false" placeholder="粘贴一条抖音链接或作品 ID" required></textarea>
+      <p class="context" id="hint">先检查本地库和下载队列，确认后再添加。</p>
+      <div id="preview" role="status" hidden></div>
+      <div class="actions">
+        <button type="button" id="cancel">取消</button>
+        <button type="submit" class="primary" id="confirm">检查链接</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

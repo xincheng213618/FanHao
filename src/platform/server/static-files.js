@@ -78,7 +78,9 @@ const APP_PAGE_PREFIXES = [
 const STANDALONE_PAGE_FILES = new Map([
   ["/fanhao/ltx", "/modules/fanhao/ltx/index.html"],
   ["/fanhao/duplicates", "/modules/fanhao/duplicates/index.html"],
+  ["/fanhao/frame-order", "/modules/fanhao/frame-order/index.html"],
   ["/fanhao/file-workflows/intake", "/modules/fanhao/file-workflows/intake.html"],
+  ["/short-videos/manage/downloads", "/modules/short-videos/manage/index.html"],
   ["/photo/analysis", "/modules/photos/analysis/index.html"],
   ["/photo/catalog", "/modules/photos/catalog/index.html"],
   ["/photo/set/catalog", "/modules/photos/catalog/index.html"],

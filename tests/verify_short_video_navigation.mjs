@@ -77,6 +77,7 @@ function fixture() {
     wheelLocked: false, wheelDeltaY: 0, wheelIgnoreUntil: 0, wheelResetTimer: 0, queuedAdjacentDirection: 0,
     shortVideoWheelController: null, cancelShortVideoAutoNext() {}, flushShortVideoAutoNext() {}, cancelShortVideoPanelLoading() {},
     syncShortVideoNativePlaybackModes() {},
+    rememberFeedEntry() {},
     SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS: 1200,
     window: { clearTimeout() {}, setTimeout: () => 1, requestAnimationFrame: (callback) => callback() },
     document: { createElement: () => ({ children: [], append(...children) { this.children.push(...children); } }) },

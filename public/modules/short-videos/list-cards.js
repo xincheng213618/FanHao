@@ -278,7 +278,11 @@ export function createShortVideoListCards(dependencies) {
       }
       const date = document.createElement("span");
       date.className = "short-video-card-date";
-      date.textContent = formatDate(video.publishedAt) || "日期未知";
+      const view = state.shortVideo;
+      const watched = view.mode === "feed" && view.sort === "watched" && video.watch?.lastWatchedAt;
+      const liked = view.mode === "feed" && view.source === "liked" && video.likedAt;
+      date.textContent = formatDate(watched || liked || video.publishedAt) || "日期未知";
+      date.title = `${watched ? "上次观看" : liked ? "喜欢时间" : "发布时间"} · ${date.textContent}`;
       subline.append(date);
       card.append(subline);
     }

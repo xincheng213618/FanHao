@@ -379,7 +379,7 @@ async function verifyLifecycleSourceOwner(controllerFactory = createShortVideoFi
 }
 await verifyLifecycleSourceOwner();
 
-const withoutFrameResume = lifecycleSource.replace(/^.*shortVideoResumeFirstFrame.*\n/m, "");
+const withoutFrameResume = lifecycleSource.replace(/^.*shortVideoResumeFirstFrame.*\r?\n/m, "");
 assert.notEqual(withoutFrameResume, lifecycleSource, "the negative control must remove actual pageshow frame wiring");
 await assert.rejects(verifyLifecycleFrameReturn(withoutFrameResume), /pageshow must resume the same playing source/);
 const controllerSource = fs.readFileSync(new URL("../public/modules/short-videos/first-frame-controller.js", import.meta.url), "utf8");

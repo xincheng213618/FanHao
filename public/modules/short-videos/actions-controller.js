@@ -311,7 +311,11 @@ export function createShortVideoActionsController(dependencies) {
       }), onChange: () => syncShortVideoAuthorFollow(video)
     });
     if (!result.superseded && button.isConnected !== false && button.dataset.authorFollowKey === result.key) {
-      showToast(result.ok ? (result.active ? `已关注 ${author?.name || "作者"}` : `已取关 ${author?.name || "作者"}`) : "关注状态保存失败");
+      if (!result.ok) return showToast("关注状态保存失败");
+      const status = result.managerSync?.status;
+      const suffix = status === "pending" ? "，等待同步到下载器"
+        : ["not_configured", "unmatched"].includes(status) ? "，仅保存在本地" : "";
+      showToast(`${result.active ? "已关注" : "已取关"} ${author?.name || "作者"}${suffix}`);
     }
   }
 

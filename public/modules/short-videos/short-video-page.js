@@ -12,7 +12,9 @@ import { createShortVideoInteractionState } from "./interaction-state.js?v=20261
 import { createShortVideoFilterControls } from "./filter-controls.js?v=20260810-author-account-status-01";
 import { createIcon, railButton, setIconButton } from "./icons.js?v=20260824-local-file-actions-01";
 import { createShortVideoLocalActions } from "./local-actions.js?v=20260824-local-file-actions-01";
-import { createShortVideoListWindow } from "./list-window.js?v=20261118-feed-position-02";
+import { createShortVideoListWindow } from "./list-window.js?v=20261212-feed-portrait";
+import { createFeedHome } from "./feed-home.js";
+import { rememberFeedEntry } from "./feed-entry.js";
 import { createShortVideoGalleryCheckpointStore } from "./gallery-checkpoint-store.js?v=20261119-gallery-checkpoint-02";
 import { captureWebAccount } from "../../platform/accounts/session-context.js";
 import { createShortVideoMediaCache } from "./media-cache.js?v=20261027-detail-lifecycle-01";
@@ -108,6 +110,9 @@ export function createShortVideoPage(deps) {
   let shortVideoHomePresentation = null;
   let shortVideoAuthorProfileRequestId = 0;
   let shortVideoFeedPosition = null;
+  // Presentation-only freshness must not travel with saved author windows
+  // or be advanced by an append that leaves the first page untouched.
+  let acceptedFeedRead = null;
   const playbackRenditionPolicy = createShortVideoPlaybackRenditionPolicy({ api });
   const shortVideoInteractionState = createShortVideoInteractionState();
   const deleteRecoveryController = createShortVideoDeleteRecoveryController({ api });
@@ -694,7 +699,7 @@ export function createShortVideoPage(deps) {
   }
 
   function captureShortVideoListOwner(requestId, append = false, authorIndex = false) {
-    return { requestId, scope: shortVideoListScope(), append, authorIndex,
+    return { requestId, scope: shortVideoListScope(), append, authorIndex, readAt: Date.now(),
       cursor: String(state.shortVideo.data?.nextCursor || ""),
       ids: append && !authorIndex ? (state.shortVideo.data?.videos || []).map(video => String(video.id)) : null };
   }
@@ -913,7 +918,7 @@ export function createShortVideoPage(deps) {
     params.set("users", "0");
     // Quality-filtered pages are cheap indexed reads and must not mix a cached
     // pre-probe page with newly measured append pages.
-    if (state.shortVideo.quality !== "all") params.set("refresh", "1");
+    if (options.refresh || state.shortVideo.quality !== "all") params.set("refresh", "1");
     const requestedAuthorPage = String(state.shortVideo.authorPage || "").trim();
     const currentRequest = () => ownsShortVideoListOwner(owner)
       && isCurrentShortVideoLoadRequest(requestId, shortVideoListRequestId, requestedAuthorPage, state.shortVideo.authorPage, isShortVideoAuthorDetailPage());
@@ -1005,6 +1010,7 @@ export function createShortVideoPage(deps) {
     state.shortVideo.quality = normalizeShortVideoQuality(data.quality || state.shortVideo.quality);
     state.shortVideo.deleted = normalizeShortVideoDeleted(data.deleted || state.shortVideo.deleted);
     if (state.shortVideo.quality !== "all") state.shortVideo.media = "video";
+    if (!append && !requestedAuthorPage) acceptedFeedRead = { scope: shortVideoListScope(), at: owner.readAt };
     if (Array.isArray(data.authors) && data.authors.length) state.shortVideo.authors = data.authors;
     state.shortVideo.summary = data.summary || state.shortVideo.summary;
     state.shortVideo.loading = false;
@@ -1422,7 +1428,9 @@ export function createShortVideoPage(deps) {
     const trigger = options.trigger;
     if (!isCurrentShortVideoHomeControl(trigger, shortVideoHomeScope())
       || state.shortVideo.loading || !state.shortVideo.data) return openVideo(videoId, options);
-    const grid = trigger.closest(".short-video-virtual-grid");
+    const launch = trigger.dataset.feedEntry;
+    const grid = launch ? shortVideoHomePresentation.content.querySelector(".short-video-grid")
+      : trigger.closest(".short-video-virtual-grid");
     if (!grid) return openVideo(videoId, options);
     const position = {
       key: `${Date.now()}:${Math.random()}`,
@@ -1431,7 +1439,8 @@ export function createShortVideoPage(deps) {
       videoId: String(videoId),
       scrollY: window.scrollY,
       gridWidth: grid.clientWidth,
-      cardTop: trigger.closest(".short-video-card").getBoundingClientRect().top,
+      launch,
+      cardTop: launch ? 0 : trigger.closest(".short-video-card").getBoundingClientRect().top,
       restoreFocus: document.activeElement === trigger
     };
     const history = window.history;
@@ -1466,7 +1475,12 @@ export function createShortVideoPage(deps) {
     const home = shortVideoHomePresentation;
     window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
       if (ownsRoute() && home === shortVideoHomePresentation && isMountedShortVideoHomeControl(home?.content)) {
-        restoreShortVideoListPosition(position);
+        if (position.launch) {
+          window.scrollTo({ top: position.scrollY, left: 0, behavior: "instant" });
+          if (position.restoreFocus && document.activeElement === document.body) {
+            home.content.querySelector(`[data-feed-entry="${position.launch}"]`)?.focus({ preventScroll: true });
+          }
+        } else restoreShortVideoListPosition(position);
       }
     }));
     return true;
@@ -1561,6 +1575,7 @@ export function createShortVideoPage(deps) {
     cancelShortVideoBrowseGestures();
     if (refreshShortVideoHome(options)) return;
     releaseAuthorIndex();
+    shortVideoHomePresentation?.feed?.cancel();
     shortVideoHomePresentation = null;
     resetShortVideoWindow();
     clearPendingPlayerClick();
@@ -1606,7 +1621,7 @@ export function createShortVideoPage(deps) {
     if (shortVideoListCards) return Promise.resolve(shortVideoListCards);
     if (shortVideoListCardsPromise) return shortVideoListCardsPromise;
     markShortVideoPerformance("list-cards-module-start");
-    const moduleUrl = "/modules/short-videos/list-cards.js?v=20261112-feed-position-01";
+    const moduleUrl = "/modules/short-videos/list-cards.js?v=20261212-feed-dates";
     shortVideoListCardsPromise = import(moduleUrl).then((module) => {
       if (typeof module.createShortVideoListCards !== "function") {
         throw new Error("短视频列表模块加载失败");
@@ -1699,8 +1714,22 @@ export function createShortVideoPage(deps) {
     const view = { shell, content, sidebar, toolbar, workspace,
       scope: shortVideoHomeScope(), deleteMode: state.shortVideo.deleteMode,
       sidebarScope: shortVideoHomeSidebarScope(), controls: new Set([discovery, toolbar, workspace].filter(Boolean)) };
+    if (discovery) {
+      view.feed = createFeedHome(view, discovery, {
+        api, params: shortVideoFeedParams, open: openShortVideoFeedCard,
+        readAt: () => acceptedFeedRead?.scope === shortVideoListScope() ? acceptedFeedRead.at : 0,
+        refresh: () => {
+          window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+          loadVideos({ skipRoute: true, refresh: true }).catch(showError);
+        },
+        current: button => !shortVideoPageSuspended && !state.shortVideo.loading && !state.shortVideo.deleteMode
+          && isCurrentShortVideoHomeControl(button, view.scope)
+      });
+      view.feed.update(data, state.shortVideo.loading, view.deleteMode);
+    }
     shortVideoHomePresentation = view;
     els.workGrid.append(shell);
+    view.feed?.revealCurrent();
     syncShortVideoHomeSidebar(view);
     renderShortVideoHomeResults(view, data);
   }
@@ -1719,7 +1748,9 @@ export function createShortVideoPage(deps) {
     if (state.shortVideo.query && !isShortVideoAuthorDetailPage()) {
       content.append(renderAggregateSearchResults(data));
     }
-    if (state.shortVideo.status && !(data.videos || []).length) {
+    // The feed empty panel already explains a successful zero-result read.
+    // Keep separate status text for author detail and initial read errors.
+    if (state.shortVideo.status && !(data.videos || []).length && (workspace || !Array.isArray(data.videos) && !state.shortVideo.loading)) {
       const status = document.createElement("div");
       status.className = "short-video-status";
       status.textContent = state.shortVideo.status;
@@ -2076,13 +2107,15 @@ export function createShortVideoPage(deps) {
   function renderShortVideoEmpty(data = {}) {
     const empty = document.createElement("div");
     empty.className = "short-video-empty";
+    empty.setAttribute("role", "status");
     if (state.shortVideo.loading) {
       empty.classList.add("is-loading");
       empty.textContent = "正在读取短视频";
       return empty;
     }
     if ((data.videos || []).length) {
-      empty.textContent = "封面补齐前暂不显示这些短视频。";
+      empty.textContent = isShortVideoAuthorDetailPage()
+        ? "封面补齐前暂不显示这些短视频。" : "封面正在准备中，可用上方播放按钮直接观看。";
       return empty;
     }
     const query = String(state.shortVideo.query || "").trim();
@@ -2111,6 +2144,13 @@ export function createShortVideoPage(deps) {
     hint.textContent = query || topic || sound || media !== "all" || deleted !== "all"
       ? "试试更短的关键词，或者调整作品类型。"
       : "本地库暂时没有可展示的内容。";
+    if (data.total === 0 && state.shortVideo.source === "liked" && !isShortVideoAuthorDetailPage()
+      && !query && !topic && !sound && media === "all" && quality === "all" && deleted === "all") {
+      title.textContent = "我的喜欢里还没有作品";
+      hint.textContent = canManageWebLibrary()
+        ? "点上方「添加下载」，粘贴抖音作品链接。下载并同步后，作品会显示在这里。"
+        : "这里会显示已加入本地喜欢的作品。";
+    }
     const actions = document.createElement("div");
     actions.className = "short-video-empty-actions";
     if (query) {
@@ -2182,6 +2222,7 @@ export function createShortVideoPage(deps) {
         button.addEventListener("click", () => {
           if (!isMountedShortVideoHomeControl(button)) return;
           if (state.shortVideo.source === item[0] && !isShortVideoAuthorDetailPage()) return;
+          if (!isShortVideoAuthorDetailPage()) window.scrollTo({ top: 0, left: 0, behavior: "instant" });
           if (isShortVideoAuthorDetailPage()) state.shortVideo.authorIndexWindow = null;
           state.shortVideo.authorPage = "";
           state.shortVideo.source = item[0];
@@ -2238,7 +2279,12 @@ export function createShortVideoPage(deps) {
   function syncShortVideoHomeToolbar(toolbar, data = state.shortVideo.data || {}, loading = state.shortVideo.loading) {
     if (!toolbar) return;
     const activeSource = isShortVideoAuthorDetailPage() ? state.shortVideo.authorIndexSource : (state.shortVideo.source || "liked");
-    for (const button of toolbar.querySelectorAll(".short-video-source-tab")) {
+    const home = toolbar.closest(".short-video-home");
+    if (home && shortVideoHomePresentation?.shell === home) {
+      shortVideoHomePresentation.feed?.update(data, loading || failedVideoSearchScope === shortVideoListScope(),
+        state.shortVideo.deleteMode);
+    }
+    for (const button of (home || toolbar).querySelectorAll(".short-video-source-tab")) {
       const active = button.dataset.source === activeSource;
       button.classList.toggle("active", active);
       button.setAttribute("aria-pressed", String(active));
@@ -2300,28 +2346,31 @@ export function createShortVideoPage(deps) {
     if (isShortVideoAuthorDetailPage()) wrap.insertBefore(renderShortVideoDeletedControl(data), sort);
     const selection = shortVideoDeleteSelection();
     if (!state.shortVideo.deleteMode) {
-      const collect = document.createElement("button");
-      collect.type = "button";
-      collect.className = "short-video-delete-tool";
-      collect.append(createIcon("external"), document.createTextNode("采集管理"));
-      collect.addEventListener("click", () => {
-        const secUid = isShortVideoAuthorDetailPage()
-          ? String(state.shortVideo.authorPage || state.shortVideo.author || "").trim()
-          : "";
-        const managerUrl = secUid
-          ? `http://127.0.0.1:8765/?profile=${encodeURIComponent(secUid)}#profiles`
-          : "http://127.0.0.1:8765/#home";
-        window.open(managerUrl, "_blank", "noopener,noreferrer");
-      });
+      if (isShortVideoAuthorDetailPage()) {
+        const collect = document.createElement("button");
+        collect.type = "button";
+        collect.className = "short-video-delete-tool";
+        collect.append(createIcon("external"), document.createTextNode("采集管理"));
+        collect.addEventListener("click", () => {
+          const secUid = String(state.shortVideo.authorPage || state.shortVideo.author || "").trim();
+          const managerUrl = secUid && ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
+            ? `http://127.0.0.1:8765/?profile=${encodeURIComponent(secUid)}#profiles`
+            : "/short-videos/manage/downloads";
+          window.open(managerUrl, "_blank", "noopener,noreferrer");
+        });
+        wrap.append(collect);
+      }
       const start = document.createElement("button");
       start.type = "button";
       start.className = "short-video-delete-tool";
+      start.title = "选择删除";
+      start.setAttribute("aria-label", "选择删除");
       start.append(createIcon("trash"), document.createTextNode("选择删除"));
       start.addEventListener("click", () => {
         state.shortVideo.deleteMode = true;
         refreshShortVideoDeleteSelectionUi();
       });
-      wrap.append(collect, start);
+      wrap.append(start);
       return wrap;
     }
     const loadedIds = shortVideosWithCovers(data.videos || []).map((video) => String(video.id || "")).filter(Boolean);
@@ -2441,6 +2490,7 @@ export function createShortVideoPage(deps) {
       actions.replaceWith(renderDeleteSelectionActions(state.shortVideo.data || {}));
       if (owned) {
         shortVideoHomePresentation.deleteMode = state.shortVideo.deleteMode;
+        shortVideoHomePresentation.feed?.update(state.shortVideo.data, state.shortVideo.loading, state.shortVideo.deleteMode);
       }
     }
     shortVideoListCards?.syncRenderedSelection?.(els.workGrid);
@@ -4985,6 +5035,7 @@ export function createShortVideoPage(deps) {
     shortVideoNavigationState?.controller?.abort();
     if (String(state.shortVideo?.current?.id || "") === String(video?.id || "")) {
       state.shortVideo.current = shortVideoInteractionState.mergeVideo(state.shortVideo.current);
+      rememberFeedEntry(state.shortVideo, shortVideoFeedParams(), String(video?.id || ""));
     }
     syncShortVideoNativePlaybackModes();
     cancelShortVideoPanelLoading();
