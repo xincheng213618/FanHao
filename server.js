@@ -312,6 +312,7 @@ let library = emptyLibrary();
 let lastScanError = null;
 let localLibraryIndexService = null;
 let libraryPeopleCacheVersion = 0;
+let jasnaRevision = 0;
 let archiveImageService = null;
 const userState = userStateService.state;
 const favoriteStateService = createFavoriteStateService({
@@ -646,6 +647,7 @@ const peopleScopeService = createPeopleScopeService({
 const personListService = createPersonListService({
   actorProfileRow,
   actorMovieService,
+  localWorkLinksForPeople: coreLibraryService.localWorkLinksForPeople,
   createCatalogueRowReader: actorProfileService.createCatalogueRowReader,
   getStamp: libraryPeopleStamp,
   getLibrary: () => library,
@@ -879,6 +881,8 @@ const adminMaintenanceTaskService = createAdminMaintenanceTaskService({
   coreDbPath: CORE_DB_PATH,
   coreImageDbPath: CORE_IMAGE_DB_PATH,
   personOrganizationService: {
+    pending: (...args) => personOrganizationService.pending(...args),
+    assertScanIdle: (...args) => personOrganizationService.assertScanIdle(...args),
     preview: (...args) => personOrganizationService.preview(...args),
     read: (...args) => personOrganizationService.read(...args),
     planPath: (...args) => personOrganizationService.planPath(...args)
@@ -1130,7 +1134,8 @@ const moduleRegistry = await discoverFanHaoModules({
         ltxCatalog: {
           snapshotPath: path.join(DATA_DIR, "ltx-catalog.json"),
           getDb: () => hasCoreDb() ? getCoreDb() : null,
-          getLibraryStamp: () => hasCoreDb() ? `${library.scannedAt || ""}:${compositeTableStamp(tableDataStamp, [
+          getLibraryWork: (id) => library.worksById.get(String(id)),
+          getLibraryStamp: () => hasCoreDb() ? `${library.scannedAt || ""}:${jasnaRevision}:${compositeTableStamp(tableDataStamp, [
             "works", "local_works", "work_info", "work_people", "people", "person_aliases", "person_redirects"
           ])}` : "",
           hasLibraryWork: (id) => library.worksById.has(id),
@@ -1155,6 +1160,9 @@ const moduleRegistry = await discoverFanHaoModules({
             } catch { return ""; }
           }
         },
+        frameOrder: { dbFile: path.join(DATA_DIR, "mp4-frame-order.sqlite"), roots: LIBRARY_ROOTS,
+          corePath: CORE_DB_PATH, getCoreDb: () => hasCoreDb() ? getCoreDb() : null, onIndexChanged: refreshLibrary,
+          ffprobePath: FFPROBE_PATH, ffmpegPath: FFMPEG_PATH, requireLocalAdmin, readJsonBody, sendJson },
         duplicates: { dbPath: CORE_DB_PATH, roots: [...LIBRARY_ROOTS, ...WESTERN_LIBRARY_ROOTS],
           resolveWork: resolveLibraryWorkByPublicId, resolveVideo: resolveVideoFileByPublicId,
           getCoreDb, onIndexChanged: refreshLibrary,
@@ -1163,6 +1171,7 @@ const moduleRegistry = await discoverFanHaoModules({
           resolveWork: resolveLibraryWorkByPublicId, resolveVideo: resolveSubtitleVideoFile,
           requireLocalAdmin, readJsonBody, sendJson },
         localLtx: {
+          getLibrary: () => library, videoProbeService, onMetadataChanged: () => { jasnaRevision++; },
           getDb: () => hasCoreDb() ? getCoreDb() : null,
           roots: LIBRARY_ROOTS, videoExtensions: VIDEO_EXTS, ffprobePath: FFPROBE_PATH,
           relativeFromRoot, onIndexChanged: refreshLibrary
@@ -1170,7 +1179,7 @@ const moduleRegistry = await discoverFanHaoModules({
         workflows: {
           requireLocalAdmin, requestAccess: (req) => requestAccess(req), readJsonBody, sendJson,
           intake: {
-            getDb: getCoreDb, sourceRoots: SERVER_CONFIG.MEDIA_INTAKE_ROOTS, libraryRoots: LIBRARY_ROOTS,
+            getDb: getCoreDb, dbPath: CORE_DB_PATH, sourceRoots: SERVER_CONFIG.MEDIA_INTAKE_ROOTS, libraryRoots: LIBRARY_ROOTS,
             isWesternPath: peopleScopeService.sourcePathInWesternRoots,
             resolveWork: resolveLibraryWorkByPublicId,
             subtitleBackupRoot: path.join(DATA_DIR, "subtitle-backups"),
@@ -1832,6 +1841,7 @@ function publicWorkCover(row) {
 function invalidateTableStamp(...tables) {
   const dependencies = cacheDependencyTables(...tables);
   coreDbService.invalidateTableStamp(...dependencies);
+  workInfoService.invalidateDetailRows(dependencies);
   if (!tables.length || dependencies.some((table) => ["people", "work_people", "works", "images", "person_external_refs", "person_aliases", "work_external_refs"].includes(table))) {
     libraryPeopleCacheVersion += 1;
   }
@@ -1878,7 +1888,7 @@ function searchSourceStamp() {
 }
 
 function workQueryStamp() {
-  return `${searchSourceStamp()}:${workCoverStamp()}:${userStateService.manualCoverRevision()}`;
+  return `${searchSourceStamp()}:${workCoverStamp()}:${userStateService.manualCoverRevision()}:${jasnaRevision}`;
 }
 function clearSearchSourceCaches() {
   rankingService.invalidateSearch();

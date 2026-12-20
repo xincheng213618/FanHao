@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { discoverFanHaoModules } from "../src/fanhao/module-registry.js";
 import { createFanhaoProcessAdapter } from "../src/modules/fanhao/server/admin/product-processes.js";
+import { markLibraryRefresh } from "../src/modules/fanhao/server/library/refresh-receipts.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -44,7 +45,7 @@ try {
     const data = path.join(root, "state"), media = path.join(root, "media");
     fs.mkdirSync(data); fs.mkdirSync(media);
     if (product !== "short-videos") {
-      createCoreFixture(path.join(data, "fanhao-core-v2.sqlite"));
+      createCoreFixture(path.join(data, "fanhao-core-v2.sqlite"), product === "fanhao" ? media : null);
       fs.writeFileSync(path.join(data, "ltx-catalog.json"), JSON.stringify({ schema_version: 1, items: [] }));
     }
     const env = { ...process.env, FANHAO_PRODUCT: product, FANHAO_LOAD_ENV: "0", FANHAO_DATA_DIR: data, FANHAO_DISABLE_NVENC: "1",
@@ -198,6 +199,8 @@ try {
         const response = await fetch(`${base}${route}`);
         assert.equal(response.status, 200, `${route}: ${await response.text()}\n${output}`);
       }
+      await verifyActorWorkDetails(base, adminHeaders, env.FANHAO_CORE_DB);
+      await verifyLibraryRefresh(base, adminHeaders, userHeaders, env.FANHAO_CORE_DB, media, child);
       assert(!fs.existsSync(path.join(data, "short-videos.sqlite")));
       assert(!fs.existsSync(path.join(data, "image-gallery.sqlite")));
     } else if (product === "short-videos") {
@@ -239,8 +242,190 @@ async function verifyShortVideoBrowser(base) {
   } finally { await browser.close(); }
 }
 
-function createCoreFixture(file) {
+async function verifyActorWorkDetails(base, adminHeaders, file) {
+  const headers = { ...adminHeaders, "Content-Type": "application/json", Origin: base };
+  const request = async (route, method = "GET", data, expected = 200) => {
+    const response = await fetch(base + route, { headers, method, body: JSON.stringify(data) });
+    const payload = await response.json();
+    assert.equal(response.status, expected, `${method} ${route}: ${JSON.stringify(payload)}`);
+    return payload;
+  };
+  const actorUrl = (key) => `https://javdb.com/actors/${key}`;
   const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    const checkDetails = async (key) => {
+      const url = db.prepare("SELECT url FROM person_external_refs WHERE person_id = 1 AND provider = 'javdb-actor'").get().url;
+      assert.equal(url, actorUrl(key));
+      const { work } = await request("/api/works/1");
+      assert.equal(work.infoSummary.actorLinks[0].url, url, "work summary must follow committed actor links");
+      assert.equal(work.infoMetadata.actorLinks[0].url, url, "work metadata must follow committed actor links");
+    };
+    await checkDetails("AAA");
+    await request("/api/actor-profiles/1", "PUT", { javdbUrl: actorUrl("BBB") });
+    await checkDetails("BBB");
+
+    // Fail after deleting the old mapping, then retry through the outbox route
+    // without a second PUT. Only its completion callback can publish this edit.
+    db.exec(`CREATE TRIGGER block_actor_edit BEFORE INSERT ON person_external_refs
+      WHEN NEW.external_key = 'CCC' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`);
+    const { operation } = await request("/api/actor-profiles/1", "PUT", { javdbUrl: actorUrl("CCC") }, 409);
+    assert.equal(operation.status, "blocked");
+    await checkDetails("BBB");
+    db.exec("DROP TRIGGER block_actor_edit");
+    const retry = await request(`/api/actor-profile-operations/${operation.id}/retry`, "POST", {});
+    assert.equal(retry.operation.status, "completed");
+    await checkDetails("CCC");
+  } finally {
+    db.close();
+  }
+}
+
+async function verifyLibraryRefresh(base, adminHeaders, userHeaders, file, media, child) {
+  const request = async (route, data, status = 200, auth = adminHeaders) => {
+    const response = await fetch(base + route, {
+      method: data ? "POST" : "GET", body: JSON.stringify(data),
+      headers: { ...auth, "Content-Type": "application/json", Origin: base }
+    });
+    const result = await response.json();
+    assert.equal(response.status, status, `${route}: ${JSON.stringify(result)}`);
+    return result;
+  };
+  const title = async () => (await request("/api/works/1")).work.title;
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    assert.equal(await title(), "Sample");
+    const frame = "/api/fanhao/frame-order", duplicate = "/api/fanhao/duplicates";
+    const bench = "/api/fanhao/file-workflows/intake";
+    const id = "d791866b-0d4b-414c-87dd-688596657856";
+    const intake = "/api/fanhao/file-workflows/intake/jobs/" + id;
+    const stamp = new Date().toISOString();
+    const plan = { action: "replace", code: "ABC-001", cleaned: true, files: [],
+      source: path.join(media, "removed.mp4"), folder: path.join(media, "Actor", "Sample") };
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare("UPDATE works SET title=? WHERE id=1").run("After frame");
+    markLibraryRefresh(db, "frame-order", 1);
+    markLibraryRefresh(db, "frame-order", 2);
+    markLibraryRefresh(db, "duplicates", "cleared");
+    markLibraryRefresh(db, "intake-subtitles", "subtitle");
+    db.prepare(`INSERT INTO media_intake_jobs(id,state,plan_json,result_json,created_at,updated_at)
+      VALUES(?,'committed',?,?,?,?)`).run(id, JSON.stringify(plan), JSON.stringify({ workId: 1, localId: 1 }), stamp, stamp);
+    db.exec("COMMIT");
+
+    for (const url of [frame, duplicate, intake]) {
+      assert.equal((await request(url)).libraryRefresh.state, "pending", url);
+      await request(url + "/refresh", url === intake ? {} : { revision: 1 }, 403, userHeaders);
+    }
+    const retry = async (scope, revision) => (await request(scope + "/refresh", { revision })).libraryRefresh;
+    const stale = await retry(frame, 1);
+    assert.equal(stale.revision, 2);
+    assert.equal(stale.pending, true);
+    assert.equal(await title(), "Sample");
+
+    // Break a required loader column in the temporary product DB only.
+    db.exec("ALTER TABLE local_files RENAME COLUMN sort_order TO unavailable_order");
+    assert.equal((await retry(frame, 2)).state, "pending");
+    db.exec("ALTER TABLE local_files RENAME COLUMN unavailable_order TO sort_order");
+    assert.equal((await retry(frame, 2)).state, "current");
+    assert.equal(await title(), "After frame");
+    assert.equal((await request(duplicate)).libraryRefresh.pending, true);
+    db.exec("UPDATE works SET title='After cleanup' WHERE id=1");
+    assert.equal((await retry(frame, 2)).state, "current");
+    assert.equal(await title(), "After frame", "confirmed receipt must skip the reload");
+    assert.equal((await retry(duplicate, 1)).state, "current");
+    assert.equal(await title(), "After cleanup");
+
+    db.exec("UPDATE works SET title='After intake' WHERE id=1");
+    await request(intake + "/refresh", {}, 202);
+    const job = await request(intake);
+    assert.equal(job.libraryRefresh.state, "current");
+    assert.equal(job.state, "completed");
+    assert.equal(await title(), "After intake");
+    assert.equal(fs.existsSync(plan.source), false);
+    assert.equal(db.prepare("SELECT count(*) n FROM local_works").get().n, 1);
+
+    assert.equal((await request(bench + "/config")).subtitleLibraryRefresh.pending, true);
+    const subtitle = bench + "/subtitle-refresh";
+    await request(subtitle, { revision: 1 }, 403, userHeaders);
+    db.exec("UPDATE works SET title='After subtitle' WHERE id=1");
+    assert.equal((await request(subtitle, { revision: 1 })).libraryRefresh.state, "current");
+    assert.equal(await title(), "After subtitle");
+    assert.equal((await request(bench + "/config")).subtitleLibraryRefresh.pending, false);
+    if (process.argv.includes("--profile-refresh")) {
+      await profileRefresh({ child, db, media, request, title, retry: revision => retry(frame, revision) });
+    }
+  } finally { db.close(); }
+}
+
+// Opt-in observations only. Host load affects the timing, not the assertions.
+async function profileRefresh({ child, db, media, request, title, retry }) {
+  const sampleDelay = async event => {
+    const sample = once(child, "message", { signal: AbortSignal.timeout(10000) });
+    child.send(event);
+    return (await sample)[0];
+  };
+  const work = db.prepare("INSERT INTO works(id,code,code_search,title,status) VALUES(?,?,?,?,'ok')");
+  const local = db.prepare("INSERT INTO local_works(id,work_id,local_path) VALUES(?,?,?)");
+  const actor = db.prepare("INSERT INTO work_people(work_id,person_id,role) VALUES(?,1,'actor')");
+  const video = db.prepare(`INSERT INTO local_files(work_id,local_work_id,file_id,file_type,file_path,name,size,playable)
+    VALUES(?,?,?,'video',?,'fixture.mp4',100,1)`);
+  const rename = db.prepare("UPDATE works SET title=? WHERE id=1");
+  const revision = db.prepare("SELECT revision FROM library_refresh_receipts WHERE scope='frame-order'");
+  let count = 1;
+  for (const { size, control = false } of [{ size: 100 }, { size: 2000 }, { size: 5000 }, { size: 5000, control: true }]) {
+    // The last sample uses only the disposable product fixture and leaves
+    // the application code identical. Isolate the two work_id indexes.
+    if (control) {
+      assert.equal(path.resolve(db.location()), path.join(temporary.tempDir, "fanhao", "state", "fanhao-core-v2.sqlite"));
+      db.exec("DROP INDEX main.idx_local_works_work_id; DROP INDEX main.idx_work_people_work_id");
+    }
+    db.exec("BEGIN IMMEDIATE");
+    while (count < size) {
+      const id = ++count, dir = path.join(media, "Actor", "Sample-" + id);
+      work.run(id, "TMP-" + id, "tmp" + id, "Sample " + id);
+      local.run(id, id, dir);
+      actor.run(id);
+      video.run(id, id, "fixture-" + id, path.join(dir, "fixture.mp4"));
+    }
+    db.exec("COMMIT");
+    const samples = [];
+    for (let pass = 0; pass <= 5; pass++) {
+      const name = "Revision " + size + "-" + pass;
+      db.exec("BEGIN IMMEDIATE");
+      rename.run(name);
+      markLibraryRefresh(db, "frame-order", pass);
+      db.exec("COMMIT");
+      const version = revision.get().revision;
+      assert((await sampleDelay("begin-refresh-sample")).ready);
+      const start = performance.now();
+      assert.equal((await retry(version)).state, "current");
+      const reloadMs = performance.now() - start;
+      assert.equal(await title(), name);
+      const visibleMs = performance.now() - start;
+      const { peakMs: loopPeakMs } = await sampleDelay("end-refresh-sample");
+      const repeat = performance.now();
+      assert.equal((await retry(version)).state, "current");
+      const replayMs = performance.now() - repeat;
+      if (pass) samples.push({ reloadMs, visibleMs, loopPeakMs, replayMs });
+      else assert.equal((await request("/api/works/" + size)).work.title, "Sample " + size);
+    }
+    const medians = Object.fromEntries(Object.keys(samples[0]).map(key =>
+      [key, +samples.map(row => row[key]).sort((a, b) => a - b)[2].toFixed(1)]));
+    console.log(JSON.stringify({ profile: "synthetic-library-refresh", works: size, workIdIndexes: !control, runs: samples.length, medians }));
+  }
+}
+
+function createCoreFixture(file, media) {
+  const db = new DatabaseSync(file);
+  try {
+    initializeCoreFixture(db, media);
+  } finally {
+    db.close();
+  }
+}
+
+function initializeCoreFixture(db, media) {
   db.exec(`
     CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, name_search TEXT, display_name TEXT, folder_path TEXT, gender TEXT, status TEXT, source TEXT, updated_at TEXT, created_at TEXT);
     CREATE TABLE works(id INTEGER PRIMARY KEY, code TEXT, code_search TEXT, title TEXT, release_date TEXT, duration_minutes REAL, rating REAL, rating_count INTEGER, director TEXT, fields_json TEXT, raw_text TEXT, status TEXT, updated_at TEXT, created_at TEXT);
@@ -252,5 +437,29 @@ function createCoreFixture(file) {
     CREATE TABLE collections(id INTEGER PRIMARY KEY, name TEXT, provider TEXT, kind TEXT, source TEXT, updated_at TEXT);
     CREATE TABLE collection_items(collection_id INTEGER, work_id INTEGER, position INTEGER, updated_at TEXT);
   `);
-  db.close();
+  if (media) {
+    db.exec(`
+      ALTER TABLE people ADD COLUMN movie_count INTEGER;
+      ALTER TABLE people ADD COLUMN error TEXT;
+      ALTER TABLE works ADD COLUMN error TEXT;
+      ALTER TABLE local_works ADD COLUMN source_info_id TEXT;
+      ALTER TABLE local_works ADD COLUMN source_name TEXT;
+      ALTER TABLE local_works ADD COLUMN source_info_path TEXT;
+      ALTER TABLE local_works ADD COLUMN source_size INTEGER;
+      ALTER TABLE person_external_refs ADD COLUMN created_at TEXT;
+      CREATE UNIQUE INDEX actor_identity ON person_external_refs(provider, external_key);
+      CREATE TABLE makers(id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE work_makers(work_id INTEGER, maker_id INTEGER, role TEXT);
+      CREATE TABLE maker_external_refs(maker_id INTEGER, provider TEXT, url TEXT);
+      CREATE TABLE series(id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE work_series(work_id INTEGER, series_id INTEGER);
+      CREATE TABLE series_external_refs(series_id INTEGER, provider TEXT, url TEXT);
+      INSERT INTO people(id, name, name_search, status) VALUES(1, 'Actor', 'actor', 'ok');
+      INSERT INTO works(id, code, code_search, title, status) VALUES(1, 'ABC-001', 'abc001', 'Sample', 'ok');
+      INSERT INTO work_people(work_id, person_id, role) VALUES(1, 1, 'actor');
+      INSERT INTO person_external_refs(person_id, provider, external_key, url)
+        VALUES(1, 'javdb-actor', 'AAA', 'https://javdb.com/actors/AAA');
+    `);
+    db.prepare("INSERT INTO local_works(work_id, local_path) VALUES(1, ?)").run(path.join(media, "Actor", "Sample"));
+  }
 }
