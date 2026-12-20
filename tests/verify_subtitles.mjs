@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { convertSubtitle, createNamedSubtitleLookup, isNamedSubtitleForVideo, isSubtitleFile, matchSubtitleCandidates, SUBTITLE_LIMITS } from "../lib/subtitles.js";
+import { convertSubtitle, createNamedSubtitleLookup, isNamedSubtitleForVideo, isSubtitleFile, matchSubtitleCandidates, prepareSubtitleForSave, SUBTITLE_LIMITS } from "../lib/subtitles.js";
 
 let checks = 0;
 function check(name, callback) {
@@ -31,6 +31,49 @@ check("SRT timestamps, commas and multiline content", () => {
   assert.match(result.vtt, /^WEBVTT\n\n1\n00:00:01\.250 --> 00:00:02\.500\nHello, world!\n第二行/);
   assert.ok(result.vtt.endsWith("下一句\n"));
   assert.equal(result.vtt.includes("\r"), false);
+});
+check("translated SRT repairs only timing lines, including mixed formats and invisible digits separators", () => {
+  const dialogue = "  <i>甲：乙，字符\u200b保留 -> 继续</i>\r\n00:00:08.000->00:00:09.000";
+  const raw = Buffer.from(`0\r\n00:00:01.250->00:00:02.500\r\n${dialogue}\r\n\r\n`
+    + "1\n00：00：03．0\u200b\u200b60-> 00：00：0\u20604，500\n第二句\n\n2\n00:00:05.000 --> 00:00:06.000\n第三句");
+  const expected = raw.toString().replace("00:00:01.250->00:00:02.500", "00:00:01,250 --> 00:00:02,500")
+    .replace("00：00：03．0\u200b\u200b60-> 00：00：0\u20604，500", "00:00:03,060 --> 00:00:04,500");
+  const fixed = prepareSubtitleForSave(raw, { name: "test.SRT" });
+  assert.equal(fixed.toString(), expected);
+  assert.strictEqual(prepareSubtitleForSave(fixed), fixed);
+  assert.equal(convertSubtitle(raw).cueCount, 3);
+  assert.deepEqual(convertSubtitle(raw), convertSubtitle(fixed));
+  assert.match(convertSubtitle(raw, { offsetSeconds: 0.125 }).vtt, /00:00:03\.185 --> 00:00:04\.625/);
+});
+check("duplicate end minutes need confirmation from the next cue", () => {
+  const first = "1\n03：13：17.780-> 03：13：13：50.940\nfirst\n\n";
+  const next = "2\n03:13:50,940 --> 03:13:59,690\nnext";
+  assert.equal(prepareSubtitleForSave(Buffer.from(first + next)).toString(),
+    "1\n03:13:17,780 --> 03:13:50,940\nfirst\n\n" + next);
+  const unconfirmed = Buffer.from(first + next.replace("50,940", "51,000"));
+  assert.strictEqual(prepareSubtitleForSave(unconfirmed), unconfirmed);
+  assert.equal(convertSubtitle(unconfirmed).cueCount, 1);
+  expectError(() => convertSubtitle(first), "SUBTITLE_NO_CUES");
+});
+check("valid originals retain their bytes and other formats do not use SRT repair", () => {
+  const untouched = [
+    Buffer.concat([Buffer.from([255, 254]), Buffer.from(srt + "保留：甲->乙", "utf16le")]),
+    Buffer.from("WEBVTT\n\n00:00.500 --> 00:01.000 align:start\nText\n\n00:02.000->00:03.000\nnot VTT"),
+    Buffer.from(assHeader + "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,甲：乙->丙")
+  ];
+  for (const bytes of untouched) assert.strictEqual(prepareSubtitleForSave(bytes), bytes);
+  assert.equal(convertSubtitle(untouched[1]).cueCount, 1);
+  const utf16 = Buffer.concat([Buffer.from([255, 254]), Buffer.from(srt.replaceAll(" --> ", "->"), "utf16le")]);
+  assert.equal(prepareSubtitleForSave(utf16).toString("utf8"), srt);
+});
+check("SRT repair preserves validation and text escaping", () => {
+  const line = "00：00：01.000->00：00：02.000";
+  expectError(() => prepareSubtitleForSave(Buffer.from(line + "\n  ")), "SUBTITLE_NO_CUES");
+  expectError(() => convertSubtitle("00:00:02.000->00:00:01.000\nreverse"), "SUBTITLE_NO_CUES");
+  expectError(() => convertSubtitle("00：99：01.000->00：99：02.000\ninvalid"), "SUBTITLE_TIME");
+  expectError(() => convertSubtitle("placeholder " + line + "\nno timing"), "SUBTITLE_NO_CUES");
+  expectError(() => convertSubtitle(line + "\nunrelated", { name: "other.vtt" }), "SUBTITLE_NO_CUES");
+  assert.doesNotMatch(convertSubtitle(line + "\n<script>unsafe</script>readable").vtt, /unsafe/);
 });
 check("UTF8 BOM and typed array view do not include unrelated backing bytes", () => {
   assert.equal(convertSubtitle(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(srt)])).cueCount, 2);

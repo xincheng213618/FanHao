@@ -6,7 +6,7 @@
     <title>FanHao 播放</title>
     <link rel="stylesheet" href="/css/foundation.css?v=20260717-player-startup-01" />
     <link rel="stylesheet" href="/vendor/plyr/plyr.css" />
-    <link rel="modulepreload" href="/js/player-page.js?v=20261218-keyframes-01" />
+    <link rel="modulepreload" href="/js/player-page.js?v=20261220-marker-receipts" />
     <style>
       html.app-module-loading body {
         visibility: hidden;
@@ -568,6 +568,8 @@
         color: rgba(238, 247, 242, 0.62);
         font-size: 12px;
       }
+      #playerJasna { font-size: 13px; line-height: 1.8; margin: 10px 0; overflow-wrap: anywhere; }
+      #playerJasna summary { cursor: pointer; color: #bff5de; }
       .player-meta-row {
         display: grid;
         grid-template-columns: 64px minmax(0, 1fr);
@@ -959,7 +961,7 @@
             <section class="player-panel">
               <h2>视频文件</h2>
               <div class="player-files-tools" id="playerFilesTools" role="group" aria-label="视频文件操作" hidden>
-                <input type="search" id="playerFileSearch" autocomplete="off" maxlength="120" placeholder="文件名或路径" aria-label="搜索视频文件" aria-controls="playerFiles" />
+                <input type="search" id="playerFileSearch" autocomplete="off" maxlength="120" placeholder="文件名、路径或 LTX 参数" aria-label="搜索视频文件" aria-controls="playerFiles" />
                 <button id="playerLocateFile" type="button" aria-label="定位当前" title="定位当前" disabled>定位</button>
                 <div class="player-file-options">
                   <label id="playerFileSwitchTimeOption" class="player-file-option" hidden>
@@ -977,6 +979,7 @@
             </section>
             <section class="player-panel">
               <h2>作品资料</h2>
+              <div id="playerJasna" hidden></div>
               <div id="playerMeta"></div>
             </section>
             <section class="player-panel">
@@ -1078,7 +1081,7 @@
     <script src="/vendor/plyr/plyr.min.js"></script>
     <script type="module">
       try {
-        await import("/js/player-page.js?v=20261218-keyframes-01");
+        await import("/js/player-page.js?v=20261220-marker-receipts");
       } finally {
         document.documentElement.classList.remove("app-module-loading");
       }

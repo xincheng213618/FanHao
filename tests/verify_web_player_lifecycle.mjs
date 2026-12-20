@@ -1548,7 +1548,8 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
     });
     await run("file list search finds late paths without disturbing playback and locates the current row", async () => {
       const original = work.videos;
-      const target = { ...original[1], name: "VOL-600 第 18 话.mkv", relativePath: "档案\\Series\\S2\\VOL-600.mkv" };
+      const target = { ...original[1], name: "VOL-600 第 18 话.mkv", relativePath: "档案\\Series\\S2\\VOL-600.mkv",
+        jasna: { version: "0.13.1", model: "alpha2", steps: 4, cq: 28, largeCanvas: false } };
       work.videos = [original[0], ...Array.from({ length: 997 }, (_, index) => ({ id: `extra-${index}`, name: `Extra file ${index}` })), target, original[2]];
       const page = await open();
       try {
@@ -1574,6 +1575,8 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
           video.dataset.autoplayMuted = "1";
         });
         const before = await snapshot();
+        await input.fill("Jasna 0.13.1");
+        assert.deepEqual(await visible.locator("strong").allTextContents(), [target.name]);
         await input.fill("s2 ６００");
         assert.equal(await status.textContent(), "1 / 1000 个文件");
         assert.deepEqual(await visible.locator("strong").allTextContents(), [target.name]);
@@ -1593,9 +1596,11 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await page.keyboard.press("Enter");
         await sourceIs(page, "B");
         assert.equal(await page.locator("#playerFilePosition").textContent(), "999 / 1000");
+        assert.match(await page.locator("#playerJasna summary").textContent(), /Alpha 2 · 4 步 · CQ 28/);
         assert.equal(await page.evaluate(() => __fileRows.every(row => row.isConnected) && __fileAddedElements === 0), true);
         await page.locator("#playerFileNext").click();
         await sourceIs(page, "C");
+        assert.equal(await page.locator("#playerJasna").isHidden(), true);
         assert.equal(await visible.first().locator("strong").textContent(), target.name, "adjacent playback still follows the full list");
         await page.evaluate(() => __refreshPlayerFilesForFixture({ remove: "B", replaceOwner: true }));
         assert.equal(await input.inputValue(), "SERIES\\S2 600");
@@ -3154,6 +3159,145 @@ export async function runWebPlayerFixture({ sourceOverride = null, sourceOverrid
         await sourceIs(page, "A");
         assert.equal(await launch.isVisible(), false, "gallery videos do not expose FanHao tag correction");
       } finally { finishRename(); await page.close(); }
+    });
+    async function openPendingTagCorrection() {
+      const workPath = "/api/works/fixture-work", videoPath = workPath + "/video-markers";
+      const job = { id: "original-edit", state: "committed", active: false };
+      const pending = { ...job, libraryRefresh: { state: "pending", pending: true } };
+      const done = { ...job, state: "completed" };
+      const replies = {
+        job: pending, continuation: done, work: structuredClone({ ...work, localMarkers: [] }),
+        tags: { ltx: false, c: false, u: false }
+      };
+      const writes = [], reads = [];
+      const page = await open(true, "&videoId=B", { beforeNavigate: async page => {
+        await page.route(url => url.pathname === workPath, route =>
+          route.fulfill({ headers: adminHeaders, json: { work: replies.work } }));
+        await page.route(url => url.pathname === videoPath, route => {
+          const request = route.request(), query = new URL(request.url()).searchParams;
+          const jobId = query.get("jobId");
+          if (request.method() === "POST") {
+            const body = request.postDataJSON();
+            writes.push({ jobId, body });
+            return route.fulfill({ json: jobId ? { job: replies.continuation }
+              : { videoId: "B", changed: true, name: "B-C.mp4", tags: body.tags, job: replies.job } });
+          }
+          if (jobId) {
+            reads.push(jobId);
+            if (!replies.job) return route.fulfill({ status: 404, json: { error: "Missing job" } });
+            return route.fulfill({ json: { job: replies.job } });
+          }
+          return route.fulfill({ json: { videoId: query.get("videoId"), name: replies.tags.c ? "B-C.mp4" : "B.mp4", tags: replies.tags } });
+        });
+        await page.route(url => url.pathname === workPath + "/local-marker", route => {
+          writes.push({ marker: route.request().postDataJSON() });
+          return route.fulfill({ json: { work: replies.work } });
+        });
+      } });
+      const dialog = page.locator("#playerTagsDialog");
+      const click = name => dialog.getByRole("button", { name, exact: true }).click();
+      const ready = () => dialog.locator('button[type="submit"]:enabled').waitFor();
+      const launch = () => page.locator("#correctTagsButton").click();
+      async function save(withA = false) {
+        await launch();
+        await dialog.locator('input[value="C"]').check();
+        if (withA) await dialog.locator('input[value="A"]').check();
+        await click("保存");
+      }
+      return { page, dialog, job, pending, done, replies, writes, reads, click, ready, launch, save };
+    }
+    await run("tag correction only refreshes the original job and verifies the file before a separate A edit", async () => {
+      const { page, dialog, job, pending, replies, writes, reads, click, ready, launch, save } = await openPendingTagCorrection();
+      try {
+        await save(true);
+        await dialog.getByText(/仅刷新馆藏不会再次改名/).waitFor();
+        await click("关闭");
+        await launch();
+        replies.job = { ...pending, id: "different-edit" };
+        await click("仅刷新馆藏");
+        await dialog.getByText(/原任务的有效回执/).waitFor();
+        assert.equal(writes.length, 1, "a different receipt must not trigger a continuation");
+        replies.job = pending;
+        await click("继续查看");
+        await click("仅刷新馆藏");
+        await dialog.getByText(/读回的视频标签/).waitFor();
+        assert.deepEqual(writes, [
+          { jobId: null, body: { videoId: "B", name: "B.mp4", tags: { ltx: false, c: true, u: false } } },
+          { jobId: job.id, body: { action: "refresh", videoId: "B" } }
+        ]);
+        replies.tags = { c: true, u: false }; // missing false is not a confirmed value
+        await click("继续查看");
+        await ready();
+        assert.match(await dialog.innerText(), /读回的视频标签/);
+        replies.tags.ltx = false;
+        await click("继续查看");
+        await dialog.getByText(/请单独确认/).waitFor();
+        assert.equal(writes.length, 2, "confirming a library refresh must not rename the work folder");
+        assert(reads.length > 0 && reads.every(id => id === job.id));
+        await click("继续设置 A 标记");
+        await dialog.getByText(/尚未确认 A 标记/).waitFor();
+        delete replies.work.localMarkers;
+        await click("核对 A 标记");
+        await ready();
+        assert.match(await dialog.innerText(), /尚未确认 A 标记/);
+        replies.work.localMarkers = ["A"];
+        await click("核对 A 标记");
+        await dialog.waitFor({ state: "hidden" });
+        assert.deepEqual(writes.slice(2), [{ marker: { marker: "A", enabled: true } }], "rechecking A is read-only");
+        await sourceIs(page, "B");
+      } finally { await page.close(); }
+    });
+    await run("tag correction never changes a refresh into file cleanup or adopts another job", async () => {
+      const { page, dialog, job, pending, done, replies, writes, reads, click, save } = await openPendingTagCorrection();
+      try {
+        await save();
+        await dialog.getByText(/仅刷新馆藏不会再次改名/).waitFor();
+        replies.job = job;
+        await click("仅刷新馆藏");
+        await dialog.getByText(/仍需完成文件收尾/).waitFor();
+        assert.equal(writes.length, 1, "the observed state changed, so a fresh choice is required");
+        replies.continuation = pending;
+        await click("继续收尾");
+        await dialog.getByText(/仅刷新馆藏不会再次改名/).waitFor();
+        replies.job = pending;
+        replies.continuation = { ...done, id: "newer-edit" };
+        await click("仅刷新馆藏");
+        await dialog.getByText(/原任务的有效回执/).waitFor();
+        replies.job = done;
+        replies.tags.c = true;
+        await click("继续查看");
+        await dialog.waitFor({ state: "hidden" });
+        assert.deepEqual(writes.slice(1), [
+          { jobId: job.id, body: { action: "resume", videoId: "B" } },
+          { jobId: job.id, body: { action: "refresh", videoId: "B" } }
+        ]);
+        assert(reads.every(id => id === job.id));
+      } finally { await page.close(); }
+    });
+    await run("tag correction can close an interrupted job without starting another edit", async () => {
+      const { page, dialog, job, pending, replies, writes, click, launch, save } = await openPendingTagCorrection();
+      try {
+        replies.job = { ...job, state: "interrupted" };
+        await save();
+        await dialog.getByText(/视频洗版的执行队列/).waitFor();
+        assert(await dialog.locator('button[type="submit"]').isDisabled());
+        await click("关闭");
+        await launch();
+        await dialog.locator('input[value="C"]:enabled').waitFor();
+        assert.equal(await dialog.locator('input[value="C"]').isChecked(), false);
+        assert.equal(writes.length, 1);
+        replies.job = pending;
+        await dialog.locator('input[value="C"]').check();
+        await click("保存");
+        await dialog.getByText(/仅刷新馆藏不会再次改名/).waitFor();
+        replies.job = null;
+        await click("仅刷新馆藏");
+        await dialog.getByText(/找不到原订正任务/).waitFor();
+        await click("关闭");
+        await launch();
+        await dialog.locator('input[value="C"]:enabled').waitFor();
+        assert.equal(writes.length, 2, "a missing receipt must not initiate another write");
+      } finally { await page.close(); }
     });
     await run("tag correction resumes the remaining file at its own position", async () => {
       const page = await open(true, "&videoId=B", { beforeNavigate: async page => {

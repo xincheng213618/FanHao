@@ -16,6 +16,8 @@ const media = path.join(directory, "media"), cacheDir = path.join(directory, "ca
 fs.mkdirSync(media);
 const srt = "1\r\n00:00:02,000 --> 00:00:05,000\r\n字幕验证\r\n\r\n2\r\n00:00:12,000 --> 00:00:15,000\r\n第二句\r\n";
 const raw = Buffer.concat([Buffer.from([255, 254]), Buffer.from(srt, "utf16le")]);
+const expectedDownload = srt.replace("字幕验证", "Fixture");
+const providerSrt = expectedDownload.replaceAll(" --> ", "->").replaceAll(":", "：");
 const file = (id, name, type = "info") => ({ id, name, path: path.join(media, name), type });
 const video = file("v/1", "ABC-001.mp4", "video");
 const local = file("s/1", "ABC-001.zh-CN.srt");
@@ -27,7 +29,7 @@ fs.writeFileSync(other.videos[0].path, "synthetic fixture video two");
 const provider = {
   search: async query => ({ source: "SubtitleCat", query, results: [{ id: "result", title: "Synthetic fixture" }] }),
   files: async resultId => { assert.equal(resultId, "result"); return { files: [{ id: "english", name: "fixture.en.srt", language: "en" }] }; },
-  download: async (resultId, fileId) => { assert.equal(resultId, "result"); assert.equal(fileId, "english"); return { bytes: Buffer.from(srt.replace("字幕验证", "Fixture")), name: "fixture.en.srt", language: "en", sourceUrl: "https://www.subtitlecat.com/subs/1/fixture-en.srt" }; },
+  download: async (resultId, fileId) => { assert.equal(resultId, "result"); assert.equal(fileId, "english"); return { bytes: Buffer.from(providerSrt), name: "fixture.en.srt", language: "en", sourceUrl: "https://www.subtitlecat.com/subs/1/fixture-en.srt" }; },
   beginStop() {}, stop: async () => {}
 };
 const options = { cacheDir, roots: [media], resolveWork: id => [work, other].find(item => item.id === id), provider };
@@ -69,9 +71,12 @@ try {
   assert(duplicated.every(value => value.track.id === uploaded.track.id && value.tracks.length === 2), "uploads are serialized and content-idempotent"); checks++;
   const downloaded = await service.download(work.id, { videoId: video.id, resultId: "result", fileId: "english" });
   assert.equal(downloaded.savedBesideVideo, true);
-  assert(fs.existsSync(path.join(media, downloaded.sidecarName)), "downloaded subtitle must sit beside the video");
+  assert.equal(fs.readFileSync(path.join(media, downloaded.sidecarName), "utf8"), expectedDownload);
   assert.equal(downloaded.track.language, "en"); checks++;
-  const oldDownloadId = "cache:" + crypto.createHash("sha256").update(Buffer.from(srt.replace("字幕验证", "Fixture"))).digest("hex");
+  const oldDownloadId = "cache:" + crypto.createHash("sha256").update(expectedDownload).digest("hex");
+  assert.equal((await service.content(work.id, video.id, oldDownloadId, { download: true })).bytes.toString(), expectedDownload);
+  const replay = await service.download(work.id, { videoId: video.id, resultId: "result", fileId: "english" });
+  assert.equal(replay.sidecarName, downloaded.sidecarName);
   assert.equal((await service.content(work.id, video.id, oldDownloadId)).cueCount, 2, "cache URLs remain valid when a sidecar becomes visible"); checks++;
   assert.equal((await service.list(other.id, other.videos[0].id)).tracks.length, 0, "saved tracks are video-scoped"); checks++;
 

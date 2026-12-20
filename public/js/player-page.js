@@ -1,4 +1,5 @@
 import { createApiClient, addQueryParam } from "./api.js?v=20260701-gallery-merge-01";
+import { jasnaDetails, jasnaSummary } from "../modules/fanhao/jasna.js";
 import { isTrustedNetworkFeatureAvailable } from "./client-shell.js?v=20260712-project-refactor-03";
 import { createLatestRequestGate, readWithTimeout } from "../modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
 import { createPlaybackTimeLink, createPlaybackTimeLinkControl, parsePlaybackStart } from "./player-time-link.js";
@@ -221,7 +222,7 @@ els.tagsDialog.addEventListener("cancel", event => {
 });
 els.tagsDialog.addEventListener("close", () => {
   if (els.tagsDialog.open) return;
-  if (tagCorrection?.jobId && !tagCorrection.read.signal.aborted) return;
+  if (pendingTagJob(tagCorrection)) return;
   tagCorrection?.read.abort();
   tagCorrection = null;
 });
@@ -788,8 +789,11 @@ function renderFiles(work) {
     row.video = video;
     setFileRowActive(row, video.id === currentVideo?.id);
     const title = video.name || video.title || "视频";
-    const path = `${formatLibraryPath(video.relativePath)}${video.progress?.percent ? ` · ${Math.floor(video.progress.percent)}%` : ""}`;
-    row.searchText = normalizeFileSearch(`${title} ${formatLibraryPath(video.relativePath)}`);
+    const relativePath = formatLibraryPath(video.relativePath);
+    const summary = jasnaSummary(video.jasna);
+    const path = [relativePath, summary,
+      video.progress?.percent ? Math.floor(video.progress.percent) + "%" : ""].filter(Boolean).join(" · ");
+    row.searchText = normalizeFileSearch(`${title} ${relativePath} ${summary}`);
     if (row.title.textContent !== title) row.title.textContent = title;
     if (row.path.textContent !== path) row.path.textContent = path;
   }
@@ -963,6 +967,7 @@ async function playVideo(video, options = {}) {
   resetPlaybackSource();
   stopProgressTimer();
   currentVideo = video;
+  renderJasnaInfo(video.jasna);
   subtitleControls.detachMedia();
   updateSubtitleContext(null);
   updateRenderedFileSelection(currentWork);
@@ -1002,6 +1007,7 @@ async function playVideo(video, options = {}) {
     if (!request.isCurrent()) return;
     if (typeof playInfo?.streamUrl !== "string" || !playInfo.streamUrl.trim()) throw new Error("播放信息不完整，请重试");
     currentPlayInfo = playInfo;
+    if (playInfo.jasna) renderJasnaInfo(playInfo.jasna);
     setPlaybackStatus("准备中");
     setVideoSourceAt(resumePosition, { autoPlay: options.autoPlay !== false });
     startProgressTimer();
@@ -1720,8 +1726,15 @@ function formatPlaybackTime(seconds) {
   return `${minutes}:${String(rest).padStart(2, "0")}`;
 }
 
+function renderJasnaInfo(info) {
+  const container = document.getElementById("playerJasna");
+  container.hidden = !info;
+  container.replaceChildren(...(info ? [jasnaDetails(info)] : []));
+}
+
 function renderMeta(work) {
   const info = work.infoSummary || {};
+  renderJasnaInfo(currentPlayInfo?.jasna || currentVideo?.jasna);
   els.meta.innerHTML = "";
   if (els.javdb) {
     els.javdb.hidden = true;
@@ -1942,22 +1955,30 @@ function tagChanges(owner) {
   });
 }
 
+function pendingTagJob(owner) {
+  return owner?.jobId && !owner.completed && !owner.stopped && !owner.read.signal.aborted;
+}
+
 function syncTagCorrection() {
   const owner = tagCorrection;
   if (!owner) return;
-  for (const input of tagsInputs) input.disabled = owner.busy || Boolean(owner.jobId) || (input.value !== "A" && !owner.file);
+  const continuing = Boolean(owner.request || owner.verifyA || owner.confirmA);
+  for (const input of tagsInputs) input.disabled = owner.busy || continuing || (input.value !== "A" && !owner.file);
   tagsClose.disabled = owner.busy && owner.saving === true;
-  tagsClose.textContent = owner.jobId ? "关闭" : "取消";
-  tagsSave.disabled = owner.busy || (!owner.jobId && !tagChanges(owner).length);
-  tagsSave.textContent = owner.jobId ? "继续查看" : "保存";
+  tagsClose.textContent = continuing ? "关闭" : "取消";
+  tagsSave.disabled = owner.busy || owner.stopped || (!continuing && !tagChanges(owner).length);
+  tagsSave.textContent = owner.action === "refresh" ? "仅刷新馆藏" : owner.action === "resume" ? "继续收尾"
+    : owner.request ? "继续查看" : owner.verifyA ? "核对 A 标记" : owner.confirmA ? "继续设置 A 标记" : "保存";
 }
 
 async function openTagCorrection() {
   if (els.correctTags.hidden || !currentWork || els.tagsDialog.open) return;
-  if (tagCorrection?.jobId) {
+  if (pendingTagJob(tagCorrection) && tagCorrection.workId === currentWork.id
+    && (currentVideo?.id === tagCorrection.videoId || (!currentVideo && tagCorrection.released))) {
     els.tagsDialog.showModal();
     return;
   }
+  tagCorrection?.read.abort();
   const owner = {
     workPath: `/api/works/${encodeURIComponent(currentWork.id)}`,
     workId: currentWork.id,
@@ -1979,7 +2000,10 @@ async function openTagCorrection() {
   try {
     const file = await api(`${owner.workPath}/video-markers?${new URLSearchParams({ videoId: owner.videoId })}`, { signal: owner.read.signal });
     if (tagCorrection !== owner || !els.tagsDialog.open) return;
-    if (String(file.videoId) !== String(owner.videoId) || !file.tags) throw new Error("未读取到当前视频的标签。");
+    if (String(file?.videoId) !== String(owner.videoId) || !file.name ||
+      !tagsInputs.slice(1).every(input => typeof file.tags?.[input.value.toLowerCase()] === "boolean")) {
+      throw new Error("未读取到当前视频的完整标签，请关闭后重新读取。");
+    }
     owner.file = file;
     tagsFile.textContent = file.name;
     for (const input of tagsInputs.slice(1)) input.checked = Boolean(file.tags[input.value.toLowerCase()]);
@@ -1993,17 +2017,104 @@ async function openTagCorrection() {
 }
 
 async function waitForVideoTags(owner, job) {
+  const endpoint = `${owner.workPath}/video-markers?${new URLSearchParams({ jobId: owner.jobId })}`;
+  // The user consented to the action shown on the button, for this job only.
+  const action = owner.action;
+  owner.action = null;
   for (let attempt = 0; attempt < 60; attempt += 1) {
-    if (job.state === "completed") return;
-    if (!job.active && ["blocked", "interrupted", "cancelled", "committed"].includes(job.state)) {
-      if (job.state !== "committed") owner.jobId = null;
-      throw new Error(job.error || "视频标签更新未完成。请重试。");
+    if (!job) ({ job } = await api(endpoint, { signal: owner.read.signal }));
+    owner.read.signal.throwIfAborted();
+    if (job?.id !== owner.jobId || typeof job.active !== "boolean") {
+      throw new Error("未收到原任务的有效回执，请继续查看。");
+    }
+    if (!job.active) {
+      if (job.state === "completed" && !job.libraryRefresh?.pending) return;
+      if (job.state === "committed") {
+        if (job.libraryRefresh && (job.libraryRefresh.state !== "pending" || job.libraryRefresh.pending !== true)) {
+          throw new Error("尚未确认馆藏刷新状态，请继续查看。");
+        }
+        const next = job.libraryRefresh ? "refresh" : "resume";
+        if (attempt === 0 && action === next) {
+          tagsStatus.textContent = next === "refresh" ? "正在刷新馆藏…" : "正在完成原任务…";
+          ({ job } = await api(endpoint, { method: "POST", signal: owner.read.signal, body: { action, videoId: owner.videoId } }));
+          continue;
+        }
+        owner.action = next;
+        throw new Error(next === "refresh" ? "视频文件已处理。仅刷新馆藏不会再次改名。" : "原任务仍需完成文件收尾，请确认后继续。");
+      }
+      if (["blocked", "interrupted", "cancelled"].includes(job.state)) {
+        owner.stopped = true;
+        throw new Error((job.error || "视频标签更新已中断。") + "请关闭后重新读取标签，或在视频洗版的执行队列中核对。");
+      }
+      throw new Error("原任务状态尚未确认，请继续查看。");
     }
     await delay(500);
-    if (owner.read.signal.aborted) throw owner.read.signal.reason;
-    ({ job } = await api(`${owner.workPath}/video-markers?${new URLSearchParams({ jobId: owner.jobId })}`, { signal: owner.read.signal }));
+    owner.read.signal.throwIfAborted();
+    job = null;
   }
   throw new Error("视频标签正在后台更新，请继续查看进度。");
+}
+
+async function saveVideoTags(owner) {
+  const endpoint = `${owner.workPath}/video-markers`;
+  const { signal } = owner.read;
+  let job;
+  if (!owner.request) {
+    const tags = Object.fromEntries(tagsInputs.slice(1).map(input => [input.value.toLowerCase(), input.checked]));
+    owner.request = { videoId: owner.videoId, name: owner.file.name, tags };
+    let receipt;
+    try { receipt = await api(endpoint, { method: "POST", signal, body: owner.request }); }
+    catch (error) {
+      if (error.status >= 400 && error.status < 500) owner.request = null;
+      throw error;
+    }
+    signal.throwIfAborted();
+    job = receipt?.job;
+    if (String(receipt?.videoId) !== String(owner.videoId) ||
+      (job ? typeof job.id !== "string" || !job.id : receipt?.changed !== false)) {
+      throw new Error("未收到当前视频的订正回执，请继续查看以核对标签。");
+    }
+    owner.jobId = job?.id;
+  }
+  if (owner.jobId && !owner.completed) {
+    await waitForVideoTags(owner, job);
+    owner.completed = true;
+  }
+  const { work } = await api(owner.workPath, { signal });
+  const file = await api(`${endpoint}?${new URLSearchParams({ videoId: owner.videoId })}`, { signal });
+  signal.throwIfAborted();
+  if (!work || String(work.id) !== String(owner.workId) || String(file?.videoId) !== String(owner.videoId)
+    || !Object.entries(owner.request.tags).every(([key, value]) => file.tags?.[key] === value)) {
+    throw new Error("读回的视频标签与提交内容不一致或缺失。继续查看只会核对标签，也可关闭后重新读取。");
+  }
+  owner.file = file;
+  owner.jobId = owner.request = null;
+  owner.completed = false;
+  tagsFile.textContent = file.name;
+  applyCurrentWorkDetails(work);
+}
+
+async function saveWorkMarker(owner) {
+  const enabled = tagsInputs[0].checked;
+  const { signal } = owner.read;
+  const verify = owner.verifyA;
+  owner.verifyA = true;
+  let result;
+  try {
+    result = verify ? await api(owner.workPath, { signal })
+      : await api(`${owner.workPath}/local-marker`, { method: "POST", signal, body: { marker: "A", enabled } });
+  } catch (error) {
+    if (!verify && error.status >= 400 && error.status < 500) owner.verifyA = false;
+    throw error;
+  }
+  signal.throwIfAborted();
+  const work = result?.work;
+  if (!work || String(work.id) !== String(owner.workId) || !Array.isArray(work.localMarkers) || work.localMarkers.includes("A") !== enabled) {
+    throw new Error("尚未确认 A 标记已按要求更新。请核对当前状态，核对时不会再次修改目录。");
+  }
+  applyCurrentWorkDetails(work);
+  owner.markedA = enabled;
+  owner.verifyA = owner.confirmA = false;
 }
 
 async function saveTagCorrection(event) {
@@ -2016,11 +2127,12 @@ async function saveTagCorrection(event) {
   }
   const changes = tagChanges(owner);
   const changeA = changes.some(input => input.value === "A");
+  const continuing = Boolean(owner.request);
   owner.busy = true;
   owner.saving = true;
   syncTagCorrection();
   try {
-    if (!owner.released) {
+    if (!owner.released && !owner.verifyA && (!continuing || owner.action === "resume")) {
       const snapshot = capturePlaybackSnapshot();
       owner.playback = snapshot;
       if (snapshot) {
@@ -2032,51 +2144,25 @@ async function saveTagCorrection(event) {
         owner.read.signal.throwIfAborted();
       }
     }
-    tagsStatus.textContent = "正在保存标签…";
-    if (owner.jobId || changes.some(input => input.value !== "A")) {
-      const desired = Object.fromEntries(tagsInputs.slice(1).map(input => [input.value.toLowerCase(), input.checked]));
-      const endpoint = `${owner.workPath}/video-markers`;
-      if (!owner.jobId) owner.request = { videoId: owner.videoId, name: owner.file.name, tags: desired };
-      let receipt = owner.jobId
-        ? await api(`${endpoint}?${new URLSearchParams({ jobId: owner.jobId })}`, { signal: owner.read.signal })
-        : null;
-      if (!receipt || (receipt.job?.state === "committed" && !receipt.job.active)) {
-        receipt = await api(endpoint, { method: "POST", signal: owner.read.signal, body: owner.request });
-      }
-      owner.read.signal.throwIfAborted();
-      if (receipt.job) {
-        owner.jobId = receipt.job.id;
-        await waitForVideoTags(owner, receipt.job);
-      }
-      const { work } = await api(owner.workPath, { signal: owner.read.signal });
-      const file = await api(`${endpoint}?${new URLSearchParams({ videoId: owner.videoId })}`, { signal: owner.read.signal });
-      owner.read.signal.throwIfAborted();
-      if (!work || String(work.id) !== String(owner.workId) || String(file.videoId) !== String(owner.videoId) || !file.tags) {
-        throw new Error("视频已更新，暂时无法刷新作品资料。请重试。");
-      }
-      owner.file = file;
-      owner.jobId = null;
-      tagsFile.textContent = file.name;
-      applyCurrentWorkDetails(work);
-    }
-    if (changeA) {
-      const enabled = tagsInputs[0].checked;
-      const { work } = await api(`${owner.workPath}/local-marker`, { method: "POST", signal: owner.read.signal, body: { marker: "A", enabled } });
-      owner.read.signal.throwIfAborted();
-      if (!work || String(work.id) !== String(owner.workId) || !Array.isArray(work.localMarkers)) throw new Error("未收到 A 标记的保存结果。请重试。");
-      applyCurrentWorkDetails(work);
-      owner.markedA = (work.localMarkers || []).includes("A");
-    }
+    tagsStatus.textContent = continuing || owner.verifyA ? "正在核对标签…" : "正在保存标签…";
+    if (continuing || changes.some(input => input.value !== "A")) await saveVideoTags(owner);
+    owner.read.signal.throwIfAborted();
+    if (changeA && continuing) {
+      owner.confirmA = true;
+      tagsStatus.textContent = "视频标签已确认。设置 A 标记可能会重命名作品目录，请单独确认。";
+    } else if (changeA || owner.verifyA) await saveWorkMarker(owner);
     if (owner.released) await restorePlaybackSnapshot(owner.playback);
     owner.released = false;
-    if (tagCorrection === owner) els.tagsDialog.close();
+    if (tagCorrection === owner && !owner.confirmA) els.tagsDialog.close();
   } catch (error) {
     if (tagCorrection !== owner || owner.read.signal.aborted) return;
-    if (owner.released && !owner.jobId) {
+    const missingJob = pendingTagJob(owner) && error.status === 404;
+    if (missingJob) owner.stopped = true;
+    if (owner.released && !pendingTagJob(owner)) {
       await restorePlaybackSnapshot(owner.playback);
       owner.released = false;
     }
-    tagsStatus.textContent = error.message || "订正标签失败。";
+    tagsStatus.textContent = missingJob ? "找不到原订正任务，请关闭后重新读取标签。" : error.message || "订正标签失败。";
   } finally {
     owner.busy = false;
     if (tagCorrection === owner && els.tagsDialog.open) syncTagCorrection();

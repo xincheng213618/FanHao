@@ -1,7 +1,7 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { convertSubtitle, findLocalLtxSubtitleSource, isSubtitleFile, matchSubtitleCandidates, preferredChineseSubtitle } from "../../../../../lib/subtitles.js";
+import { convertSubtitle, findLocalLtxSubtitleSource, isSubtitleFile, matchSubtitleCandidates, preferredChineseSubtitle, prepareSubtitleForSave } from "../../../../../lib/subtitles.js";
 import { extractWorkCodes } from "../../../../../lib/code-parser.js";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 import { createSubtitlecatProvider } from "./subtitlecat-provider.js";
@@ -285,8 +285,8 @@ export function createSubtitleService({ cacheDir, roots, resolveWork, resolveVid
       if (!body || typeof body !== "object" || Array.isArray(body)) throw failure("字幕请求格式无效");
       const ctx = await context(workId, body.videoId, abort);
       const file = await provider.download(body.resultId, body.fileId, { signal: abort });
-      const bytes = Buffer.from(file.bytes), language = file.languageCode || file.language || "und";
-      convertSubtitle(bytes, { name: file.name });
+      const language = file.languageCode || file.language || "und";
+      const bytes = prepareSubtitleForSave(Buffer.from(file.bytes), { name: file.name });
       const sidecar = await writeSubtitleBesideVideo(ctx.video, bytes, { name: file.name, language, roots, signal: abort });
       return save(ctx, bytes, { name: sidecar.name, sidecar, source: "SubtitleCat", language, sourceUrl: file.sourceUrl }, abort);
     }, signal);
