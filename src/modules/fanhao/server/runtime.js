@@ -8,6 +8,7 @@ import { createMediaIntakeService } from "./workflows/media-intake-service.js";
 import { routeFileWorkflows, routeVideoMarkers } from "./workflows/routes.js";
 import { createSubtitleRuntime } from "./playback/subtitle-runtime.js";
 import { createDuplicateRuntime } from "./duplicates/runtime.js";
+import { createFrameOrderRuntime } from "./frame-order/runtime.js";
 import { createLocalLtxIndexer } from "./library/local-ltx-index-service.js";
 
 export function createFanhaoRuntime(deps) {
@@ -17,13 +18,15 @@ export function createFanhaoRuntime(deps) {
   const subtitles = deps.subtitles ? createSubtitleRuntime(deps.subtitles) : null;
   const localLtx = deps.localLtx ? createLocalLtxIndexer(deps.localLtx) : null;
   const duplicates = deps.duplicates ? createDuplicateRuntime(deps.duplicates) : null;
+  const frameOrder = deps.frameOrder ? createFrameOrderRuntime(deps.frameOrder) : null;
   const diskUsage = createDiskUsageRuntime(deps.diskUsage);
   const library = createLibraryRuntime(deps.library);
   const settings = createFanhaoSettingsProvider(deps.settings);
   const userState = createUserStateRuntime(deps.userState);
-  const works = createWorksRuntime(deps.works);
+  const works = createWorksRuntime({ ...deps.works, playbackCopy: frameOrder?.playbackCopy });
 
   async function routeApi(req, res, url) {
+    if (frameOrder && await frameOrder.routeApi(req, res, url)) return true;
     if (duplicates && await duplicates.routeApi(req, res, url)) return true;
     if (subtitles && await subtitles.routeApi(req, res, url)) return true;
     if (intake && await routeVideoMarkers(req, res, url, { ...deps.workflows, intake })) return true;
@@ -61,6 +64,7 @@ export function createFanhaoRuntime(deps) {
   function beginStop() {
     catalog.beginStop();
     duplicates?.beginStop();
+    frameOrder?.beginStop();
     subtitles?.beginStop();
     localLtx?.beginStop();
     intake?.beginStop();
@@ -70,7 +74,7 @@ export function createFanhaoRuntime(deps) {
   async function stop() {
     const results = await Promise.allSettled([
       () => catalog.stop(), () => duplicates?.stop(), () => subtitles?.stop(), () => localLtx?.stop(),
-      () => intake?.close(), () => diskUsage.stop()
+      () => frameOrder?.stop(), () => intake?.close(), () => diskUsage.stop()
     ].map((close) => Promise.resolve().then(close)));
     const errors = results.filter((result) => result.status === "rejected").map((result) => result.reason);
     if (errors.length) throw new AggregateError(errors, "FanHao 服务未能完全停止");

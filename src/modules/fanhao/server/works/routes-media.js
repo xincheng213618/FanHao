@@ -68,8 +68,9 @@ export async function routeWorksMedia(req, res, url, deps) {
       return true;
     }
 
+    const playable = deps.playbackCopy ? await deps.playbackCopy(file) : file;
     await mediaStreamService.serveVideo(req, res, {
-      ...file,
+      ...playable,
       cacheControl: "no-store"
     }, { resolveMissingSource: resolveMissingVideoSource });
     return true;

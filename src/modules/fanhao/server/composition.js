@@ -7,6 +7,7 @@ export function createFanhaoDependencies(deps) {
     subtitles: deps.subtitles,
     localLtx: deps.localLtx,
     duplicates: deps.duplicates,
+    frameOrder: deps.frameOrder,
     diskUsage: deps.diskUsage,
     catalog: { ...pick(deps, ["codePrefixService", "notFound", "rankingService", "readJsonBody", "sendJson", "studioService"]),
       ltx: deps.ltxCatalog, clm: deps.clmCatalog, prefixRefresh: deps.prefixRefresh },

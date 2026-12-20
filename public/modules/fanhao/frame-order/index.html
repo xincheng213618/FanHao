@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MP4 帧序检查 · FanHao</title>
+  <link rel="stylesheet" href="/modules/fanhao/frame-order/styles.css">
+</head>
+<body>
+<main>
+  <nav><a href="/fanhao">← 返回资料库</a><span id="connection" role="status">连接中</span></nav>
+  <header>
+    <div class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+      <rect x="3" y="5" width="26" height="22" rx="3"/><path d="M8 5v22M24 5v22M3 12h5m-5 8h5m16-8h5m-5 8h5M14 12l6 4-6 4z"/></svg></div>
+    <div><h1>MP4 帧序检查</h1><p>查找时间戳回退，保留原始画面和音轨，无需重新编码。</p></div>
+  </header>
+  <div class="tabs"><button id="scan" aria-pressed="true">发现异常</button><button id="repair" aria-pressed="false">修复队列</button><button id="redownload">重下清单</button></div>
+  <div id="error" role="alert" hidden></div>
+  <div id="feedback" role="status" hidden></div>
+  <p id="historyPending" class="notice" role="status" hidden>删除记录尚未同步。请稍后重新打开重下清单核对，无需再次删除文件。</p>
+  <section class="notice row" id="libraryRefresh" hidden>
+    <div role="status"><strong id="refreshTitle"></strong><p id="refreshNote"></p></div>
+    <button type="button" id="retryLibrary">仅刷新馆藏</button>
+  </section>
+  <form class="panel" id="newJob">
+    <label>资料库盘符<select id="root" required></select></label>
+    <label>子目录（选填）<input id="folder" placeholder="留空扫描整盘" autocomplete="off"></label>
+    <label>分辨率<select id="quality"><option value="all">全部 · 4K 优先</option><option value="uhd">仅 4K 及以上</option></select></label>
+    <label>发现方式<select id="method"><option value="quick">快速筛查</option><option value="sample">逐文件抽检</option></select></label>
+    <button type="submit" class="primary" id="start" disabled>扫描并修复</button>
+    <div class="toolbar span">
+      <label class="check"><input type="checkbox" id="automatic" checked>扫描完成后自动修复</label>
+      <label class="check"><input type="checkbox" id="replace" checked>校验通过后原位替换，删除旧文件，不留备份</label>
+      <label class="check"><input type="checkbox" id="autoDeleteDamaged" checked>永久删除确认无法播放的损坏视频，记入重下清单</label>
+    </div>
+    <p class="span" id="tip"></p>
+  </form>
+  <section class="notice row" id="repairNote" hidden>
+    <div><strong id="repairOverview">按盘管理修复队列</strong><p>每个文件只显示最近一次结果。清理仅移除已修复和源文件缺失的记录，保留视频。</p></div>
+    <div class="queueActions">
+      <button id="removeAll" hidden>清理全部盘</button>
+      <button id="retryFailures" class="primary" disabled>重试全部盘</button>
+    </div>
+  </section>
+  <div class="layout">
+    <aside class="panel"><h2 id="history">发现任务</h2><div id="jobs"></div></aside>
+    <section class="panel results">
+      <div id="empty"><div class="strips" aria-hidden="true"><i></i><i></i><i></i></div><h2 id="emptyTitle"></h2><p id="emptyText"></p><button id="goScan" hidden>前往发现异常</button></div>
+      <div id="detail" hidden>
+        <div class="summary">
+          <div class="row resultHead">
+            <div><h2 id="heading"></h2><p id="scope"></p></div>
+            <div class="queueActions">
+              <select id="batches" aria-label="查看本盘历史批次" hidden></select>
+              <button id="removeResolved" hidden>清理记录</button>
+              <button id="retryDrive" class="primary" hidden>重试本盘</button>
+              <button id="toggle" hidden></button><button id="control" hidden></button>
+            </div>
+          </div>
+          <div id="counts"></div>
+          <progress id="progress" max="100" value="0"></progress>
+          <p id="current"></p>
+          <div id="runningBatches" hidden></div>
+        </div>
+        <div class="toolbar">
+          <select id="filter" aria-label="筛选结果"><option value="all">全部文件</option><option value="issues">异常与待复核</option><option value="ready">可加入修复</option><option value="damaged">文件损坏</option><option value="retryable">可重试</option><option value="active">处理中</option><option value="skip">已跳过</option><option value="missing">源文件缺失</option><option value="error">失败</option><option value="saved">已修复</option></select>
+          <label class="check"><input id="uhd" type="checkbox">仅 4K+</label>
+          <input id="search" type="search" placeholder="搜索路径或番号" aria-label="搜索路径或番号">
+          <button id="copy" class="primary" disabled>修复所选 (0)</button>
+        </div>
+        <div id="selection" hidden><span></span><button id="clear">清空选择</button></div>
+        <div class="table">
+          <table><thead><tr><th id="choose"><input id="all" type="checkbox" aria-label="选择本页可修复文件"></th><th>视频文件</th><th>分辨率</th><th id="timing">回退次数</th><th>结果</th></tr></thead><tbody id="files"></tbody></table>
+          <p id="noRows" hidden>暂无符合条件的文件</p>
+        </div>
+        <div class="footer"><span id="total"></span><button id="prev">上一页</button><button id="next">下一页</button></div>
+      </div>
+    </section>
+  </div>
+  <footer>任务在服务器后台执行。关闭页面不会中断。服务重启后，点击继续即可从未完成的文件开始。</footer>
+</main>
+<dialog id="cleanDialog" aria-labelledby="cleanTitle">
+  <h2 id="cleanTitle">移除已修复和缺失记录</h2>
+  <p id="cleanSummary"></p>
+  <p>移除后刷新页面也不会再显示。视频、修复副本和重下清单均会保留。</p>
+  <div class="actions"><button id="cleanCancel" autofocus>取消</button><button class="primary" id="cleanSubmit">确认移除</button></div>
+</dialog>
+<dialog id="log" aria-labelledby="logTitle">
+  <div class="row"><h2 id="logTitle">重下清单</h2><button id="closeLog">关闭</button></div>
+  <p id="logSummary"></p>
+  <div id="logTools" hidden>
+    <label class="check"><input type="checkbox" id="logAll">全选</label>
+    <button id="logDeleteSelected" class="danger" disabled>删除所选（0 条）</button>
+    <button id="logClear" class="danger">清空清单</button>
+  </div>
+  <div id="logRows"></div>
+  <p id="logStatus" role="status" hidden></p>
+  <div class="row"><p id="logHint"></p><button id="copyCodes" class="primary">复制全部番号</button></div>
+</dialog>
+<dialog id="logConfirm" aria-labelledby="logConfirmTitle" aria-describedby="logTarget logWarning">
+  <h2 id="logConfirmTitle">删除清单记录</h2>
+  <p id="logTarget"></p>
+  <p id="logWarning">仅删除清单记录，视频文件不受影响。删除后无法撤销。</p>
+  <div class="actions">
+    <button id="logCancel" autofocus>取消</button>
+    <button id="logDelete" class="danger">确认删除</button>
+  </div>
+</dialog>
+<dialog id="retryDialog" aria-labelledby="retryTitle">
+  <h2 id="retryTitle">重试失败项</h2>
+  <p>点击盘符可只选该盘。自动排除源文件缺失、已入队、已修复和不支持的文件。</p>
+  <div id="retryDrives" role="group" aria-label="仅选择指定盘符"></div>
+  <div class="row" id="retryScope" hidden>
+    <label class="check"><input type="checkbox" id="retryAll"><span id="retryTotal"></span></label>
+    <button id="retryCurrent"></button>
+  </div>
+  <details id="retryDetails"><summary>按挂载目录或来源细选</summary>
+    <select id="retryRoot" aria-label="仅选择指定挂载目录" hidden></select>
+    <div id="retryGroups"></div>
+  </details>
+  <p id="retrySummary" role="status"></p>
+  <label class="check" id="retryCleanLine" hidden><input type="checkbox" id="retryClean" checked><span id="retryCleanText"></span></label>
+  <label class="check"><input type="checkbox" id="retryReplace">校验通过后原位替换，永久删除旧文件，不留备份</label>
+  <p id="retryMode"></p>
+  <p id="retryError" role="alert" hidden></p>
+  <div class="actions"><button id="retryCancel" autofocus>取消</button><button id="retrySubmit" class="primary" disabled>加入修复队列</button></div>
+</dialog>
+<dialog id="removeDialog" aria-labelledby="removeTitle">
+  <h2 id="removeTitle">删除损坏视频并记录</h2>
+  <p id="targetFile"></p>
+  <p>复核缺少 MP4 索引后，将永久删除这一个视频，保留同目录其他文件。删除记录可在重下清单查看。</p>
+  <div class="actions"><button id="keepFile">取消</button><button class="danger" id="deleteFile">永久删除并记录</button></div>
+</dialog>
+<dialog id="confirm">
+  <h2>修复所选视频</h2>
+  <p id="confirmText"></p>
+  <p id="confirmMode"></p>
+  <p id="waiting"></p>
+  <div class="actions"><button id="cancel">返回</button><button id="submit" class="primary">加入修复队列</button></div>
+</dialog>
+<script type="module" src="/modules/fanhao/frame-order/app.js"></script>
+</body>
+</html>
