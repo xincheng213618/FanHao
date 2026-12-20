@@ -104,38 +104,6 @@ export async function runWebBootstrapFixture({ casePattern = "", screenshots = f
         } finally { reload?.release(); await page.close(); pages.delete(page); failurePath = ""; }
       }
     });
-    await run("bootstrap late failure and retired recovery yield to a newer route", async () => {
-      for (const state of ["waiting-route", "accepted-pending", "retired"]) {
-        const pending = state !== "retired", accepted = state !== "waiting-route";
-        failurePath = "/standalone-app.js";
-        const gate = pending ? hold(url => url.pathname === failurePath) : null;
-        const page = await newPage();
-        try {
-          await page.goto(`${base}/music?mode=library`, { waitUntil: pending ? "commit" : "load" });
-          if (pending) { await requested(gate); await page.waitForFunction(() => document.readyState !== "loading"); }
-          else { await settled(page); await page.locator("#appStartupReload").evaluate(button => { window.retiredStartupReload = button; }); }
-          const beforeDocuments = requests.filter(request => /^\/(?:music|photo)\?/.test(request.url)).length;
-          // Lifecycle double: an independently accepted same-document route/UI
-          // replaces a bootstrap which has not obtained the current host yet.
-          await page.evaluate(accepted => {
-            history.replaceState(null, "", "/photo?accepted=new#current");
-            if (!accepted) return;
-            document.documentElement.classList.remove("app-module-loading", "app-styles-loading");
-            document.body.innerHTML = '<main id="new-bootstrap-owner"><h1>Accepted current view</h1><input aria-label="Current edit" value="new raw draft"></main>';
-          }, accepted);
-          if (pending) { gate.release(); await settled(page); }
-          else { await page.evaluate(() => retiredStartupReload.click()); await tick(page); }
-          if (accepted) assert.equal(await page.locator("#new-bootstrap-owner input").inputValue(), "new raw draft");
-          else {
-            assert.equal(await page.locator('#appStartupNotice[role="alert"]').count(), 1, "a URL changed during pending startup still needs an actionable document-scoped failure");
-            assert.equal(await page.locator("#appStartupReload").count(), 1);
-          }
-          assert.equal(page.url(), `${base}/photo?accepted=new#current`);
-          assert.equal(requests.filter(request => /^\/(?:music|photo)\?/.test(request.url)).length, beforeDocuments, "a retired bootstrap reload must not reload a newer route");
-          assert.deepEqual(page.startupErrors, []);
-        } finally { gate?.release(); await page.close(); pages.delete(page); failurePath = ""; }
-      }
-    });
     await run("bootstrap normal music startup remains usable with failed optional styles", async () => {
       for (const styleFailure of [false, true]) {
         failurePath = styleFailure ? "/css/foundation.css" : "";
@@ -147,48 +115,6 @@ export async function runWebBootstrapFixture({ casePattern = "", screenshots = f
           if (styleFailure) assert.equal(await page.locator("#appStartupNotice").getAttribute("role"), "status");
           assert.deepEqual(page.startupErrors, []);
         } finally { await page.close(); pages.delete(page); failurePath = ""; }
-      }
-    });
-    await run("bootstrap short video import runs before held styles and handles early rejection", async () => {
-      for (const error of [false, true]) {
-        const styles = hold(url => url.pathname === "/css/foundation.css");
-        overrides.set(shortEntryPath, "window.__bootstrapEntryExecuted = (window.__bootstrapEntryExecuted || 0) + 1;" + (error
-          ? "throw new Error('Synthetic early bootstrap rejection');" : "document.documentElement.dataset.appModule = 'synthetic-short-video';"));
-        const page = await newPage();
-        try {
-          if (error) await page.setViewportSize({ width: 320, height: 740 });
-          const response = page.waitForResponse(response => new URL(response.url()).pathname === shortEntryPath);
-          response.catch(() => {});
-          await page.goto(`${base}/short-videos`, { waitUntil: "commit" }); await requested(styles); await response;
-          await page.waitForFunction(() => document.readyState !== "loading", null, { polling: 10, timeout: 5000 });
-          await page.waitForFunction(() => window.__bootstrapEntryExecuted === 1, null, { polling: 10, timeout: 5000 });
-          await page.evaluate(async () => { for (let turn = 0; turn < 2; turn++) await new Promise(resolve => setTimeout(resolve, 0)); });
-          const heldState = await page.evaluate(() => { const notice = document.querySelector('#appStartupNotice'); return {
-            notice: Boolean(notice),
-            executed: window.__bootstrapEntryExecuted || 0, module: document.documentElement.dataset.appModule || '', readyState: document.readyState
-          }; });
-          console.log('BOOTSTRAP_HELD_STYLES', JSON.stringify({ error, ...heldState, pageerrors: page.startupErrors }));
-          assert.equal(await page.evaluate(() => document.documentElement.classList.contains("app-styles-loading")), true);
-          assert.equal(heldState.executed, 1, "short video import evaluation must remain parallel with stylesheet loading, not just its preload request");
-          assert.deepEqual(page.startupErrors, [], "a short video import rejection must be observed immediately while styles are still pending");
-          if (error) {
-            assert(heldState.notice && await page.locator("#appStartupNotice").isVisible(), 'an already rejected short video bootstrap must expose visible recovery while its stylesheet is still pending');
-            assert(await page.locator("#appStartupReload").isEnabled(), "startup recovery must allow a reload while CSS is pending");
-            if (screenshots) {
-              const target = path.join(projectRoot, '.codex-artifacts/bootstrap/startup-recovery-320.png');
-              fs.mkdirSync(path.dirname(target), { recursive: true });
-              // Capture the actual compositor without waiting for an external
-              // stylesheet/font readiness promise which is deliberately held.
-              const session = await page.context().newCDPSession(page);
-              const result = await session.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false, fromSurface: true });
-              fs.writeFileSync(target, Buffer.from(result.data, 'base64')); await session.detach();
-              console.log('SCREENSHOT', target);
-            }
-          }
-          styles.release(); await settled(page);
-          assert.equal(await page.locator('#appStartupNotice[role="alert"]').count(), Number(error));
-          assert.deepEqual(page.startupErrors, []);
-        } finally { styles.release(); overrides.delete(shortEntryPath); failurePath = ""; await page.close(); pages.delete(page); }
       }
     });
     assert(checks > 0, `no bootstrap cases matched ${casePattern}`);

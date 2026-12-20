@@ -1,4 +1,4 @@
-import { createIntakeLibrarySearch } from "./intake-library-search.js?v=6";
+import { createIntakeLibrarySearch } from "./intake-library-search.js?v=7";
 import { createIntakeJobLookup } from "./intake-job-lookup.js?v=1";
 import { jasnaDetails } from "../jasna.js";
 import { captureWebAccount, checkWebAccountResponse } from "../../../platform/accounts/session-context.js";

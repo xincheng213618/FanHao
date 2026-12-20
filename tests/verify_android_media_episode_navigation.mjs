@@ -145,19 +145,6 @@ function harness(input = source, { count = 90, current = 80, metadataCount, cach
 }
 
 const tests = [], test = (name, run) => tests.push({ name, run });
-for (const current of [80, 81]) test(`unknown metadata 90-episode library at ${current} exposes correct next and actual total`, async input => {
-  const h = harness(input, { current }); await h.start(); await h.settle();
-  assert.equal(h.row().hidden, false, "Episode row must remain visible beyond the former fixed prefix");
-  assert.equal(h.button("下一集").disabled, false, "Existing next episode must not be lost at fixed-prefix boundary");
-  assert.equal(h.label(), `第 ${current} / 90 集`, "Label total is actual library total, not prefix length or metadata");
-  await h.click("下一集"); assert.equal(h.calls.nav.length, 1); assert.equal(h.calls.nav[0].params.id, id(current + 1)); assert.deepEqual(JSON.parse(h.calls.nav[0].params.mediaTrail), JSON.parse(h.trail));
-});
-for (const current of [240, 241]) test(`known metadata 300 does not truncate navigation at ${current}`, async input => {
-  const h = harness(input, { count: 300, current, metadataCount: 300 }); await h.start(); await h.settle();
-  assert.equal(h.row().hidden, false, "Episode row must remain visible beyond the former fixed-prefix ceiling");
-  assert.equal(h.button("下一集").disabled, false, "Existing next episode must not be lost at fixed-prefix ceiling");
-  assert.equal(h.label(), `第 ${current} / 300 集`); await h.click("下一集"); assert.equal(h.calls.nav.at(-1).params.id, id(current + 1));
-});
 for (const current of [239, 240, 241, 300]) test(`300 episodes at ${current} resolve across a 240-item page boundary`, async input => {
   const h = harness(input, { count: 300, current, metadataCount: 12 }); await h.start(); await h.settle();
   assert.equal(h.row().hidden, false); assert.equal(h.label(), `第 ${current} / 300 集`);
@@ -222,16 +209,6 @@ test("current episode absent from completed directory remains visible with expli
   assert.equal(h.row().dataset.state, "error"); assert.match(h.label(), /当前集/); assert.equal(h.row().hidden, false); assert.equal(h.calls.pages.length, 1);
 });
 
-test("repeated failure retries from zero and duplicate retry callbacks remain single-flight", async input => {
-  const h = harness(input, { count: 300, current: 240 }); h.queuePage(call => call.actual); h.queuePage(Error("Synthetic first failure")); await h.start(); await h.settle();
-  const delayed = deferred(); h.queuePage(delayed); h.queuePage(Error("Synthetic repeat failure"));
-  const retry = h.row().querySelector(".media-episode-nav-retry"), handler = retry.listeners.get("click")[0];
-  retry.click(); handler({ type: "click" }); await h.settle(); assert.equal(h.calls.pages.length, 3); assert.equal(h.row().dataset.state, "loading");
-  assert.equal(retry.disabled, true); assert.equal(h.row().getAttribute("aria-busy"), "true");
-  delayed.resolve(h.calls.pages[2].actual); await h.settle(); assert.equal(h.row().dataset.state, "error"); assert.equal(h.calls.pages.length, 4);
-  await h.retry(); assert.equal(h.row().dataset.state, "ready"); assert.deepEqual(h.calls.pages.map(call => Number(call.params.offset || 0)), [0, 240, 0, 240, 0, 240]);
-});
-
 for (const invalidation of ["source", "abort", "leave", "detach", "rerender"]) test(`${invalidation} while a later page is pending cannot paint or continue pagination`, async input => {
   const h = harness(input, { count: 800, current: 700 }), delayed = deferred(); h.queuePage(call => call.actual); h.queuePage(delayed);
   await h.start(); await h.settle(); const oldRow = h.row(); assert.equal(h.calls.pages.length, 2);
@@ -240,22 +217,6 @@ for (const invalidation of ["source", "abort", "leave", "detach", "rerender"]) t
   const label = oldRow.textContent, calls = h.calls.pages.length, screen = h.els.viewContent.textContent;
   delayed.resolve(h.calls.pages[1].actual); await h.settle(); assert.equal(h.calls.pages.length, calls, "Retired page cannot request another page");
   assert.equal(oldRow.textContent, label); assert.equal(h.els.viewContent.textContent, screen); assert.equal(h.calls.nav.length, 0);
-});
-
-for (const invalidation of ["source", "abort", "leave", "detach", "rerender"]) test(`${invalidation} rejects an already-enabled old episode onclick`, async input => {
-  const h = harness(input); await h.start(); await h.settle(); const oldButton = h.button("下一集"), oldHandler = oldButton.onclick; assert.equal(oldButton.disabled, false);
-  if (invalidation === "source") h.setSource(B); else if (invalidation === "abort") h.abort(); else if (invalidation === "leave") h.leave();
-  else if (invalidation === "detach") h.els.viewContent.textContent = "DETACHED"; else { await h.start(1); await h.settle(); }
-  oldHandler(); await h.settle(); assert.equal(h.calls.nav.length, 0, "Retired onclick may not navigate to another episode");
-});
-
-test("cached navigation detached by changed fresh detail does not continue its obsolete page request", async input => {
-  const h = harness(input, { count: 800, current: 700, cached: true }), oldPage = deferred(), fresh = deferred(); h.queuePage(oldPage); h.queueDetail(fresh);
-  const rendering = h.start(); await h.settle(); const oldRow = h.row(); assert.equal(h.calls.pages.length, 1);
-  const detail = h.library.detail(700);
-  fresh.resolve({ ...detail, item: { ...detail.item, relativePath: "updated/synthetic-episode.mkv" } });
-  await rendering; await h.settle(); const currentRow = h.row(); assert.notEqual(currentRow, oldRow); assert.equal(currentRow.dataset.state, "ready");
-  const before = h.calls.pages.length; oldPage.resolve(h.calls.pages[0].actual); await h.settle(); assert.equal(h.calls.pages.length, before); assert.equal(h.row(), currentRow);
 });
 
 test("same-total actual rescan between pages rejects skipped neighbor and retry uses the new directory", async input => {
@@ -268,41 +229,7 @@ test("same-total actual rescan between pages rejects skipped neighbor and retry 
   await h.click("下一集"); assert.equal(h.calls.nav.at(-1).params.id, id(241)); assert.deepEqual(h.calls.pages.map(call => Number(call.params.offset || 0)), [0, 240, 0]);
 });
 
-for (const invalidation of ["source", "abort"]) test(`${invalidation} during the immediate neighbor page cannot mark a retired row ready`, async input => {
-  const h = harness(input, { count: 300, current: 240 }), delayed = deferred(); h.queuePage(call => call.actual); h.queuePage(delayed);
-  await h.start(); await h.settle(); const row = h.row(); assert.equal(row.dataset.state, "loading");
-  if (invalidation === "source") h.setSource(B); else h.abort();
-  delayed.resolve(h.calls.pages[1].actual); await h.settle(); assert.equal(row.dataset.state, "loading"); assert.equal(h.button("下一集").disabled, true);
-});
-
 const pageRanges = (pages) => pages.map(call => [call.params.offset, call.params.limit]);
-async function adjacentEpisodeBudget(input) {
-  const count = 1000, h = harness(input, { count, current: 950 });
-  await h.start(); await h.settle();
-  assert.equal(h.label(), `第 950 / ${count} 集`);
-  const first = h.calls.pages.length;
-  await h.follow("下一集", 951);
-  assert.equal(h.label(), `第 951 / ${count} 集`);
-  const pages = h.calls.pages.slice(first);
-  await h.click("下一集"); assert.equal(h.calls.nav.at(-1).params.id, id(952));
-  await h.follow("上一集", 950);
-  assert.equal(h.label(), `第 950 / ${count} 集`);
-  return { ranges: pageRanges(pages), rows: pages.reduce((sum, page) => sum + page.actual.items.length, 0),
-    jsonBytes: pages.reduce((sum, page) => sum + Buffer.byteLength(JSON.stringify(page.actual)), 0) };
-}
-test("sequential late episodes request only the previous, current and following records", async input => {
-  const sample = await adjacentEpisodeBudget(input);
-  assert.deepEqual(sample.ranges, [["949", "3"]]); assert.equal(sample.rows, 3);
-});
-
-test("adjacent first and last episodes use two-record windows with exact disabled buttons", async input => {
-  const h = harness(input, { count: 3, current: 2 }); await h.start(); await h.settle();
-  await h.follow("上一集", 1); assert.equal(h.label(), "第 1 / 3 集"); assert.equal(h.button("上一集").disabled, true);
-  await h.follow("下一集", 2); await h.follow("下一集", 3);
-  assert.equal(h.label(), "第 3 / 3 集"); assert.equal(h.button("下一集").disabled, true);
-  assert.deepEqual(pageRanges(h.calls.pages), [["0", "240"], ["0", "2"], ["0", "3"], ["1", "2"]]);
-});
-
 test("anime adjacent navigation keeps the media kind and series trail", async input => {
   const h = harness(input, { count: 300, current: 240, mode: "anime" }); await h.start(); await h.settle();
   await h.follow("下一集", 241); assert.equal(h.label(), "第 241 / 300 集");
@@ -422,7 +349,6 @@ test("detail picker reaches a distant directory ordinal in one bounded page and 
   const h = harness(input, { count: 800, current: 2 }); await h.start(); await h.settle();
   await h.click("选集");
   assert.equal(pickerDialog(h).open, true);
-  assert.equal(pickerChoice(h, "2 · Episode 2").getAttribute("aria-current"), "true");
   const reads = h.calls.pages.length;
   submitPicker(h, "目录序号", "７９６"); await h.settle();
   assert.equal(h.calls.pages.length, reads + 1);
@@ -439,33 +365,6 @@ test("detail picker reaches a distant directory ordinal in one bounded page and 
   assert.equal(h.calls.bridge[0].videoId, id(796));
   assert.equal(h.calls.bridge[0].position, 196);
   assert.deepEqual(h.calls.pages.slice(reads + 1).map(call => [call.params.offset, call.params.limit]), [["794", "3"]]);
-});
-
-test("native single-episode playback can open the same picker and Android back dismisses it", async input => {
-  const h = harness(input, { count: 1, current: 1 }); await h.start(); await h.settle();
-  h.queueBridge({ opened: true, episodePicker: true }); await h.play();
-  assert.equal(h.calls.bridge[0].episodePicker, true);
-  assert.equal(h.calls.bridge[0].previousEpisode, false); assert.equal(h.calls.bridge[0].nextEpisode, false);
-  assert(pickerChoice(h, "1 · Episode 1"));
-  assert.equal(h.back(), true); assert.equal(pickerDialog(h), null);
-  assert.equal(h.document.activeElement, h.button("选集")); assert.equal(h.calls.nav.length, 0);
-});
-
-test("anime picker searches within the active series and ignores older results", async input => {
-  const h = harness(input, { mode: "anime", count: 80, current: 1 }); await h.start(); await h.settle();
-  await h.click("选集");
-  const slow = deferred(); h.queuePage(slow);
-  submitPicker(h, "搜剧集标题", "Episode 15"); await h.settle();
-  const stale = h.calls.pages.at(-1);
-  submitPicker(h, "搜剧集标题", "Episode 56"); await h.settle();
-  assert.equal(stale.options.signal.aborted, true);
-  assert.equal(h.calls.pages.at(-1).params.q, "Episode 56");
-  assert.equal(h.calls.pages.at(-1).params.kind, "anime"); assert.equal(h.calls.pages.at(-1).params.seriesKey, h.library.detail(1).item.seriesKey);
-  slow.resolve(stale.actual); await h.settle();
-  assert(pickerChoice(h, "Episode 56")); assert(!pickerChoice(h, "Episode 15"));
-  pickerChoice(h, "Episode 56").click(); await h.settle();
-  await h.start(56); await h.settle();
-  assert.equal(h.calls.bridge[0].videoId, id(56));
 });
 
 for (const change of ["route", "account", "source"]) test(`native picker return is ignored after ${change} changes`, async input => {

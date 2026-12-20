@@ -79,7 +79,7 @@ export function openMobileActionSheet(config = {}) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = `fanhao-sort-option mobile-action-sheet-option${option.variant ? ` ${option.variant}` : ""}`;
-    button.classList.toggle("active", option.active === true || option.value === config.value);
+    button.classList.toggle("active", option.active === true || (config.value !== undefined && option.value === config.value));
     button.textContent = option.label;
     button.disabled = Boolean(option.disabled);
     button.addEventListener("click", () => {

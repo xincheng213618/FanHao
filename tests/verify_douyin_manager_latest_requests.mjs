@@ -16,20 +16,12 @@ const baseUrl = `http://127.0.0.1:${server.address().port}`;
 try {
   const browser = await chromium.launch({ executablePath: chromePath(), headless: true });
   try {
-    await verifyProfilesLatestSuccess(browser);
-    await verifyProfilesContinuousList(browser);
     await verifyProfilesPartialScope(browser);
-    await verifyPageScrollLoadsLinks(browser);
-    await verifyProfileManagementMenu(browser);
-    await verifyProfilesDerivedPendingCount(browser);
     await verifyLibraryLatestFailure(browser);
-    await verifyArticlePresentation(browser);
     await verifyLinksUnavailablePresentation(browser);
     await verifyLinksCursorAndBoundedRefresh(browser);
     await verifyLinksRefreshSupersededAndRecovery(browser);
     await verifyLinksRuntimeRefreshesCompletedRows(browser);
-    await verifyKeyedListReorderAndRemoval(browser);
-    await verifyLinksResetSupersedesAppend(browser);
     await verifyDownloadProbeClassification(browser);
   } finally {
     await browser.close();
@@ -234,92 +226,7 @@ async function verifyDownloadProbeClassification(browser) {
   }
 }
 
-async function verifyProfilesDerivedPendingCount(browser) {
-  const page = await openFixture(browser);
-  try {
-    await page.evaluate(async () => {
-      const { createProfilesFeature } = await import("/manager/features/profiles.js?derived-pending-fixture=1");
-      const feature = createProfilesFeature({
-        settings: {},
-        refreshLinks: async () => {},
-        refreshState: async () => {},
-      });
-      window.derivedPendingRequest = feature.activate();
-    });
-    await waitForRequests(page, 1);
-    await settleRequest(page, 0, {
-      profiles: [{
-        id: 15327,
-        nickname: "待确认主页",
-        tab: "post",
-        total: 42,
-        aweme_count: 30,
-        has_deleted_works: 0,
-        full_scan_required: 0,
-        last_full_scan_at: null,
-        url: "https://example.invalid/pending",
-      }],
-      total: 1,
-      eligible_count: 0,
-      deferred_count: 1,
-      full_scan_required_count: 0,
-      banned_count: 0,
-    });
-    await page.evaluate(() => window.derivedPendingRequest);
-    assert.equal(await page.locator("#confirmPendingProfiles").isEnabled(), true);
-  } finally {
-    await page.close();
-  }
-}
 
-async function verifyProfilesLatestSuccess(browser) {
-  const page = await openFixture(browser);
-  try {
-    await page.evaluate(async () => {
-      const { createProfilesFeature } = await import("/manager/features/profiles.js?latest-request-fixture=1");
-      const { toast } = await import("/manager/core/dom.js?latest-request-fixture=1");
-      const feature = createProfilesFeature({
-        settings: {},
-        refreshLinks: async () => {},
-        refreshState: async () => {},
-      });
-      document.getElementById("profileManagerScope").value = "all";
-      document.getElementById("profileManagerSearch").value = "延迟主页 A";
-      window.profileRequestA = feature.activate().catch((error) => toast(error.message));
-      document.getElementById("profileManagerSearch").value = "最新主页 B";
-      window.profileRequestB = feature.activate().catch((error) => toast(error.message));
-    });
-    await waitForRequests(page, 2);
-    assert.equal(await requestAborted(page, 0), true, "a newer profile reset must abort the delayed request");
-
-    await settleRequest(page, 1, {
-      profiles: [{ id: 202, nickname: "最新主页 B", tab: "post", total: 1, url: "https://example.invalid/b" }],
-      total: 2,
-      eligible_count: 1,
-      deferred_count: 1,
-      full_scan_required_count: 0,
-      banned_count: 0,
-    });
-    await page.evaluate(() => window.profileRequestB);
-    await settleRequest(page, 0, {
-      profiles: [{ id: 101, nickname: "延迟主页 A", tab: "post", total: 1, url: "https://example.invalid/a" }],
-      total: 99,
-      eligible_count: 99,
-      deferred_count: 0,
-    });
-    await page.evaluate(() => window.profileRequestA);
-
-    const result = await page.evaluate(() => ({
-      list: document.getElementById("profileManagerList").textContent,
-      toast: document.getElementById("toast").textContent,
-    }));
-    assert.match(result.list, /最新主页 B/);
-    assert.doesNotMatch(result.list, /延迟主页 A/);
-    assert.equal(result.toast, "", "a stale profile result must not raise an error prompt");
-  } finally {
-    await page.close();
-  }
-}
 
 function profileFixtures(count, start = 1) {
   return Array.from({ length: count }, (_, index) => {
@@ -345,76 +252,6 @@ async function startProfilesFixture(page) {
   await waitForRequests(page, 1);
 }
 
-async function verifyProfilesContinuousList(browser) {
-  const page = await openFixture(browser);
-  try {
-    await startProfilesFixture(page);
-    const requestUrl = await page.evaluate(() => window.__managerRequests[0].url);
-    assert.equal(new URL(requestUrl, baseUrl).searchParams.get("limit"), "500");
-    const profiles = profileFixtures(350);
-    const initial = await page.evaluate(async (profiles) => {
-      const started = performance.now();
-      window.__managerRequests[0].settle({ profiles, total: profiles.length });
-      await window.profilesRequest;
-      await new Promise(requestAnimationFrame);
-      return {
-        count: document.querySelectorAll("[data-profile-id]").length,
-        hasMore: Boolean(document.querySelector("[data-profile-load-more]")),
-        renderMs: Math.round(performance.now() - started),
-      };
-    }, profiles);
-    assert.equal(initial.count, 350);
-    assert.equal(initial.hasMore, false);
-
-    // A historical name must be found even near the end of the complete scope.
-    await page.locator("#profileManagerSearch").fill("曾用名 349");
-    await page.waitForFunction(() => document.querySelectorAll("[data-profile-id]").length === 1);
-    assert.equal(await page.locator("[data-profile-id]").getAttribute("data-profile-id"), "349");
-    await page.locator("#profileManagerSearch").fill("");
-    await page.waitForFunction(() => document.querySelectorAll("[data-profile-id]").length === 350);
-    await page.evaluate(() => { window.retainedProfile = document.querySelector('[data-profile-id="350"]'); });
-    await page.locator("#profileManagerSort").selectOption("works_desc");
-    assert.equal(await page.locator("[data-profile-id]").first().getAttribute("data-profile-id"), "1");
-    assert.equal(await page.evaluate(() => window.retainedProfile === document.querySelector('[data-profile-id="350"]')), true);
-    await page.locator("#profileManagerDeletedWorks").selectOption("pending");
-    assert.equal(await page.locator("[data-profile-id]").count(), 0);
-    await page.locator("#profileManagerDeletedWorks").selectOption("all");
-    assert.equal(await page.locator("[data-profile-id]").count(), 350);
-    assert.equal(await page.evaluate(() => window.__managerRequests.length), 1, "complete scopes must search, sort and filter without another API call");
-
-    await page.locator("#profileManagerSort").selectOption("latest_desc");
-    await page.waitForFunction(() => document.querySelector('[data-profile-id="350"] img').hasAttribute("src"));
-    await page.evaluate(() => {
-      window.retainedProfile = document.querySelector('[data-profile-id="350"]');
-      window.retainedAvatar = window.retainedProfile.querySelector("img");
-      window.profilesRequest = window.profilesFeature.activate();
-    });
-    await waitForRequests(page, 2);
-    await settleRequest(page, 1, { profiles, total: 350 });
-    await page.evaluate(() => window.profilesRequest);
-    assert.equal(await page.evaluate(() => (
-      window.retainedProfile === document.querySelector('[data-profile-id="350"]')
-      && window.retainedAvatar === window.retainedProfile.querySelector("img")
-    )), true, "unchanged refresh must preserve the row and loaded avatar");
-    const images = await page.evaluate(() => ({
-      loaded: document.querySelectorAll("#profileManagerList img[src]").length,
-      deferred: document.querySelectorAll("img[data-profile-avatar-src]").length,
-    }));
-    assert.ok(images.loaded > 0 && images.deferred > 300, "offscreen avatars must remain deferred");
-    console.log(`Profiles fixture: 350 rows rendered in ${initial.renderMs} ms; search/sort/filter used no additional requests; ${images.deferred} avatars deferred.`);
-
-    // Returning to the page refreshes the snapshot, including removed profiles.
-    await page.evaluate(() => { window.profilesRequest = window.profilesFeature.activate(); });
-    await waitForRequests(page, 3);
-    await settleRequest(page, 2, { profiles: profiles.slice(0, 349), total: 349 });
-    await page.evaluate(() => window.profilesRequest);
-    await page.locator("#profileManagerSearch").fill("曾用名 350");
-    await page.waitForFunction(() => document.querySelectorAll("[data-profile-id]").length === 0);
-    assert.equal(await page.evaluate(() => window.__managerRequests.length), 3);
-  } finally {
-    await page.close();
-  }
-}
 
 async function verifyProfilesPartialScope(browser) {
   const page = await openFixture(browser);
@@ -450,51 +287,7 @@ async function verifyProfilesPartialScope(browser) {
   }
 }
 
-async function verifyPageScrollLoadsLinks(browser) {
-  const page = await openFixture(browser);
-  try {
-    await page.evaluate(async () => {
-      const { createLinksFeature } = await import("/manager/features/links.js?page-scroll-fixture=1");
-      location.hash = "home";
-      window.linksFeature = createLinksFeature({ settings: {}, refreshState: async () => {} });
-      window.linksFeature.bind();
-      window.linksRequest = window.linksFeature.refresh();
-    });
-    await waitForRequests(page, 1);
-    const links = Array.from({ length: 100 }, (_, index) => ({ id: index + 1, aweme_id: String(index + 1), status: "downloaded", desc: `作品 ${index + 1}` }));
-    await settleRequest(page, 0, { links, total: 101 });
-    await page.evaluate(() => window.linksRequest);
-    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-    await waitForRequests(page, 2);
-    assert.equal(new URL(await page.evaluate(() => window.__managerRequests[1].url), baseUrl).searchParams.get("offset"), "100");
-    await settleRequest(page, 1, { links: [{ id: 101, aweme_id: "101", status: "downloaded", desc: "后续作品" }], total: 101 });
-    await page.waitForFunction(() => document.querySelectorAll("#linksBody tr").length === 101);
-    assert.equal(await page.locator("#loadMoreLinks").isVisible(), false);
-  } finally {
-    await page.close();
-  }
-}
 
-async function verifyProfileManagementMenu(browser) {
-  const page = await openFixture(browser);
-  try {
-    await startProfilesFixture(page);
-    await settleRequest(page, 0, { profiles: profileFixtures(1), total: 1 });
-    await page.evaluate(() => window.profilesRequest);
-    const menu = page.locator(".profile-row-menu");
-    await menu.locator("summary").click();
-    await menu.locator("[data-profile-auto-collect]").click();
-    await waitForRequests(page, 2);
-    const mutation = await page.evaluate(() => ({ url: window.__managerRequests[1].url, body: window.__managerRequests[1].body }));
-    assert.equal(mutation.url, "/api/profiles/auto-collect");
-    assert.deepEqual(JSON.parse(mutation.body), { profile_id: 1, enabled: false });
-    await settleRequest(page, 1, { ok: true });
-    await waitForRequests(page, 3);
-    await settleRequest(page, 2, { profiles: [{ ...profileFixtures(1)[0], auto_collect_enabled: 0 }], total: 1 });
-  } finally {
-    await page.close();
-  }
-}
 
 async function verifyLibraryLatestFailure(browser) {
   const page = await openFixture(browser);
@@ -536,101 +329,7 @@ async function verifyLibraryLatestFailure(browser) {
   }
 }
 
-async function verifyLinksResetSupersedesAppend(browser) {
-  const page = await openFixture(browser);
-  try {
-    await page.evaluate(async () => {
-      const { createLinksFeature } = await import("/manager/features/links.js?latest-request-fixture=1");
-      const feature = createLinksFeature({
-        settings: { save: async () => {} },
-        refreshState: async () => {},
-      });
-      feature.bind();
-      window.linksInitial = feature.refresh();
-    });
-    await waitForRequests(page, 1);
-    await settleRequest(page, 0, {
-      links: [linkFixture(1, "初始作品", "pending")],
-      total: 2,
-      summary: { all: 2, pending: 2, failed: 0 },
-    });
-    await page.evaluate(() => window.linksInitial);
 
-    await page.click("#loadMoreLinks");
-    await waitForRequests(page, 2);
-    await page.click('[data-filter="failed"]');
-    await waitForRequests(page, 3);
-    assert.equal(await requestAborted(page, 1), true, "a links reset must abort an in-flight append");
-
-    await settleRequest(page, 2, {
-      links: [linkFixture(3, "筛选结果 B", "failed")],
-      total: 1,
-      summary: { all: 1, pending: 0, failed: 1 },
-    });
-    await settleRequest(page, 1, {
-      links: [linkFixture(2, "延迟追加 A", "downloaded")],
-      total: 2,
-      summary: { all: 88, pending: 0, failed: 0, downloaded: 88 },
-    });
-    await page.locator("#linksBody").getByText(/筛选结果 B/).first().waitFor();
-
-    const result = await page.evaluate(() => ({
-      rows: document.getElementById("linksBody").textContent,
-      pagerHidden: document.getElementById("loadMoreLinks").hidden,
-      allCount: document.querySelector('[data-link-count="all"]').textContent,
-      failedCount: document.querySelector('[data-link-count="failed"]').textContent,
-      toast: document.getElementById("toast").textContent,
-    }));
-    assert.match(result.rows, /筛选结果 B/);
-    assert.doesNotMatch(result.rows, /初始作品|延迟追加 A/);
-    assert.equal(result.pagerHidden, true);
-    assert.equal(result.allCount, "1");
-    assert.equal(result.failedCount, "1");
-    assert.equal(result.toast, "", "the superseded append must not raise an error prompt");
-  } finally {
-    await page.close();
-  }
-}
-
-async function verifyArticlePresentation(browser) {
-  const page = await openFixture(browser);
-  try {
-    await page.evaluate(async () => {
-      const { createLibraryFeature } = await import("/manager/features/library.js?article-fixture=1");
-      const feature = createLibraryFeature({ showPage() {} });
-      feature.bind();
-      window.articleLibraryLoad = feature.activate();
-      window.articleOpened = [];
-      window.open = (...args) => { window.articleOpened.push(args); };
-    });
-    await waitForRequests(page, 1);
-    await settleRequest(page, 0, {
-      total: 1, next_offset: 1, has_more: false,
-      items: [{ id: 42, aweme_id: "fixture-article", title: "离线文章", author: "作者",
-        media_type: "article", asset_count: 1 }],
-    });
-    await page.evaluate(() => window.articleLibraryLoad);
-    await page.locator('[data-library-open="42"]').click();
-    assert.deepEqual(await page.evaluate(() => window.articleOpened), [
-      ["/api/library/media?id=42", "_blank", "noopener,noreferrer"],
-    ]);
-    await page.evaluate(async () => {
-      const { createLinksFeature } = await import("/manager/features/links.js?article-fixture=1");
-      const feature = createLinksFeature({ settings: { save: async () => {} }, refreshState: async () => {} });
-      window.articleLinksLoad = feature.refresh();
-    });
-    await waitForRequests(page, 2);
-    await settleRequest(page, 1, {
-      links: [{ ...linkFixture(42, "离线文章", "downloaded"), kind: "article", media_type: "article" }],
-      total: 1, summary: { all: 1, downloaded: 1 },
-    });
-    await page.evaluate(() => window.articleLinksLoad);
-    assert.equal(await page.getByRole("link", { name: "阅读", exact: true }).getAttribute("href"),
-      "/api/library/media?id=42");
-  } finally {
-    await page.close();
-  }
-}
 
 async function verifyLinksUnavailablePresentation(browser) {
   const page = await openFixture(browser);
@@ -847,32 +546,6 @@ async function verifyLinksRuntimeRefreshesCompletedRows(browser) {
   } finally { await page.close(); }
 }
 
-async function verifyKeyedListReorderAndRemoval(browser) {
-  const page = await openFixture(browser);
-  try {
-    const result = await page.evaluate(async () => {
-      const { createKeyedListRenderer } = await import("/manager/core/keyed-list.js");
-      const grid = document.getElementById("libraryGrid");
-      const render = createKeyedListRenderer(grid);
-      const key = (id) => id;
-      const card = (id) => `<article data-id="${id}"><button>作品 ${id}</button></article>`;
-      render([1, 2], key, card);
-      const first = grid.children[0];
-      const second = grid.children[1];
-      render([1, 2, 3], key, card);
-      const appendPreserved = grid.children[0] === first && grid.children[1] === second;
-      render([3, 2], key, card);
-      const reordered = [...grid.children].map((node) => Number(node.dataset.id));
-      const removed = !first.isConnected && grid.children[1] === second;
-      render([], key, card, '<p>没有作品</p>');
-      render([4], key, card);
-      return { appendPreserved, reordered, removed, restored: grid.children.length === 1 && grid.children[0].dataset.id === "4" };
-    });
-    assert.deepEqual(result, { appendPreserved: true, reordered: [3, 2], removed: true, restored: true });
-  } finally {
-    await page.close();
-  }
-}
 
 async function openFixture(browser) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });

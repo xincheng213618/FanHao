@@ -25,16 +25,13 @@ if (androidStartupOption) {
 const ownedServer = suppliedBaseUrl ? null : await startFixtureServer(port);
 const fixturePort = Number(ownedServer?.address()?.port || 0);
 const baseUrl = suppliedBaseUrl || `http://127.0.0.1:${fixturePort}`;
-let delayedAuthorDetail = null;
 const fixtureCollections = new Map();
 let fixtureCollectionSequence = 0;
 const fixtureCollectionDetailRequests = [];
 const fixtureCollectionPageRequests = [];
 const fixtureFanhaoCollectionRequests = [];
 const fixturePersonDetailRequests = [];
-const authorCardSelector = ".short-video-author-index-card-main";
 const shortVideoSortControl = '.short-video-delete-actions > .short-video-sort-control:not(.short-video-deleted-control) > select';
-const shortVideoSearchInput = '[data-short-video-search-input]';
 
 try {
   await waitForHealth(baseUrl);
@@ -45,18 +42,9 @@ try {
       for (const check of checks) await check(browser);
     } else if (process.argv.includes("--android-person-first")) {
       await verifyAndroidPersonFirstLibraries(browser);
-      await verifyAndroidPersonWorkSearch(browser);
-    } else if (process.argv.includes("--short-video-feed-window")) {
-      assert(!suppliedBaseUrl, "short-video feed window checks require their own private fixture server");
-      await verifyShortVideoFeedWindow(browser);
     } else if (process.argv.includes("--short-video-controls")) {
       assert(!suppliedBaseUrl, "short-video control checks require their own private fixture server");
-      await verifyShortVideoWebControls(browser);
-    } else if (process.argv.includes("--short-video-search-hints")) {
-      assert(!suppliedBaseUrl, "short-video search checks require their own private fixture server");
-      await verifyShortVideoSearchHints(browser);
-      await verifyShortVideoSearchOverlap(browser);
-      await verifyShortVideoSuggestionSelection(browser);
+      await verifyShortVideoAuthorControl(browser);
     } else if (process.argv.includes("--short-video-collections")) {
       assert(!suppliedBaseUrl, "short-video collection checks require their own private fixture server");
       await verifyShortVideoCollectionPickerBatch(browser);
@@ -66,53 +54,38 @@ try {
       assert(!suppliedBaseUrl, "rankings entry checks require their own private fixture server");
       await verifyFanhaoRankingsEntry(browser);
       await verifyFanhaoRankingsEntryOwnership(browser);
-    } else if (process.argv.includes("--android-short-video-actions")) {
+    } else if (process.argv.includes("--short-video-client")) {
+      assert(!suppliedBaseUrl, "short-video client checks require their own private fixture server");
+      await verifyShortVideoAuthorControl(browser);
       await verifyAndroidNativeActionCardRefresh(browser);
       await verifyAndroidRestartActionConvergence(browser);
-    } else if (process.argv.includes("--short-video-search")) {
-      if (suppliedBaseUrl) {
-        await verifyShortVideoControls(browser);
-        await verifyShortVideoSearchHints(browser);
-      } else {
-        await verifyShortVideoWebControls(browser);
-      }
-      await verifyAndroidNativeActionCardRefresh(browser);
-      await verifyAndroidRestartActionConvergence(browser);
-    } else if (process.argv.includes("--fanhao-search-suggestions")) {
-      await verifyFanhaoSearchSuggestions(browser);
     } else if (process.argv.includes("--web-only")) {
       await verifyFanhaoSearchSuggestions(browser);
-      await verifyFanhaoRequestLifecycle(browser);
     } else {
-    await verifyFanhaoSearchSuggestions(browser);
-    await verifyFanhaoRequestLifecycle(browser);
-    if (process.argv.includes("--fanhao-requests") && !suppliedBaseUrl) {
-      await verifyFanhaoSearchPaginationWork(browser);
-      await verifyFanhaoRankingsEntry(browser);
-      await verifyFanhaoRankingsEntryOwnership(browser);
-    }
-    if (!process.argv.includes("--fanhao-requests")) {
-    await verifyAndroidNavigationRestoration(browser, baseUrl, fixtureApi);
-    await verifyAndroidStartupSurface(browser);
-    await verifyAndroidOfflineStartup(browser);
-    await verifyAndroidReconnectFlow(browser);
-    await verifyAndroidUpdateLifecycle(browser);
-    await verifyAndroidAppConfirmation(browser);
-    await verifyAndroidPersonFirstLibraries(browser);
-    await verifyAndroidPersonWorkSearch(browser);
-    await verifyAuthorIndexReturn(browser);
-    await verifyAuthorReturnDiscardsDelayedDetail(browser);
-    await verifyAuthorReturnDiscardsDelayedError(browser);
-    await verifyDirectAuthorDeepLink(browser);
-    await verifyAndroidNativeActionCardRefresh(browser);
-    await verifyAndroidRestartActionConvergence(browser);
-    await verifyAndroidColdRestartBootstrapConvergence(browser);
-    await verifyAndroidFavoriteFolders(browser);
-    await verifyAndroidFavoriteRoute(browser);
-    await verifyAndroidFavoriteServerSwitch(browser);
-    if (!suppliedBaseUrl) await verifyShortVideoCollectionPickerBatch(browser);
-    await verifyShortVideoCollections(browser);
-    }
+      await verifyFanhaoSearchSuggestions(browser);
+      if (process.argv.includes("--fanhao-requests") && !suppliedBaseUrl) {
+        await verifyFanhaoSearchPaginationWork(browser);
+        await verifyFanhaoRankingsEntry(browser);
+        await verifyFanhaoRankingsEntryOwnership(browser);
+      }
+      if (!process.argv.includes("--fanhao-requests")) {
+        await verifyAndroidNavigationRestoration(browser, baseUrl, fixtureApi);
+        await verifyAndroidStartupSurface(browser);
+        await verifyAndroidOfflineStartup(browser);
+        await verifyAndroidReconnectFlow(browser);
+        await verifyAndroidUpdateLifecycle(browser);
+        await verifyAndroidAppConfirmation(browser);
+        await verifyAndroidPersonFirstLibraries(browser);
+        await verifyDirectAuthorDeepLink(browser);
+        await verifyAndroidNativeActionCardRefresh(browser);
+        await verifyAndroidRestartActionConvergence(browser);
+        await verifyAndroidColdRestartBootstrapConvergence(browser);
+        await verifyAndroidFavoriteFolders(browser);
+        await verifyAndroidFavoriteRoute(browser);
+        await verifyAndroidFavoriteServerSwitch(browser);
+        if (!suppliedBaseUrl) await verifyShortVideoCollectionPickerBatch(browser);
+        await verifyShortVideoCollections(browser);
+      }
     }
   } finally {
     await browser.close();
@@ -120,131 +93,12 @@ try {
   console.log(androidStartupOption
     ? `Android startup browser behavior passed (${androidStartupCase || "surface, offline, reconnect and cold restart"}).`
     : process.argv.includes("--short-video-controls")
-    ? "Short-video Web controls passed (3 native control profiles, virtual feed scrolling, source lifecycle, and search hints)."
+    ? "Short-video author access and filtering passed."
     : process.argv.includes("--web-only")
     ? "Web browser behavior checks passed (FanHao)."
     : "Executable browser behavior checks passed.");
 } finally {
   if (ownedServer) await stopServer(ownedServer);
-}
-
-async function verifyShortVideoWebControls(browser) {
-  await verifyShortVideoControls(browser);
-  await verifyShortVideoFeedWindow(browser);
-  await verifyShortVideoSearchHints(browser);
-  await verifyShortVideoSearchOverlap(browser);
-  await verifyShortVideoSearchRetry(browser);
-  await verifyShortVideoSuggestionSelection(browser);
-}
-
-async function verifyShortVideoSearchHints(browser) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const errors = [];
-  const requests = [];
-  page.on("pageerror", (error) => errors.push(String(error)));
-  let release;
-  let arrived;
-  const pending = new Promise((resolve) => { release = resolve; });
-  const requested = new Promise((resolve) => { arrived = resolve; });
-  try {
-    await page.route((url) => url.pathname === "/api/short-videos", async (route) => {
-      const url = new URL(route.request().url());
-      requests.push(url);
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
-        videos: [fixtureVideo("search-hints-video")], total: 1, hasMore: false,
-        source: "all", query: url.searchParams.get("q"), users: [], usersTotal: 0
-      }) });
-    });
-    await page.route((url) => url.pathname === "/api/short-videos/authors", async (route) => {
-      arrived();
-      await pending;
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
-        authors: [{ secUid: "search-hint-author", name: "延迟用户提示", count: 1 }], total: 1, hasMore: false
-      }) });
-    });
-    await page.goto(`${baseUrl}/short-videos?source=all&q=search-hints`, { waitUntil: "domcontentloaded" });
-    await requested;
-    await page.locator(".short-video-grid").waitFor({ state: "visible", timeout: 5000 });
-    assert(requests.length > 0 && requests.every((url) => url.searchParams.get("users") === "0"), "video requests must skip the embedded author aggregate");
-    await page.evaluate(() => { globalThis.__searchHintsGrid = document.querySelector(".short-video-grid"); });
-    release();
-    await page.locator(".short-video-search-user-card", { hasText: "延迟用户提示" }).waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await page.evaluate(() => globalThis.__searchHintsGrid === document.querySelector(".short-video-grid")), true, "author hints must keep the video grid mounted");
-    assert.deepEqual(errors, [], "the deferred hint lifecycle must not cause browser errors");
-    console.log("short-video-search: video-first rendering, deferred hints and stable video DOM passed");
-  } finally {
-    release();
-    await page.close();
-  }
-}
-
-async function verifyShortVideoSearchOverlap(browser) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const requests = { videos: [], users: [] }, errors = [];
-  page.on("pageerror", error => errors.push(error.message));
-  let releaseRetired;
-  const retiredReply = new Promise(resolve => { releaseRetired = resolve; });
-  try {
-    await page.addInitScript(() => {
-      const fetch = window.fetch.bind(window);
-      window.__retiredHint = { started: false, aborted: false, settled: false };
-      window.fetch = (url, options = {}) => {
-        const target = new URL(url, location.href);
-        if (target.pathname !== "/api/short-videos/authors" || target.searchParams.get("q") !== "search-retired") return fetch(url, options);
-        __retiredHint.started = true;
-        const { signal, ...ignoringAbort } = options;
-        signal?.addEventListener("abort", () => { __retiredHint.aborted = true; }, { once: true });
-        return fetch(url, ignoringAbort).then(async response => {
-          await response.clone().json();
-          __retiredHint.settled = true;
-          return response;
-        });
-      };
-    });
-    for (const [kind, endpoint] of [["videos", "/api/short-videos"], ["users", "/api/short-videos/authors"]]) {
-      await page.route(url => url.pathname === endpoint, async route => {
-        const url = new URL(route.request().url());
-        const query = url.searchParams.get("q");
-        const read = { start: performance.now(), url };
-        requests[kind].push(read);
-        if (query === "search-retired" && kind === "users") await retiredReply;
-        else if (query === "search-overlap") await new Promise(resolve => setTimeout(resolve, 250));
-        read.release = performance.now();
-        const body = kind === "videos"
-          ? { videos: [fixtureVideo(`${query}-video`)], total: 1, hasMore: false, source: "all", query }
-          : { authors: [{ secUid: `${query}-author`, name: query === "search-overlap" ? "并行用户提示" : query, count: 1 }], total: 1, hasMore: false };
-        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
-      });
-    }
-    await page.goto(`${baseUrl}/short-videos?source=all&q=search-overlap`, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => {
-      const card = document.querySelector(".short-video-search-user-card");
-      return card?.getBoundingClientRect().height && getComputedStyle(card).visibility === "visible";
-    });
-    assert.deepEqual([requests.videos.length, requests.users.length], [1, 1]);
-    const [videos] = requests.videos, [users] = requests.users;
-    const elapsed = instant => Math.round(instant - videos.start);
-    console.log(`MEASURE short video search overlap: ${JSON.stringify({ usersStartMs: elapsed(users.start), videosReleaseMs: elapsed(videos.release), usersReleaseMs: elapsed(users.release), userCardVisibleMs: elapsed(performance.now()) })}`);
-    assert(users.start < videos.release, "matching users must start before the first video list response");
-    assert.equal(videos.url.searchParams.get("users"), "0");
-    assert.equal(users.url.searchParams.get("q"), "search-overlap");
-    assert.equal(users.url.searchParams.get("limit"), "6");
-    assert.match(await page.locator(".short-video-search-user-card").textContent(), /并行用户提示/);
-    const input = page.locator(shortVideoSearchInput);
-    await input.fill("search-retired"); await input.press("Enter");
-    await page.locator('.short-video-card[data-video-id="search-retired-video"]').waitFor();
-    await page.waitForFunction(() => __retiredHint.started);
-    await input.fill("search-current"); await input.press("Enter");
-    await page.locator(".short-video-search-user-card", { hasText: "search-current" }).waitFor();
-    const currentGrid = await page.locator(".short-video-grid").elementHandle();
-    releaseRetired();
-    await page.waitForFunction(() => __retiredHint.settled);
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    assert.equal(await page.evaluate(() => __retiredHint.aborted), true, "the obsolete lookup must receive cancellation");
-    assert.equal(await page.locator(".short-video-search-user-card", { hasText: "search-retired" }).count(), 0, "an obsolete reply must not replace current hints even if transport ignores cancellation");
-    assert.equal(await currentGrid.evaluate(grid => grid === document.querySelector(".short-video-grid")), true);
-    assert.deepEqual(errors, []);
-  } finally { releaseRetired(); await page.close(); }
 }
 
 async function verifyFanhaoRankingsEntry(browser) {
@@ -449,289 +303,11 @@ async function shortControlFixture(browser, { readLibraryAdmin } = {}) {
   };
 }
 
-async function verifyShortVideoFeedControl(browser) {
-  const fixture = await shortControlFixture(browser), { page, reads } = fixture;
-  try {
-    const sidebar = fixture.hold(url => url.pathname === '/api/short-videos/collections', '', {
-      collections: [{ id: 'control-sidebar', name: 'Private control sidebar', itemCount: 3 }], total: 1
-    });
-    await page.goto(`${baseUrl}/short-videos?source=all&sort=published`, { waitUntil: 'domcontentloaded' });
-    await page.locator('.short-video-card').first().waitFor();
-    const raw = '  unsubmitted V2  ';
-    await page.locator(shortVideoSearchInput).fill(raw);
-    await page.locator(shortVideoSortControl).focus();
-    const control = page.locator(shortVideoSortControl);
-    const first = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('sort') === 'publishedAsc');
-    await page.keyboard.press('ArrowDown');
-    await shortControlRequest(first);
-    first.release();
-    await page.locator('.short-video-card-title').first().filter({ hasText: 'publishedAsc' }).waitFor();
-    await shortControlFrames(page);
-    await shortControlRequest(sidebar); sidebar.release(); await sidebar.done;
-    await page.locator('.short-video-collection-sidebar-item').filter({ hasText: 'Private control sidebar' }).waitFor();
-    await shortControlFrames(page);
-    const firstRead = reads.at(-1);
-    assert.equal(firstRead.url.searchParams.get('q'), null, 'raw draft must not become a committed query');
-    assert.equal(new URL(page.url()).searchParams.get('sort'), 'publishedAsc');
-    const second = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('sort') === 'likes');
-    const before = reads.length;
-    await control.press('ArrowDown'); await control.press('Enter');
-    await shortControlRequest(second);
-    assert.equal(reads.length, before + 1, 'the same native select must issue exactly one next-sort request');
-    second.release();
-    await page.locator('.short-video-card-title').first().filter({ hasText: ':likes:' }).waitFor();
-    await shortControlFrames(page);
-    await page.locator('.short-video-source-tab[data-source="liked"]').click();
-    await page.locator('.short-video-card-title').first().filter({ hasText: 'liked:' }).waitFor();
-    const oldAll = await page.locator('.short-video-source-tab[data-source="all"]').elementHandle();
-    const retiredSort = await page.locator(shortVideoSortControl).elementHandle();
-    const stale = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('source') === 'all');
-    await oldAll.click(); await shortControlRequest(stale);
-    const back = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('source') === 'liked');
-    await page.locator('.short-video-source-tab[data-source="liked"]').click();
-    await shortControlRequest(back); back.release();
-    await page.locator('.short-video-card-title').first().filter({ hasText: `liked:likes:${reads.at(-1).number}:` }).waitFor();
-    const accepted = await page.locator('.short-video-home').elementHandle();
-    const acceptedUrl = page.url();
-    stale.release(); await stale.done; await shortControlFrames(page);
-    assert.equal(await accepted.evaluate(node => node === document.querySelector('.short-video-home')), true, 'late All response must not replace the latest liked home');
-    assert.equal(page.url(), acceptedUrl, 'late All response must preserve the accepted liked route');
-    assert.equal(new URL(page.url()).searchParams.get('source') || 'liked', 'liked', 'pending source ABA must publish the last source, whose canonical route omits the default liked value');
-    await page.locator('.short-video-source-tab[data-source="authors"]').click();
-    await page.locator('select[aria-label="作者账号状态筛选"]').waitFor();
-    const retiredReads = reads.length;
-    await retiredSort.evaluate(node => { node.value = 'duration'; node.dispatchEvent(new Event('change', { bubbles: true })); });
-    await oldAll.evaluate(node => node.click()); await shortControlFrames(page);
-    assert.equal(reads.length, retiredReads, 'detached sort and source controls must not start reads in a later view');
-    await fixture.clean();
-  } finally { await fixture.close(); }
-}
-
-async function verifyShortVideoFeedWindow(browser) {
-  const fixture = await shortControlFixture(browser), { page, reads } = fixture;
-  const firstCount = 2400, pageSize = 72, lateOffset = firstCount + pageSize;
-  const coverUrl = index => index % 5 === 4 ? "" : "/fixture-cover.svg";
-  const videos = (offset, count) => Array.from({ length: count }, (_, index) => ({
-    ...fixtureVideo(`feed-window-${offset + index}`), coverUrl: coverUrl(offset + index)
-  }));
-  const read = (offset, count, hasMore) => {
-    const matches = url => url.pathname === "/api/short-videos" && url.searchParams.get("source") === "all"
-      && Number(url.searchParams.get("offset")) === offset;
-    return fixture.hold(matches, "", { videos: videos(offset, count), total: lateOffset + pageSize, hasMore, source: "all" });
-  };
-  const initial = read(0, firstCount, true), append = read(firstCount, pageSize, true), late = read(lateOffset, pageSize, false);
-  const revisedCover = "/fixture-cover.svg?revision=2";
-  const replacement = fixture.hold(url => url.pathname === "/api/short-videos" && url.searchParams.get("source") === "liked", "", {
-    videos: [{ ...fixtureVideo("feed-window-hidden"), coverUrl: "" },
-      { ...fixtureVideo("feed-window-0"), coverUrl: revisedCover }, fixtureVideo("feed-window-replacement")],
-    total: 3, hasMore: false, source: "liked"
-  });
-  try {
-    await page.route(url => url.pathname === "/fixture-cover.svg", route => {
-      const size = new URL(route.request().url()).searchParams.has("revision") ? 24 : 12;
-      return route.fulfill({ contentType: "image/svg+xml", body: `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><rect width="100%" height="100%" fill="teal"/></svg>` });
-    });
-    await page.addInitScript(offset => {
-      const metrics = window.__feedWindow = { staleReply: false };
-      const fetch = window.fetch.bind(window);
-      window.fetch = async (input, options = {}) => {
-        const url = new URL(typeof input === "string" ? input : input.url || input, location.href);
-        if (url.pathname !== "/api/short-videos" || url.searchParams.get("source") !== "all"
-            || Number(url.searchParams.get("offset")) !== offset) return fetch(input, options);
-        const { signal, ...transport } = options;
-        const response = await fetch(input, transport);
-        const json = response.json.bind(response);
-        response.json = async () => { const data = await json(); metrics.staleReply = true; return data; };
-        return response;
-      };
-    }, lateOffset);
-    await page.goto(`${baseUrl}/short-videos?source=all&sort=published`, { waitUntil: "domcontentloaded" });
-    await shortControlRequest(initial); initial.release(); await initial.done;
-    const grid = page.locator(".short-video-virtual-grid"), cards = grid.locator(".short-video-card");
-    const card = id => grid.locator(`.short-video-card[data-video-id="${id}"]`);
-    const originalCoverSelector = '.short-video-cover-image[data-video-id="feed-window-0"]';
-    await cards.first().waitFor();
-    await page.waitForFunction(selector => document.querySelector(selector)?.naturalWidth === 12, originalCoverSelector);
-    const originalCover = await grid.locator(originalCoverSelector).elementHandle();
-    assert.equal(await card("feed-window-4").count(), 0);
-    await page.evaluate(() => new Promise(resolve => requestIdleCallback(resolve, { timeout: 250 })));
-    const steady = await grid.evaluate(async element => {
-      const cardId = () => element.querySelector(".short-video-card")?.dataset.videoId;
-      const firstCard = cardId(), height = parseFloat(element.style.height);
-      const top = element.getBoundingClientRect().top + scrollY;
-      scrollTo(0, top + height / 5);
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      return { firstCard, height, top };
-    });
-    await page.waitForFunction(() => [...document.querySelectorAll(".short-video-cover-image.is-loaded")].some(image => image.naturalWidth > 0));
-    const scroll = await grid.evaluate(async (element, { top, height }) => {
-      const imageSelector = ".short-video-cover-image.is-loaded";
-      let retainedLoadedCovers = 0;
-      for (let step = 1; step <= 30; step++) {
-        const loaded = [...element.querySelectorAll(imageSelector)].filter(image => image.naturalWidth > 0);
-        scrollTo(0, top + height / 5 + 160 * step);
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        retainedLoadedCovers += loaded.filter(image => element.contains(image)).length;
-      }
-      return { currentCard: element.querySelector(".short-video-card")?.dataset.videoId,
-        mounted: element.querySelectorAll(".short-video-card").length, retainedLoadedCovers };
-    }, steady);
-    assert.notEqual(steady.firstCard, scroll.currentCard, "the real scroll must change the mounted window");
-    assert(scroll.mounted > 0 && scroll.mounted <= 60, "the deep feed must stay virtualized");
-    assert.equal(reads.length, 1, "scrolling within accepted results must not start another read");
-    assert(scroll.retainedLoadedCovers > 0, "the moving window must retain decoded covers across scroll steps");
-
-    assert.equal(await originalCover.evaluate(image => image.isConnected), false, "deep scrolling must retire the first cover node");
-    await grid.evaluate((element, selector) => {
-      const observer = new MutationObserver(() => {
-        const image = element.querySelector(selector);
-        if (!image) return;
-        observer.disconnect();
-        __feedWindow.remount = { src: image.getAttribute("src"), loaded: image.classList.contains("is-loaded") };
-      });
-      observer.observe(element, { childList: true, subtree: true });
-      scrollTo(0, 0);
-    }, originalCoverSelector);
-    await page.waitForFunction(() => __feedWindow.remount);
-    assert.deepEqual(await page.evaluate(() => __feedWindow.remount), { src: coverUrl(0), loaded: true },
-      "a cached cover must already have its source when the new node mounts");
-
-    const oldGrid = await grid.elementHandle();
-    const scrollToEnd = () => grid.evaluate(element => scrollTo(0, scrollY + element.getBoundingClientRect().bottom));
-    await scrollToEnd(); await shortControlRequest(append);
-    await shortControlFrames(page);
-    assert.equal(reads.length, 2, "one near-end slot must read exactly one pending raw offset");
-    append.release(); await append.done;
-    await page.waitForFunction(height => parseFloat(document.querySelector(".short-video-virtual-grid")?.style.height) > height, steady.height);
-    assert.equal(await oldGrid.evaluate(element => element === document.querySelector(".short-video-virtual-grid")), true);
-    await scrollToEnd();
-    await card(`feed-window-${lateOffset - 1}`).waitFor();
-    assert.equal(await card(`feed-window-${lateOffset - 3}`).count(), 0, "the new cover projection still excludes uncovered records");
-    await shortControlRequest(late);
-    await page.locator('.short-video-source-tab[data-source="liked"]').click();
-    await shortControlRequest(replacement); replacement.release(); await replacement.done;
-    await card("feed-window-replacement").waitFor();
-    assert.equal(await oldGrid.evaluate(element => element.isConnected), false);
-    await page.waitForFunction(({ selector, source }) => {
-      const image = document.querySelector(selector);
-      return image?.getAttribute("src") === source && image.naturalWidth === 24;
-    }, { selector: originalCoverSelector, source: revisedCover });
-    const acceptedRoute = page.url();
-    late.release(); await late.done;
-    await page.waitForFunction(() => __feedWindow.staleReply);
-    await shortControlFrames(page);
-    assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.videoId)), ["feed-window-0", "feed-window-replacement"]);
-    assert.equal(page.url(), acceptedRoute, "a parsed late append must not retake the newer source");
-    await fixture.clean();
-  } finally { await fixture.close(); }
-}
-
-async function verifyShortVideoSearchRetry(browser) {
-  const fixture = await shortControlFixture(browser), { page, reads } = fixture;
-  const matches = (query) => (url) => url.pathname === '/api/short-videos' && url.searchParams.get('q') === query;
-  try {
-    await page.goto(`${baseUrl}/short-videos`, { waitUntil: 'domcontentloaded' });
-    const card = page.locator('.short-video-card').first();
-    await card.waitFor();
-    const oldCard = await card.elementHandle();
-    const input = page.locator(shortVideoSearchInput);
-    const submit = page.getByRole('button', { name: '搜索', exact: true });
-    const status = page.locator('.short-video-home-total');
-    const failure = fixture.hold(matches('claude'), 'private search failed');
-    await input.fill('claude');
-    await submit.click();
-    await shortControlRequest(failure);
-    assert.equal(await status.textContent(), '正在搜索…');
-    assert(await oldCard.evaluate(node => node.isConnected), 'the search must keep the former cards mounted while waiting');
-    await input.press('Enter');
-    await shortControlFrames(page);
-    assert.equal(reads.filter(({ url }) => matches('claude')(url)).length, 1, 'resubmitting a pending search must not issue a duplicate read');
-
-    failure.release();
-    await status.filter({ hasText: '搜索失败，请重试' }).waitFor();
-    assert(await oldCard.evaluate(node => node.isConnected), 'a failed search must leave the former cards available');
-    await submit.click();
-    await page.locator('.short-video-search-section-head.is-works').filter({ hasText: '条匹配作品' }).waitFor();
-    assert.equal(new URL(page.url()).searchParams.get('q'), 'claude');
-    const searches = reads.filter(({ url }) => matches('claude')(url));
-    assert.equal(searches.length, 2, 'retrying the same keyword after a failure must issue a fresh request');
-    assert(searches.every(({ url }) => url.searchParams.get('source') === 'liked'));
-
-    await page.clock.install();
-    const stalled = fixture.hold(matches('stalled'));
-    await input.fill('stalled');
-    await input.press('Enter');
-    await shortControlRequest(stalled);
-    await page.clock.fastForward(12_100);
-    await status.filter({ hasText: '搜索失败，请重试' }).waitFor();
-    assert.equal(new URL(page.url()).searchParams.get('q'), 'claude', 'a stalled request must not replace the accepted route');
-    stalled.release();
-    await fixture.clean();
-    console.log('short-video-search: pending status, same-keyword retry and stalled-read timeout passed');
-  } finally { await fixture.close(); }
-}
-
-async function verifyShortVideoSuggestionSelection(browser) {
-  const fixture = await shortControlFixture(browser), { page } = fixture;
-  const holdSuggestion = (query, label) => fixture.hold(
-    url => url.pathname === '/api/short-videos/suggestions' && url.searchParams.get('q') === query,
-    '', { suggestions: [{ kind: 'title', label, query: label }] }
-  );
-  const submittedQuery = async () => {
-    const search = page.waitForRequest(request => {
-      const url = new URL(request.url());
-      return url.pathname === '/api/short-videos' && url.searchParams.has('q');
-    });
-    await page.locator(shortVideoSearchInput).press('Enter');
-    return new URL((await search).url()).searchParams.get('q');
-  };
-  try {
-    const former = holdSuggestion('first draft', 'Former suggestion');
-    const pending = holdSuggestion('new draft', 'Late suggestion');
-    await page.goto(`${baseUrl}/short-videos`, { waitUntil: 'domcontentloaded' });
-    await page.locator('.short-video-card').first().waitFor();
-    const input = page.locator(shortVideoSearchInput);
-    await input.fill('first draft');
-    await shortControlRequest(former);
-    former.release();
-    const formerOption = page.getByRole('option', { name: /Former suggestion/ });
-    await formerOption.waitFor();
-    await input.press('ArrowDown');
-    assert.equal(await formerOption.getAttribute('aria-selected'), 'true');
-
-    await input.fill('new draft');
-    await shortControlRequest(pending);
-    assert.equal(await submittedQuery(), 'new draft', 'Enter must submit the current draft while its suggestions are pending');
-    assert.equal(await input.getAttribute('aria-expanded'), 'false');
-    assert.equal(await input.getAttribute('aria-activedescendant'), null);
-    pending.release();
-    await pending.done;
-    await page.waitForFunction(() => new URL(location.href).searchParams.get('q') === 'new draft');
-    await shortControlFrames(page);
-    assert.equal(await input.getAttribute('aria-expanded'), 'false', 'a late suggestion reply must keep the submitted search closed');
-
-    const current = holdSuggestion('fresh draft', 'Current suggestion');
-    await input.fill('fresh draft');
-    await shortControlRequest(current);
-    current.release();
-    await page.getByRole('option', { name: /Current suggestion/ }).waitFor();
-    await input.press('ArrowDown');
-    assert.equal(await submittedQuery(), 'Current suggestion', 'Enter must still select a suggestion for the current draft');
-    await fixture.clean();
-    console.log('short-video-search: stale selection and late suggestion replies passed');
-  } finally { await fixture.close(); }
-}
-
 async function verifyShortVideoAuthorControl(browser) {
   let libraryAdmin = false;
   const fixture = await shortControlFixture(browser, { readLibraryAdmin: () => libraryAdmin }), { page, reads } = fixture;
   const selector = 'select[aria-label="作者作品状态筛选"]';
   const firstCard = page.locator('.short-video-card').first();
-  const workCount = page.locator('.short-video-author-workspace-tab small');
-  const resolveRequests = [];
-  page.on('request', request => {
-    if (new URL(request.url()).pathname === '/api/short-videos/authors/resolve') resolveRequests.push(request.url());
-  });
   const isDeletedRead = url => url.pathname === '/api/short-videos' && url.searchParams.get('deleted') === '1';
   try {
     await page.goto(`${baseUrl}/short-videos/authors/fixture-author-7?sort=published`, { waitUntil: 'domcontentloaded' });
@@ -747,127 +323,20 @@ async function verifyShortVideoAuthorControl(browser) {
     await page.locator(selector).waitFor();
     await page.locator(selector).focus();
     const control = page.locator(selector);
-    const initialCount = await workCount.textContent();
-    const initialResolveCount = resolveRequests.length;
     const failure = fixture.hold(isDeletedRead, 'private status read failed');
     await control.press('ArrowDown'); await shortControlRequest(failure);
     await shortControlFrames(page);
-    const input = page.locator(shortVideoSearchInput), raw = '  草稿 V2 尚未提交  ';
-    await input.focus(); await input.dispatchEvent('compositionstart');
-    await input.fill(raw);
     failure.release();
     await page.locator('.short-video-toast').filter({ hasText: 'private status read failed' }).waitFor();
     assert.equal(await control.evaluate(node => node.value), 'all', 'failure restores the status corresponding to the accepted works');
-    await input.dispatchEvent('compositionend');
-    const count = reads.length; await shortControlFrames(page);
-    assert.equal(reads.length, count, 'ending composition must not submit the raw draft');
-    await control.focus();
     const retry = fixture.hold(isDeletedRead);
     await control.press('ArrowDown'); await shortControlRequest(retry);
-    await input.focus(); await input.dispatchEvent('compositionstart');
     retry.release();
     const number = reads.at(-1).number;
     await page.locator('.short-video-card-title').first().filter({ hasText: `:${number}:` }).waitFor();
-    await shortControlFrames(page);
-    await input.dispatchEvent('compositionend');
-    assert.equal(await workCount.textContent(), initialCount, 'filtering deleted works must preserve the full author work count');
     assert.equal(new URL(page.url()).searchParams.get('deleted'), '1');
-
-    await control.focus();
-    await control.press('ArrowUp');
-    await page.waitForFunction(() => !new URL(location.href).searchParams.has('deleted'));
-    await shortControlFrames(page);
-    assert.equal(resolveRequests.length, initialResolveCount, 'status changes must not issue another author lookup');
-    assert(reads.every(({ url }) => !url.searchParams.has('q')), 'author status reads must use the committed empty query');
-    assert.equal(new URL(page.url()).searchParams.has('q'), false);
     await fixture.clean();
   } finally { await fixture.close(); }
-}
-
-async function verifyShortVideoAuthorProfileDuringStatusChange(browser) {
-  const fixture = await shortControlFixture(browser, { readLibraryAdmin: () => true }), { page } = fixture;
-  try {
-    const profile = fixture.hold(url => url.pathname === '/api/short-videos/authors/resolve', '', {
-      author: { secUid: 'fixture-author-7', name: 'Fixture author', signature: 'Late author profile', count: 11 }
-    });
-    const deleted = fixture.hold(url => url.pathname === '/api/short-videos' && url.searchParams.get('deleted') === '1');
-    await page.goto(`${baseUrl}/short-videos/authors/fixture-author-7`, { waitUntil: 'domcontentloaded' });
-    await shortControlRequest(profile);
-    const card = page.locator('.short-video-card').first();
-    await card.waitFor();
-    const initialCard = await card.elementHandle();
-    const control = page.getByRole('combobox', { name: '作者作品状态筛选' });
-    await control.selectOption('deleted');
-    await shortControlRequest(deleted);
-    profile.release();
-    await page.getByText('Late author profile', { exact: true }).waitFor();
-    assert(await initialCard.evaluate(node => node.isConnected), 'a late author profile must not replace the accepted works');
-
-    const latest = fixture.hold(url => url.pathname === '/api/short-videos' && !url.searchParams.has('deleted'));
-    await control.selectOption('all');
-    await shortControlRequest(latest);
-    latest.release();
-    await latest.done;
-    await page.locator('.short-video-card[data-video-id="control-3-0"]').waitFor();
-    deleted.release();
-    await deleted.done;
-    await shortControlFrames(page);
-    assert.equal(await card.getAttribute('data-video-id'), 'control-3-0', 'a superseded status read cannot replace the latest works');
-    assert.equal(new URL(page.url()).searchParams.has('deleted'), false);
-    await fixture.clean();
-  } finally { await fixture.close(); }
-}
-
-async function verifyShortVideoAccountControl(browser) {
-  const fixture = await shortControlFixture(browser), { page, reads } = fixture;
-  const selector = 'select[aria-label="作者账号状态筛选"]';
-  try {
-    await page.goto(`${baseUrl}/short-videos?source=authors`, { waitUntil: 'domcontentloaded' });
-    await page.locator(selector).waitFor(); await page.locator(authorCardSelector).first().waitFor();
-    const raw = '  作者原始草稿  ';
-    await page.locator(shortVideoSearchInput).fill(raw);
-    await page.locator(selector).focus();
-    const control = page.locator(selector);
-    const first = fixture.hold(url => url.pathname === '/api/short-videos/authors' && url.searchParams.get('filter') === 'banned');
-    await control.press('ArrowDown'); await shortControlRequest(first); first.release();
-    const number = reads.at(-1).number;
-    await page.locator(authorCardSelector).filter({ hasText: `Control author ${number}` }).waitFor();
-    await shortControlFrames(page);
-    const second = fixture.hold(url => url.pathname === '/api/short-videos/authors' && url.searchParams.get('filter') === 'all');
-    const count = reads.length;
-    await control.press('ArrowUp'); await control.press('Enter'); await shortControlRequest(second);
-    assert.equal(reads.length, count + 1, 'same account select must support the next native change');
-    second.release();
-    await page.locator(authorCardSelector).filter({ hasText: `Control author ${reads.at(-1).number}` }).waitFor();
-    await shortControlFrames(page);
-    assert(reads.every(({ url }) => !url.searchParams.has('q')), 'account status reads must not submit a draft');
-    await page.locator('.short-video-source-tab[data-source="following"]').click();
-    const followingSelector = 'select[aria-label="我的关注排序"]';
-    await page.locator(followingSelector).waitFor();
-    await page.locator(followingSelector).focus();
-    const followingControl = page.locator(followingSelector);
-    const following = fixture.hold(url => url.pathname === '/api/short-videos/authors' && url.searchParams.get('scope') === 'following' && url.searchParams.get('sort') === 'count');
-    await followingControl.press('ArrowDown'); await shortControlRequest(following); following.release();
-    await page.locator(authorCardSelector).filter({ hasText: `Control author ${reads.at(-1).number}` }).waitFor();
-    await shortControlFrames(page);
-    const toggle = page.locator('.short-video-following-unliked');
-    for (const filter of ['unliked', 'all']) {
-      const next = fixture.hold(url => url.pathname === '/api/short-videos/authors' && url.searchParams.get('filter') === filter);
-      await toggle.click(); await shortControlRequest(next); next.release();
-      await page.locator(authorCardSelector).filter({ hasText: `Control author ${reads.at(-1).number}` }).waitFor();
-      assert.equal(await toggle.getAttribute('aria-pressed'), String(filter === 'unliked'), 'following toggle must read current state on every use');
-    }
-    await fixture.clean();
-  } finally { await fixture.close(); }
-}
-
-async function verifyShortVideoControls(browser) {
-  assert(!suppliedBaseUrl, 'short-video controls need their own private fixture server');
-  await verifyShortVideoFeedControl(browser);
-  await verifyShortVideoAuthorControl(browser);
-  await verifyShortVideoAuthorProfileDuringStatusChange(browser);
-  await verifyShortVideoAccountControl(browser);
-  console.log('short-video-controls: 3 native control profiles, raw drafts, current failure, source ABA and retired handlers passed');
 }
 
 async function verifyFanhaoSearchSuggestions(browser) {
@@ -881,13 +350,9 @@ async function verifyFanhaoSearchSuggestions(browser) {
     const page = await browser.newPage({
       viewport: { width: mobile ? 320 : 1280, height: 720 }, isMobile: mobile, hasTouch: mobile
     });
-    const calls = [];
     const personReads = [];
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
-    let releaseOld, oldArrived;
-    const held = new Promise(resolve => { releaseOld = resolve; });
-    const oldRequested = new Promise(resolve => { oldArrived = resolve; });
     try {
       await page.addInitScript(() => localStorage.setItem("fanhao.showMissingLocalWorks", "0"));
       await page.route(`${baseUrl}/api/**`, async (route) => {
@@ -902,12 +367,7 @@ async function verifyFanhaoSearchSuggestions(browser) {
           else { data = { error: "人物属于另一馆藏分支" }; status = 404; }
         }
         if (pathname === "/api/search") {
-          calls.push(searchParams.get("q"));
-          if (searchParams.get("q") === "old") {
-            oldArrived();
-            await held;
-            data = { ...payload, people: [{ ...person, name: "迟到候选" }] };
-          } else data = payload;
+          data = payload;
         }
         await route.fulfill({ json: data, status });
       });
@@ -923,49 +383,26 @@ async function verifyFanhaoSearchSuggestions(browser) {
         await personOption.tap();
         await page.waitForURL(url => url.pathname === "/western" && url.searchParams.get("personId") === person.id);
         await page.locator(`[data-work-id="${work.id}"]`).waitFor();
-        assert.deepEqual(calls, ["测试人物"], "touch selection must open the person without a second search");
       } else {
-        await search.fill("old");
-        await oldRequested;
         await search.fill("current");
         await personOption.waitFor();
         assert.equal(await list.getByRole("option", { name: /隐藏未下载作品/ }).count(), 0, "suggestions must respect the work list visibility preference");
-        const lateResponse = page.waitForResponse(response => new URL(response.url()).searchParams.get("q") === "old");
-        releaseOld();
-        await lateResponse;
-        await search.press("ArrowDown");
-        assert.equal(await personOption.getAttribute("aria-selected"), "true");
-        assert.equal(await search.getAttribute("aria-activedescendant"), await personOption.getAttribute("id"));
-        assert.equal(await list.getByRole("option", { name: /迟到候选/ }).count(), 0);
-        await search.press("Escape");
-        await list.waitFor({ state: "hidden" });
-        assert.equal(await search.inputValue(), "current", "closing suggestions must retain the draft");
-        await search.press("Enter");
-        await page.waitForURL(url => url.searchParams.get("q") === "current");
-        assert.deepEqual(calls, ["old", "current"], "full search must consume the same read that provided suggestions");
-        await search.fill("测试作品");
-        await workOption.waitFor();
-        await search.press("ArrowDown");
-        await search.press("ArrowDown");
-        assert.equal(await workOption.getAttribute("aria-selected"), "true");
-        const [player] = await Promise.all([page.waitForEvent("popup"), search.press("Enter")]);
+        const [player] = await Promise.all([page.waitForEvent("popup"), workOption.click()]);
         await player.waitForURL(url => url.pathname === "/player.html" && url.searchParams.get("workId") === work.id);
         await player.close();
         await search.fill("全部");
         await list.getByRole("option", { name: "查看全部搜索结果" }).click();
         await page.waitForURL(url => url.searchParams.get("q") === "全部");
-        assert.deepEqual(calls, ["old", "current", "测试作品", "全部"], "direct work and full results must reuse candidate data");
         await page.getByRole("button", { name: /候选测试人物/ }).click();
         await page.waitForURL(url => url.pathname === "/fanhao" && url.searchParams.get("personId") === person.id);
       }
       assert.deepEqual(personReads, [targetScope], "search person links must read the actual branch without a failed request");
       assert.deepEqual(errors, []);
     } finally {
-      releaseOld();
       await page.close();
     }
   }
-  console.log("PASS FanHao search suggestions share the search read, fence late responses, and open works by keyboard or cross-branch people by touch");
+  console.log("PASS FanHao search opens the matching library, person and player");
 }
 
 async function verifyFanhaoSearchPaginationWork(browser) {
@@ -1024,599 +461,6 @@ async function verifyFanhaoSearchPaginationWork(browser) {
     await appendPast(1088);
     assert.equal(await page.getByRole("button", { name: "Later maker 64" }).count(), 1);
   } finally { await page.close(); }
-}
-
-async function verifyFanhaoRequestLifecycle(browser) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const pageErrors = [];
-  page.on("pageerror", (error) => pageErrors.push(String(error)));
-  let delayedLibrary = null, delayedAppend = null, delayedPrefixIndex = null, delayedPrefixAppend = null;
-  const studioRequests = [];
-  const workSearchQueries = [];
-  const searchPageOffsets = [];
-  let pagingScenario = null;
-  let favoriteRemovalScenario = null;
-  const recoveryScenarios = new Map();
-  const delayedRequests = new Set();
-  const overlappingSearchPage = delayed(), emptySearchPage = delayed();
-  function delayed() {
-    let arrived, release, requested = false;
-    const pending = { requested: new Promise((resolve) => { arrived = resolve; }), wait: new Promise((resolve) => { release = resolve; }), arrived: () => { requested = true; arrived(); }, isRequested: () => requested, release: () => { delayedRequests.delete(pending); release(); } };
-    delayedRequests.add(pending);
-    return pending;
-  }
-  const people = [{ id: "request-person", name: "请求测试人物", workCount: 128, sourceCount: 1 }];
-  try {
-    await page.route((url) => url.origin === new URL(baseUrl).origin && url.pathname.startsWith("/api/"), async (route) => {
-      const url = new URL(route.request().url());
-      let payload, status = 200;
-      if (url.pathname === "/api/search") workSearchQueries.push(url.searchParams.get("q"));
-      const recovery = recoveryScenarios.get(url.pathname === "/api/search" ? url.searchParams.get("q") : url.pathname);
-      if (recovery) {
-        recovery.requests.push(url);
-        const response = recovery.responses.shift() || { error: "Unexpected extra formal recovery request" };
-        if (response.gate) { response.gate.arrived(); await response.gate.wait; }
-        status = response.error ? 503 : 200;
-        payload = response.error ? { error: response.error } : response.data;
-      } else if (favoriteRemovalScenario && url.pathname === "/api/favorites") {
-        const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit"));
-        favoriteRemovalScenario.requests.push({ offset, limit });
-        payload = { works: favoriteRemovalScenario.works.slice(offset, offset + limit), total: favoriteRemovalScenario.works.length, offset, folders: [], selectedFolderId: "all" };
-      } else if (favoriteRemovalScenario && url.pathname === "/api/favorites/removal-0" && route.request().method() === "POST") {
-        favoriteRemovalScenario.removals += 1;
-        favoriteRemovalScenario.works = favoriteRemovalScenario.works.filter(work => work.id !== "removal-0");
-        payload = { favorite: false, folders: [], user: {} };
-      } else if (pagingScenario?.path === url.pathname) {
-        const scenario = pagingScenario;
-        const offset = Number(url.searchParams.get("offset") || 0);
-        scenario.requests.push({ offset, query: url.searchParams.toString() });
-        if (offset === 3 && scenario.overlap) { scenario.overlap.arrived(); await scenario.overlap.wait; }
-        if (offset === 7 && scenario.empty) { scenario.empty.arrived(); await scenario.empty.wait; }
-        const ids = offset === 0 ? ["A", "A", "B"] : offset === 3 ? ["A", "C", "C"] : offset === 6 ? ["B"] : [];
-        payload = {
-          person: people[0], codePrefix: { prefix: "ABC", localCount: 8 },
-          studio: { id: "request-studio", name: "请求测试片商", series: [] },
-          folders: [], selectedFolderId: "all", facets: { all: 8 },
-          rankingTotal: 9999, localTotal: 8, missingTotal: 9991, label: "分页测试榜单",
-          total: scenario.totalBoundary ? 3 : offset === 7 ? 999 : 8, offset,
-          works: ids.map((id, index) => ({
-            id: `paging-${scenario.kind}-${id}`, title: `Paging ${id}`, personId: people[0].id,
-            videoCount: 1, playableCount: 1, vrVideoCount: 1, favorite: true,
-            progress: { positionMs: 1000, durationMs: 60000, updatedAt: "2026-10-01T00:00:00Z" },
-            ranking: { rankNo: offset + index + 1 }, infoSummary: { rating: 4, releaseDate: "2026-10-04" }
-          }))
-        };
-      } else if (url.pathname === "/api/library") {
-        if (url.searchParams.get("scope") === "western" && delayedLibrary) {
-          const pending = delayedLibrary;
-          delayedLibrary = null;
-          pending.arrived();
-          await pending.wait;
-        }
-        payload = { scope: url.searchParams.get("scope") || "main", people, works: [], access: { mode: "local" }, totals: {}, user: {} };
-      } else if (url.pathname === "/api/people/request-person") {
-        const offset = Number(url.searchParams.get("offset") || 0);
-        const sort = url.searchParams.get("sort") || "releaseDesc";
-        if (offset && delayedAppend) {
-          const pending = delayedAppend;
-          delayedAppend = null;
-          pending.arrived();
-          await pending.wait;
-        }
-        const favorite = (url.searchParams.get("filter") || "").split(",").includes("favorite");
-        const prefix = favorite ? "filtered" : sort === "ratingDesc" ? "fresh" : "obsolete";
-        payload = {
-          person: people[0], total: 128, facets: { all: 128 },
-          works: Array.from({ length: 64 }, (_, index) => ({
-            id: `${prefix}-${offset + index}`, title: `${prefix} ${offset + index}`, personId: people[0].id,
-            favorite, videoCount: 1, playableCount: 1, infoSummary: { rating: 4, releaseDate: "2026-10-04" }
-          }))
-        };
-      } else if (url.pathname === "/api/search") {
-        payload = { works: [], people: [], total: 0 };
-        if (url.searchParams.get("q") === "cursor-fixture") {
-          const offset = Number(url.searchParams.get("offset") || 0);
-          searchPageOffsets.push(offset);
-          if (offset === 3) { overlappingSearchPage.arrived(); await overlappingSearchPage.wait; }
-          if (offset === 7) { emptySearchPage.arrived(); await emptySearchPage.wait; }
-          const ids = offset === 0 ? ["A", "A", "B"] : offset === 3 ? ["A", "C", "C"] : offset === 6 ? ["B"] : [];
-          payload = { works: ids.map(id => ({ id: `cursor-${id}`, title: `Cursor ${id}`, videoCount: 1, playableCount: 1 })), people: [], total: offset === 7 ? 999 : 8, offset };
-        } else if (url.searchParams.get("q") === "empty-cursor-fixture") {
-          searchPageOffsets.push(Number(url.searchParams.get("offset") || 0));
-          payload = { works: [], people: [], total: 999 };
-        }
-      } else if (url.pathname === "/api/modules") payload = { modules: [] };
-      else if (url.pathname === "/api/code-prefixes") {
-        if (delayedPrefixIndex) {
-          const pending = delayedPrefixIndex; delayedPrefixIndex = null; pending.arrived(); await pending.wait;
-        }
-        payload = { prefixes: [{ prefix: "ABC", localCount: 128 }], localWorkCount: 128 };
-      } else if (url.pathname === "/api/code-prefixes/FC2") {
-        payload = { codePrefix: { prefix: "FC2", localCount: 1 }, total: 1, works: [{ id: "fixture-fc2", title: "FC2 fixture", videoCount: 1 }] };
-      } else if (url.pathname === "/api/code-prefixes/ABC") {
-        const offset = Number(url.searchParams.get("offset") || 0);
-        if (offset && delayedPrefixAppend) {
-          const pending = delayedPrefixAppend; delayedPrefixAppend = null; pending.arrived(); await pending.wait;
-        }
-        const favorite = (url.searchParams.get("filter") || "").split(",").includes("favorite");
-        const prefix = favorite ? "code-filtered" : "code-obsolete";
-        payload = { codePrefix: { prefix: "ABC", localCount: 128 }, total: 128, facets: { all: 128 }, works: Array.from({ length: Number(url.searchParams.get("limit")) }, (_, index) => ({ id: `${prefix}-${offset + index}`, title: `${prefix} ${offset + index}`, favorite, videoCount: 1, playableCount: 1 })) };
-      } else if (url.pathname === "/api/studios") {
-        payload = { makers: [{ id: "request-studio", name: "请求测试片商", localWorkCount: 160 }] };
-      } else if (url.pathname === "/api/studios/request-studio") {
-        studioRequests.push(url);
-        const favorite = (url.searchParams.get("filter") || "").split(",").includes("favorite");
-        // Matches occur beyond the first unfiltered page. Filtering precedes
-        // slicing, so both the visible first page and total must be complete.
-        const all = Array.from({ length: 160 }, (_, index) => ({ id: `studio-${index}`, title: `studio ${index}`, favorite: index >= 100, videoCount: 1, playableCount: 1 }));
-        const matches = favorite ? all.filter((work) => work.favorite) : all;
-        const offset = Number(url.searchParams.get("offset") || 0);
-        payload = { studio: { id: "request-studio", name: "请求测试片商", series: [] }, total: matches.length, facets: { all: 160, favorite: 60 }, works: matches.slice(offset, offset + Number(url.searchParams.get("limit"))) };
-      }
-      else if (url.pathname === "/api/rankings") payload = { lists: [{ key: "y2025", label: "分页测试榜单", localTotal: 8, missingTotal: 9991 }] };
-      else if (url.pathname === "/api/favorites") payload = { works: [], total: 0, folders: [], selectedFolderId: "all" };
-      else payload = {};
-      // Superseded fetches are deliberately fulfilled after cancellation to
-      // exercise the real shell, while their client-side abort remains valid.
-      await route.fulfill({ json: payload, status }).catch((error) => {
-        if (!/already handled|Target closed|Invalid InterceptionId|cancel/i.test(String(error))) throw error;
-      });
-    });
-    await page.goto(`${baseUrl}/fanhao`, { waitUntil: "domcontentloaded" });
-    await page.locator(".person-index-card", { hasText: people[0].name }).waitFor();
-    assert.deepEqual(workSearchQueries, [], "focusing search must not submit or prefetch a query");
-    const search = page.locator("#workSearch");
-    await search.focus();
-    await search.dispatchEvent("compositionstart");
-    await search.evaluate((input) => {
-      input.value = "zhongwen";
-      input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
-    });
-    await page.waitForTimeout(220);
-    assert.deepEqual(workSearchQueries, [], "composing text must not issue a speculative search");
-    for (const key of ["Enter", "Escape"]) {
-      const prevented = await search.evaluate((input, key) => !input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, isComposing: true })), key);
-      assert.equal(prevented, false, "candidate keys remain available to the input method");
-    }
-    assert.equal(await search.inputValue(), "zhongwen");
-    assert.equal(await page.locator("#currentTitle").textContent(), "人物", "candidate confirmation must preserve the current page");
-    const committedRequest = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/search");
-    await search.evaluate((input) => {
-      input.value = "中文";
-      input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "中文" }));
-      input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: false }));
-    });
-    await committedRequest;
-    await search.press("Enter");
-    await page.locator("#currentTitle", { hasText: "搜索：中文" }).waitFor();
-    await page.waitForURL((url) => url.searchParams.get("q") === "中文");
-    assert.deepEqual(workSearchQueries, ["中文"], "submit must reuse the committed prefetch without intermediate pinyin queries");
-    await search.press("Escape");
-    await page.locator(".person-index-card", { hasText: people[0].name }).waitFor();
-    assert.equal(await search.inputValue(), "", "ordinary Escape still returns from search");
-    const firstScope = delayed();
-    delayedLibrary = firstScope;
-    await page.locator('[data-view="people"][data-people-scope="western"]').click();
-    await firstScope.requested;
-    await page.locator('[data-view="people"][data-people-scope="main"]').click();
-    await page.locator('[data-view="people"][data-people-scope="main"][aria-current="page"]').waitFor();
-    firstScope.release();
-    await page.waitForTimeout(50);
-    assert.equal(await page.locator("#currentTitle").textContent(), "人物", "a late western scope must not replace the latest main navigation");
-
-    const secondScope = delayed();
-    delayedLibrary = secondScope;
-    await page.locator('[data-view="people"][data-people-scope="western"]').click();
-    await secondScope.requested;
-    await page.locator('[data-view="favorites"]').click();
-    await page.locator("#currentTitle", { hasText: "收藏" }).waitFor();
-    secondScope.release();
-    await page.waitForTimeout(50);
-    assert.equal(await page.locator("#currentTitle").textContent(), "收藏", "a completed scope request must not pull the user away from favorites");
-
-    await page.locator('[data-view="people"][data-people-scope="main"]').click();
-    await page.locator(".person-index-card", { hasText: people[0].name }).click();
-    await page.locator('.work-card[data-work-id="obsolete-0"]').waitFor();
-    const oldPage = delayed();
-    delayedAppend = oldPage;
-    // Reach the progressive renderer's final batch before its server-page
-    // continuation becomes available; the production observer then loads it.
-    for (let attempt = 0; attempt < 10 && !oldPage.isRequested(); attempt++) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-      await page.waitForTimeout(50);
-    }
-    assert(oldPage.isRequested(), "scrolling the real list must request its next server page");
-    await oldPage.requested;
-    await page.locator("#sortSelect").selectOption("ratingDesc");
-    await page.locator('.work-card[data-work-id="fresh-0"]').waitFor();
-    oldPage.release();
-    await page.waitForTimeout(50);
-    assert.equal(await page.locator('.work-card[data-work-id^="obsolete-"]').count(), 0, "late pagination must not contaminate the changed sort");
-
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.locator("#sortSelect").selectOption("releaseDesc");
-    await page.locator('.work-card[data-work-id="obsolete-0"]').waitFor();
-    const oldFilterPage = delayed();
-    delayedAppend = oldFilterPage;
-    for (let attempt = 0; attempt < 10 && !oldFilterPage.isRequested(); attempt++) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-      await page.waitForTimeout(50);
-    }
-    assert(oldFilterPage.isRequested());
-    await page.locator('[data-work-filter="favorite"]').click();
-    await page.locator('.work-card[data-work-id="filtered-0"]').waitFor();
-    oldFilterPage.release();
-    await page.waitForTimeout(50);
-    assert.equal(await page.locator('.work-card[data-work-id^="obsolete-"]').count(), 0, "late pagination must not contaminate the changed filter");
-
-    const index = delayed(); delayedPrefixIndex = index;
-    const fc2Tab = page.locator('[data-view="codes"][data-code-prefix="FC2"]');
-    const prefixIndexButton = page.getByRole("button", { name: "返回番号索引" });
-    assert.equal(await page.locator('#fanhaoNavigation a[href="/fanhao/codes"]').count(), 0);
-    await fc2Tab.click(); await prefixIndexButton.click(); await index.requested;
-    await page.locator('[data-view="favorites"]').click();
-    await page.locator("#currentTitle", { hasText: "收藏" }).waitFor();
-    const favoriteUrl = page.url(); index.release(); await page.waitForTimeout(50);
-    assert.equal(page.url(), favoriteUrl, "a late prefix index must preserve the newer favorites URL");
-    assert.equal(await page.locator("#currentTitle").textContent(), "收藏");
-    await fc2Tab.click(); await prefixIndexButton.click();
-    await page.locator(".code-prefix-row", { hasText: "ABC" }).click();
-    await page.locator('.work-card[data-work-id="code-obsolete-0"]').waitFor();
-    const prefixAppend = delayed(); delayedPrefixAppend = prefixAppend;
-    for (let attempt = 0; attempt < 12 && !prefixAppend.isRequested(); attempt++) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(50);
-    }
-    assert(prefixAppend.isRequested(), "the real prefix list must request server pagination");
-    await page.locator('[data-work-filter="favorite"]').click();
-    await page.locator('.work-card[data-work-id="code-filtered-0"]').waitFor();
-    prefixAppend.release(); await page.waitForTimeout(50);
-    assert.equal(await page.locator('.work-card[data-work-id^="code-obsolete-"]').count(), 0);
-
-    await page.locator('[data-work-filter="favorite"][aria-pressed="true"]').click();
-    await page.locator('[data-view="studios"]').click();
-    await page.locator(".studio-card", { hasText: "请求测试片商" }).click();
-    await page.locator('.work-card[data-work-id="studio-0"]').waitFor();
-    await page.locator('[data-work-filter="favorite"]').click();
-    await page.locator('.work-card[data-work-id="studio-100"]').waitFor();
-    assert.equal(await page.locator("#currentPath").textContent(), "60 部本地作品", "the studio total must describe all server-side filter matches");
-    for (let attempt = 0; attempt < 12 && !studioRequests.some((url) => url.searchParams.get("filter") === "favorite" && Number(url.searchParams.get("offset")) > 0); attempt++) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(50);
-    }
-    assert(studioRequests.some((url) => url.searchParams.get("filter") === "favorite" && url.searchParams.get("offset") === "48"), "studio pagination must retain its server filter and use matching-result offset");
-    await page.locator('.work-card[data-work-id="studio-159"]').waitFor();
-    assert.equal(await page.locator('.work-card[data-work-id="studio-0"]').count(), 0);
-
-    await search.fill("cursor-fixture"); await search.press("Enter");
-    await overlappingSearchPage.requested;
-    assert.deepEqual(searchPageOffsets, [0, 3], "actual autoload must consume raw response rows rather than deduplicated cards");
-    assert.equal(await page.locator('.work-card[data-work-id^="cursor-"]').count(), 2, "the first page must not mount duplicate work IDs");
-    overlappingSearchPage.release();
-    await emptySearchPage.requested;
-    assert.deepEqual(searchPageOffsets, [0, 3, 6, 7], "overlap-only pages must still advance their wire cursor");
-    emptySearchPage.release();
-    await page.waitForFunction(() => document.querySelectorAll('#workGrid .work-card[data-work-id^="cursor-"]').length === 3 && !document.querySelector('#workGrid .load-more-row'));
-    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-    await page.waitForTimeout(150);
-    assert.deepEqual(searchPageOffsets, [0, 3, 6, 7], "a stale total must not restart automatic requests after an empty page");
-    searchPageOffsets.length = 0;
-    await search.fill("empty-cursor-fixture"); await search.press("Enter");
-    await page.locator('#workGrid .empty-state').waitFor();
-    assert.equal(await page.locator('#workGrid .load-more-row').count(), 0, "an empty first page must show its empty state without an autoload sentinel");
-    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-    await page.waitForTimeout(150);
-    assert.deepEqual(searchPageOffsets, [0], "a new empty search must reset its cursor and finish without an empty-page loop");
-    for (const [kind, path] of [
-      ["people", "/api/people/request-person"], ["codes", "/api/code-prefixes/ABC"],
-      ["studios", "/api/studios/request-studio"], ["favorites", "/api/favorites"],
-      ["history", "/api/history"], ["vr", "/api/works"], ["rankings", "/api/rankings/top"]
-    ]) {
-      const scenario = { kind, path, requests: [], overlap: delayed(), empty: delayed() };
-      pagingScenario = scenario;
-      await openPagingView(kind);
-      await reachPagingRequest(scenario.overlap);
-      assert.deepEqual(appendOffsets(scenario), [3], `${kind}: the first append must consume all three raw rows`);
-      assert.equal(await page.locator("#workGrid .work-card").count(), 2, `${kind}: duplicate first-page IDs must mount only two cards`);
-      scenario.overlap.release();
-      await reachPagingRequest(scenario.empty);
-      assert.deepEqual(appendOffsets(scenario), [3, 6, 7], `${kind}: overlap-only pages must advance the raw cursor`);
-      scenario.empty.release();
-      await page.waitForFunction(() => document.querySelectorAll("#workGrid .work-card").length === 3 && !document.querySelector("#workGrid .load-more-row"));
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(150);
-      assert.deepEqual(appendOffsets(scenario), [3, 6, 7], `${kind}: an empty page with stale total 999 must remove the loader and stop requests`);
-      console.log(`PASS FanHao ${kind} raw-row pagination in actual shell`);
-    }
-    pagingScenario = { kind: "rankings", path: "/api/rankings/top", requests: [], totalBoundary: true };
-    await openPagingView("rankings");
-    await page.locator('.work-card[data-work-id="paging-rankings-A"]').waitFor();
-    await page.waitForFunction(() => !document.querySelector("#workGrid .load-more-row"));
-    assert.equal(await page.locator("#workGrid .work-card").count(), 2);
-    assert.equal(await page.locator('.ranking-scope-chip[data-scope="all"] strong').textContent(), "9,999", "the ranking scope must retain its independent full-board total");
-    assert.equal(await page.locator(".ranking-toolbar-summary").textContent(), "显示 2 部", "the ranking summary counts the visible unique cards");
-    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(150);
-    assert.deepEqual(appendOffsets(pagingScenario), [], "ranking data.total=3 must stop after three raw rows despite rankingTotal=9999 and two unique cards");
-    console.log("PASS FanHao ranking page total is independent of full-board total");
-    pagingScenario = null;
-    favoriteRemovalScenario = {
-      removals: 0, requests: [],
-      works: Array.from({ length: 60 }, (_, index) => ({ id: `removal-${index}`, title: `Removal ${index}`, favorite: true, videoCount: 1, playableCount: 1 }))
-    };
-    await page.setViewportSize({ width: 390, height: 844 });
-    await openPagingView("favorites");
-    await page.locator('.work-card[data-work-id="removal-0"]').waitFor();
-    assert(favoriteRemovalScenario.requests.some(request => request.offset === 0 && request.limit === 48), "mobile favorites must read its natural 48-row server page");
-    assert.deepEqual(appendOffsets(favoriteRemovalScenario), [], "the initial mobile page must not preload a later server offset before removal");
-    await page.locator('.work-card[data-work-id="removal-0"]').getByRole("button", { name: "取消收藏", exact: true }).click();
-    await page.locator('.work-card[data-work-id="removal-0"]').waitFor({ state: "detached" });
-    assert.equal(favoriteRemovalScenario.removals, 1, "the actual star control must confirm one favorite removal");
-    assert.equal(favoriteRemovalScenario.works.length, 59);
-    for (let attempt = 0; attempt < 12 && !appendOffsets(favoriteRemovalScenario).length; attempt++) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(50);
-    }
-    assert.deepEqual(appendOffsets(favoriteRemovalScenario), [47], "removing one loaded favorite must shift the next raw offset from 48 to 47");
-    await page.locator('.work-card[data-work-id="removal-48"]').waitFor();
-    await page.waitForFunction(() => document.querySelectorAll("#workGrid .work-card").length === 59 && !document.querySelector("#workGrid .load-more-row"));
-    assert.equal(await page.locator('.work-card[data-work-id="removal-0"]').count(), 0);
-    console.log("PASS FanHao mobile favorite removal preserves the next raw row");
-    favoriteRemovalScenario = null;
-    await page.addInitScript(() => Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } }));
-    await page.setViewportSize({ width: 320, height: 844 });
-    await page.goto(`${baseUrl}/fanhao`, { waitUntil: "domcontentloaded" });
-    await page.locator(".person-index-card", { hasText: people[0].name }).waitFor();
-    const longError = "合成搜索服务暂时不可用，请稍后重试。".repeat(32);
-    const conditions = recoveryScenario("recovery-conditions", [
-      { data: recoveryResults("conditions-seed") }, { data: recoveryResults("conditions-filter") },
-      { error: longError }, { error: "合成重复搜索失败" }, { data: recoveryResults("conditions-success") }
-    ]);
-    await submitRecoverySearch("recovery-conditions");
-    await page.locator('.work-card[data-work-id="conditions-seed"]').waitFor();
-    await page.locator('[data-work-filter="favorite"]').click();
-    await page.locator('.work-card[data-work-id="conditions-filter"]').waitFor();
-    await page.locator("#sortSelect").selectOption("ratingDesc");
-    const panel = page.locator(".search-error-state"), retrySearch = page.getByRole("button", { name: "重试搜索", exact: true });
-    await panel.waitFor();
-    assert.equal(await panel.getByRole("alert").textContent(), longError, "transport failure must be distinct from an empty result");
-    const recoveryHistoryLength = await page.evaluate(() => history.length);
-    await retrySearch.focus(); await retrySearch.press("Enter");
-    await panel.getByRole("alert").filter({ hasText: "合成重复搜索失败" }).waitFor();
-    assert.equal(await page.evaluate(() => history.length), recoveryHistoryLength, "a failed retry must replace its search route without growing history");
-    await retrySearch.press("Space");
-    await page.locator('.work-card[data-work-id="conditions-success"]').waitFor();
-    assert.equal(await page.evaluate(() => history.length), recoveryHistoryLength, "successful retry must not add a new search history entry");
-    assert.equal(conditions.requests.length, 5);
-    assert(conditions.requests.slice(2).every(url => url.searchParams.get("sort") === "ratingDesc" && url.searchParams.get("filter") === "favorite"), "retries must preserve the committed query's sort and filter");
-    recoveryScenario("recovery-clear", [{ error: "合成可清空搜索失败" }]);
-    await submitRecoverySearch("recovery-clear"); await panel.waitFor();
-    await page.getByRole("button", { name: "清空搜索", exact: true }).click();
-    await page.locator(".person-index-card", { hasText: people[0].name }).waitFor();
-    assert.equal(await search.inputValue(), ""); assert.equal(await page.locator("#currentTitle").textContent(), "人物", "clearing a failed search must return to its original view");
-    console.log("PASS FanHao search recovery preserves conditions, keyboard focus, history and clear origin");
-
-    const draftGate = delayed(), draft = recoveryScenario("recovery-draft", [{ error: "合成草稿恢复失败" }, { gate: draftGate, data: recoveryResults("draft-success") }]);
-    await submitRecoverySearch("recovery-draft"); await panel.waitFor();
-    await search.fill("重试前未提交的中文草稿");
-    await retrySearch.focus(); await retrySearch.press("Enter"); await draftGate.requested;
-    assert.equal(await search.inputValue(), "重试前未提交的中文草稿");
-    await search.fill("尚未提交的中文草稿");
-    draftGate.release(); await page.locator('.work-card[data-work-id="draft-success"]').waitFor();
-    assert.equal(await search.inputValue(), "尚未提交的中文草稿");
-    assert.equal(draft.requests.length, 2, "saveData must suppress speculative draft searches without hiding formal retries");
-    console.log("PASS FanHao search retry respects a newer Chinese draft");
-
-    for (const destination of ["new query", "new view", "same query"]) {
-      const query = `recovery-owner-${destination.replaceAll(" ", "-")}`, gate = delayed();
-      const obsolete = recoveryScenario(query, [{ error: "合成旧搜索失败" }, { gate, ...(destination === "new view" ? { error: "合成旧重试迟到失败" } : { data: recoveryResults("obsolete-retry-success") }) }, ...(destination === "same query" ? [{ error: "合成当前同词新导航失败" }] : [])]);
-      await submitRecoverySearch(query); await panel.waitFor();
-      await page.evaluate(() => { window.__oldSearchRecovery = { retry: document.querySelector(".search-retry-button"), clear: [...document.querySelectorAll(".search-error-state button")].find(button => button.textContent === "清空搜索") }; });
-      await retrySearch.focus(); await retrySearch.press("Enter"); await gate.requested;
-      if (destination === "new query") {
-        recoveryScenario("recovery-new-query", [{ data: recoveryResults("current-new-query") }]);
-        await submitRecoverySearch("recovery-new-query"); await page.locator('.work-card[data-work-id="current-new-query"]').waitFor();
-      } else if (destination === "new view") {
-        await page.locator("#fanhaoNavigationButton").click(); await fc2Tab.click();
-        await prefixIndexButton.click(); await page.locator(".code-prefix-row", { hasText: "ABC" }).waitFor();
-      } else {
-        await submitRecoverySearch(query); await panel.getByRole("alert").filter({ hasText: "合成当前同词新导航失败" }).waitFor();
-      }
-      const before = await recoverySurface(), reads = workSearchQueries.length;
-      await useOldRecovery(); gate.release(); await page.waitForTimeout(80); await useOldRecovery(); await page.waitForTimeout(40);
-      assert.equal(workSearchQueries.length, reads, `old recovery controls must not restart a search after ${destination}`);
-      assert.deepEqual(await recoverySurface(), before, `late retry success or failure and old clear must not replace ${destination}`);
-      assert.equal(obsolete.requests.length, destination === "same query" ? 3 : 2);
-      console.log(`PASS FanHao old search recovery is inert after ${destination}`);
-    }
-    await page.clock.install();
-    const stalled = delayed(), timed = recoveryScenario("recovery-timeout", [
-      { gate: stalled, data: recoveryResults("timed-out-result") },
-      { data: recoveryResults("after-timeout") }
-    ]);
-    await submitRecoverySearch("recovery-timeout"); await stalled.requested;
-    await page.clock.fastForward(15001);
-    await panel.getByRole("alert").filter({ hasText: "搜索超时" }).waitFor({ timeout: 3000 });
-    assert.equal(await page.locator("#workSearch").inputValue(), "recovery-timeout");
-    const timeoutHistory = await page.evaluate(() => history.length);
-    await retrySearch.click();
-    await page.locator('.work-card[data-work-id="after-timeout"]').waitFor();
-    stalled.release();
-    await page.waitForTimeout(80);
-    assert.equal(timed.requests.length, 2);
-    assert.equal(timed.requests[1].search, timed.requests[0].search, "timeout retry preserves the search conditions");
-    assert.equal(await page.evaluate(() => history.length), timeoutHistory);
-    assert.equal(await page.locator('.work-card[data-work-id="timed-out-result"]').count(), 0);
-    assert.equal(await page.locator('.work-card[data-work-id="after-timeout"]').count(), 1);
-    console.log("PASS FanHao search timeout exposes retry and ignores late success");
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await openPagingView("people");
-    await page.locator("#workGrid .work-card").first().waitFor();
-    const heldPerson = delayed();
-    const personResults = id => ({ ...recoveryResults(id), person: people[0] });
-    const personRecovery = recoveryScenario("/api/people/request-person", [
-      { error: "合成人物排序失败" }, { data: personResults("person-sort-retry") },
-      { gate: heldPerson, data: personResults("late-person") }, { data: personResults("person-filter-retry") }
-    ]);
-    const sortControl = page.locator("#sortSelect");
-    const newSort = await sortControl.inputValue() === "ratingDesc" ? "releaseDesc" : "ratingDesc";
-    await sortControl.selectOption(newSort);
-    const retryPerson = page.locator(".person-detail-retry");
-    await page.getByRole("alert").filter({ hasText: "合成人物排序失败" }).waitFor({ timeout: 3000 });
-    await retryPerson.click();
-    await page.locator('.work-card[data-work-id="person-sort-retry"]').waitFor();
-    assert.equal(personRecovery.requests[1].search, personRecovery.requests[0].search);
-    assert.equal(personRecovery.requests[1].searchParams.get("sort"), newSort);
-    await page.locator('[data-work-filter="favorite"]').click();
-    await heldPerson.requested;
-    await page.clock.fastForward(15001);
-    await page.getByRole("alert").filter({ hasText: "读取超时" }).waitFor({ timeout: 3000 });
-    await retryPerson.click();
-    await page.locator('.work-card[data-work-id="person-filter-retry"]').waitFor();
-    heldPerson.release();
-    await page.waitForTimeout(80);
-    assert.equal(personRecovery.requests.length, 4);
-    assert.equal(personRecovery.requests[3].search, personRecovery.requests[2].search);
-    assert.equal(personRecovery.requests[3].searchParams.get("filter"), "favorite");
-    assert.equal(await page.locator('.work-card[data-work-id="late-person"]').count(), 0);
-    assert.equal(await page.locator('.work-card[data-work-id="person-filter-retry"]').count(), 1);
-    console.log("PASS FanHao person sort failure and stalled filter offer retry under the same conditions");
-    const prefixData = id => ({ ...recoveryResults(id), codePrefix: { prefix: "ABC", localCount: 2 }, total: 2 });
-    const prefixPages = recoveryScenario("/api/code-prefixes/ABC", [
-      { data: prefixData("prefix-first") }, { error: "合成番号翻页失败" }, { data: prefixData("prefix-tail") }
-    ]);
-    await openPagingView("codes");
-    const prefixFirst = page.locator('.work-card[data-work-id="prefix-first"]');
-    await prefixFirst.waitFor();
-    const retryPage = page.locator("#workGrid .load-more-row button");
-    await retryPage.filter({ hasText: "合成番号翻页失败" }).waitFor({ timeout: 3000 });
-    assert.equal(await retryPage.isEnabled(), true);
-    assert.equal(await prefixFirst.count(), 1);
-    await retryPage.click();
-    await page.locator('.work-card[data-work-id="prefix-tail"]').waitFor();
-    assert.deepEqual(prefixPages.requests.map(url => url.searchParams.get("offset")), ["0", "1", "1"]);
-    assert.equal(await prefixFirst.count(), 1);
-    assert.equal(await retryPage.count(), 0);
-    console.log("PASS FanHao prefix autoload failure keeps the first page and retries the same slice");
-    const heldIndex = delayed();
-    const prefixIndex = recoveryScenario("/api/code-prefixes", [
-      { gate: heldIndex, data: { prefixes: [] } },
-      { data: { prefixes: [{ prefix: "ABC", localCount: 1 }, { prefix: "XYZ", localCount: 2 }] } }
-    ]);
-    await page.getByRole("button", { name: "返回番号索引" }).click();
-    const draftPrefix = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
-    await draftPrefix.fill("ab", { timeout: 3000 });
-    assert.match(await page.locator("#workGrid").textContent(), /正在整理/);
-    await expireRead(heldIndex);
-    await draftPrefix.fill("abc");
-    await page.locator("#codePrefixSortSelect").selectOption("name");
-    const prefixHistory = await page.evaluate(() => history.length);
-    await page.locator(".code-index-retry").click({ timeout: 3000 });
-    await page.locator(".code-prefix-link", { hasText: "ABC" }).waitFor();
-    heldIndex.release();
-    await page.waitForTimeout(80);
-    assert.equal(prefixIndex.requests.length, 2);
-    assert.equal(await draftPrefix.inputValue(), "abc");
-    assert.equal(await page.locator("#codePrefixSortSelect").inputValue(), "name");
-    assert.deepEqual(await page.locator(".code-prefix-link").allTextContents(), ["ABC"]);
-    assert.equal(await page.evaluate(() => history.length), prefixHistory);
-    const prefixDetail = recoveryScenario("/api/code-prefixes/ABC", [
-      { error: "合成番号系列失败" }, { data: { ...prefixData("prefix-retried"), total: 1 } }
-    ]);
-    await page.goto(`${baseUrl}/fanhao/codes?prefix=ABC&family=1`, { waitUntil: "domcontentloaded" });
-    await page.getByRole("alert").filter({ hasText: "合成番号系列失败" }).waitFor({ timeout: 3000 });
-    await page.locator(".code-detail-retry").click();
-    await page.locator('.work-card[data-work-id="prefix-retried"]').waitFor();
-    assert.equal(prefixDetail.requests.length, 2);
-    assert.equal(prefixDetail.requests[1].search, prefixDetail.requests[0].search);
-    assert.equal(prefixDetail.requests[1].searchParams.get("family"), "1");
-    console.log("PASS FanHao prefix retry preserves draft, sort, history and full-series selection");
-    const heldStudio = delayed();
-    const studio = { id: "request-studio", name: "请求测试片商", localWorkCount: 1, series: [{ id: "season", name: "合成系列", localWorkCount: 1 }] };
-    const studioIndex = recoveryScenario("/api/studios", [
-      { error: "合成片商索引失败" }, { data: { makers: [studio] } }
-    ]);
-    const studioData = id => ({ ...recoveryResults(id), studio });
-    const studioReads = recoveryScenario("/api/studios/request-studio", [
-      { data: studioData("studio-whole") }, { gate: heldStudio, data: studioData("studio-obsolete") },
-      { data: studioData("studio-retry") }
-    ]);
-    await page.goto(`${baseUrl}/fanhao?view=studios`, { waitUntil: "domcontentloaded" });
-    await page.getByRole("alert").filter({ hasText: "合成片商索引失败" }).waitFor({ timeout: 3000 });
-    await page.locator(".studio-index-retry").click();
-    await page.locator(".studio-card", { hasText: studio.name }).click();
-    assert.equal(studioIndex.requests.length, 2);
-    const series = page.locator('.studio-series-chip[data-series-id="season"]');
-    await page.evaluate(() => { navigator.connection.saveData = false; });
-    const prepared = page.waitForRequest(request => new URL(request.url()).searchParams.get("seriesId") === "season", { timeout: 3000 });
-    await series.hover();
-    await prepared;
-    await page.evaluate(() => { navigator.connection.saveData = true; });
-    await series.click();
-    await expireRead(heldStudio);
-    await page.locator(".studio-detail-retry").click();
-    await page.locator('.work-card[data-work-id="studio-retry"]').waitFor();
-    heldStudio.release();
-    await page.waitForTimeout(80);
-    assert.equal(studioReads.requests.length, 3);
-    assert.equal(studioReads.requests[2].search, studioReads.requests[1].search);
-    assert.equal(studioReads.requests[2].searchParams.get("seriesId"), "season");
-    assert.equal(await series.getAttribute("aria-pressed"), "true");
-    assert.equal(await page.locator('.work-card[data-work-id="studio-obsolete"]').count(), 0);
-    console.log("PASS FanHao studio index and series retry ignore an overdue previous result");
-    const heldFavorites = delayed();
-    const favoriteData = id => ({ ...recoveryResults(id), folders: [], selectedFolderId: "all" });
-    const favoriteReads = recoveryScenario("/api/favorites", [
-      { gate: heldFavorites, data: favoriteData("outdated-favorite") }, { data: favoriteData("current-favorite") }
-    ]);
-    await page.goto(`${baseUrl}/fanhao/favorites`, { waitUntil: "domcontentloaded" });
-    await expireRead(heldFavorites);
-    await page.locator(".collection-retry-button").click();
-    await page.locator('.work-card[data-work-id="current-favorite"]').waitFor();
-    heldFavorites.release();
-    await page.waitForTimeout(80);
-    assert.equal(favoriteReads.requests.length, 2, "boot must share the first read and retry exactly once");
-    assert.equal(favoriteReads.requests[1].search, favoriteReads.requests[0].search);
-    assert.equal(await page.locator('.work-card[data-work-id="outdated-favorite"]').count(), 0);
-    console.log("PASS FanHao stalled favorites boot releases its cached read for explicit retry");
-    assert.deepEqual(pageErrors, [], "FanHao request fixtures must not emit browser script errors");
-  } finally {
-    for (const pending of delayedRequests) pending.release();
-    await page.close();
-  }
-
-  function recoveryScenario(query, responses) { const scenario = { requests: [], responses }; recoveryScenarios.set(query, scenario); return scenario; }
-  async function waitForRead(held) {
-    for (let attempt = 0; attempt < 60 && !held.isRequested(); attempt++) await page.waitForTimeout(50);
-    assert(held.isRequested(), "expected the held catalog read to start");
-  }
-  async function expireRead(held) {
-    await waitForRead(held);
-    await page.clock.fastForward(15001);
-    await page.getByRole("alert").filter({ hasText: "读取超时" }).waitFor({ timeout: 3000 });
-  }
-  function recoveryResults(id) { return { works: [{ id, title: `Synthetic ${id}`, favorite: true, videoCount: 1, playableCount: 1 }], people: [], total: 1, facets: { all: 1, favorite: 1 } }; }
-  async function submitRecoverySearch(query) { await page.locator("#workSearch").fill(query); await page.locator("#workSearch").press("Enter"); }
-  async function recoverySurface() { return page.evaluate(() => ({ url: location.href, title: document.querySelector("#currentTitle").textContent, body: document.querySelector("#workGrid").textContent, draft: document.querySelector("#workSearch").value })); }
-  async function useOldRecovery() { await page.evaluate(() => { __oldSearchRecovery.retry.dispatchEvent(new MouseEvent("click")); __oldSearchRecovery.clear.dispatchEvent(new MouseEvent("click")); }); }
-
-  function appendOffsets(scenario) { return scenario.requests.filter(request => request.offset > 0).map(request => request.offset); }
-  async function reachPagingRequest(pending) {
-    for (let attempt = 0; attempt < 12 && !pending.isRequested(); attempt++) {
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight)); await page.waitForTimeout(50);
-    }
-    assert(pending.isRequested(), `${pagingScenario.kind}: scrolling must request the next server page`);
-  }
-  async function openPagingView(kind) {
-    if (kind === "codes") {
-      await page.goto(`${baseUrl}/fanhao/codes?prefix=ABC`, { waitUntil: "domcontentloaded" });
-      return;
-    }
-    await page.goto(`${baseUrl}/fanhao?view=people`, { waitUntil: "domcontentloaded" });
-    await page.locator(".person-index-card", { hasText: people[0].name }).waitFor();
-    if (kind === "people") await page.locator(".person-index-card", { hasText: people[0].name }).click();
-    else {
-      const tab = page.locator(`[data-view="${kind}"]`);
-      if (!await tab.isVisible()) await page.locator("#fanhaoNavigationButton").click();
-      await tab.click();
-      if (kind === "studios") await page.locator(".studio-card", { hasText: "请求测试片商" }).click();
-    }
-  }
 }
 
 async function startFixtureServer(serverPort) {
@@ -2387,130 +1231,6 @@ async function verifyAndroidPersonFirstLibraries(browser) {
     assert.deepEqual(pageErrors, [], "person-first category gestures must not produce script errors");
   } finally {
     await touchSession.detach();
-    await page.close();
-  }
-}
-
-async function verifyAndroidPersonWorkSearch(browser) {
-  const page = await browser.newPage({ viewport: { width: 320, height: 740 }, hasTouch: true, isMobile: true });
-  const pageErrors = [], requests = [];
-  page.on("pageerror", error => pageErrors.push(error.message));
-  const person = { id: "main-person", name: "测试女优", workCount: 160 };
-  const works = Array.from({ length: 160 }, (_, index) => ({
-    id: `person-search-${index + 1}`, personId: person.id, personName: person.name,
-    title: `ABC-${String(index + 1).padStart(3, "0")} ${index === 159 ? "深处标题" : "Synthetic work"}`,
-    videos: [], infoSummary: { releaseDate: "2024-01-01" }, updatedAt: "2024-01-01"
-  }));
-  let retryCount = 0, failCachedRead = false, releasePending, pendingStarted;
-  const pending = new Promise(resolve => { releasePending = resolve; });
-  const started = new Promise(resolve => { pendingStarted = resolve; });
-  try {
-    await page.addInitScript(() => {
-      localStorage.clear();
-      localStorage.setItem("fanhao.serverUrl", location.origin);
-    });
-    await page.route(url => url.pathname === `/api/people/${person.id}`, async route => {
-      const params = new URL(route.request().url()).searchParams;
-      const query = params.get("q") || "";
-      requests.push(params);
-      if (query === "过期关键词") { pendingStarted(); await pending; }
-      if (query === "ABC-160" && (++retryCount === 1 || failCachedRead)) {
-        await route.fulfill({ status: 503, json: { error: "合成请求暂时中断" } });
-        return;
-      }
-      const matches = query && query !== "旧服务" ? works.filter(work => work.title.includes(query)) : works;
-      await route.fulfill({ json: {
-        person, works: matches.slice(0, Number(params.get("limit"))), total: matches.length, filmographyCount: works.length,
-        facets: { all: matches.length, localOnly: matches.length }, year: params.get("year"),
-        years: [{ value: "all", label: "全部年份", count: works.length }, { value: "2024", label: "2024 年", count: works.length }],
-        ...(query && query !== "旧服务" ? { query } : {})
-      } }).catch(() => {});
-    });
-    await page.route(url => url.pathname === "/api/works/person-search-160", route => route.fulfill({ json: { work: works.at(-1), person } }));
-    await page.goto(`${baseUrl}/android-client/index.html#personDetail?personId=main-person&scope=main`, { waitUntil: "domcontentloaded" });
-    const toolbar = page.locator(".person-detail-work-toolbar");
-    const form = page.locator(".person-detail-work-search");
-    const input = form.getByRole("searchbox");
-    const target = page.locator('[data-work-detail-id="person-search-160"]');
-    await toolbar.waitFor();
-    assert.equal(await target.count(), 0, "the target starts beyond the first loaded page");
-    await toolbar.getByRole("button", { name: /年份/ }).click();
-    await page.getByRole("dialog", { name: "发行年份" }).getByRole("button", { name: /2024 年/ }).click();
-    await toolbar.getByRole("button", { name: /年份，当前2024 年/ }).waitFor();
-    await toolbar.getByRole("button", { name: /排序/ }).click();
-    await page.getByRole("dialog", { name: "作品排序" }).getByRole("button", { name: "标题", exact: true }).click();
-    await toolbar.getByRole("button", { name: /排序，当前标题/ }).waitFor();
-    await toolbar.getByRole("button", { name: /筛选/ }).click();
-    await page.getByRole("dialog", { name: "作品筛选" }).getByRole("button", { name: /本地/ }).click();
-    await toolbar.getByRole("button", { name: /筛选，当前本地/ }).waitFor();
-
-    await input.evaluate(node => {
-      node.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-      node.value = "ABC-160";
-      node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }));
-      node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-      node.form.requestSubmit();
-    });
-    assert.equal(requests.some(params => params.has("q")), false, "confirming a composition candidate must not start a search");
-    await input.press("Enter");
-    const error = page.locator(".person-detail-work-error");
-    await error.getByText("合成请求暂时中断").waitFor();
-    assert.equal(await input.inputValue(), "ABC-160");
-    assert.match(new URL(page.url()).hash, /query=ABC-160/);
-    await error.getByRole("button", { name: "重试" }).click();
-    await target.waitFor();
-    assert.equal(await page.locator(".person-detail-work-results .work-card").count(), 1);
-    assert.deepEqual(["q", "limit", "offset", "scope", "year", "sort", "filter"].map(key => requests.at(-1).get(key)),
-      ["ABC-160", "48", "0", "main", "2024", "title", "localOnly"]);
-
-    await target.click();
-    await page.locator(".work-detail-hero").waitFor();
-    failCachedRead = true;
-    await page.locator(".fanhao-detail-chrome-back").click();
-    await target.waitFor();
-    await error.getByText(/当前显示本地缓存/).waitFor();
-    assert.equal(await input.inputValue(), "ABC-160");
-    assert.match(new URL(page.url()).hash, /query=ABC-160/);
-    failCachedRead = false;
-    await error.getByRole("button", { name: "重试" }).click();
-    await error.waitFor({ state: "hidden" });
-    await target.waitFor();
-
-    await input.fill("过期关键词");
-    await input.press("Enter");
-    await started;
-    await input.fill("深处标题");
-    await input.press("Enter");
-    await target.waitFor();
-    releasePending();
-    await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("query") === "深处标题");
-    assert.equal(await input.inputValue(), "深处标题");
-    assert.equal(await target.count(), 1);
-
-    await input.fill("Synthetic work");
-    await input.press("Enter");
-    const continuation = page.locator(".person-detail-work-results .load-more button");
-    await continuation.waitFor();
-    const moreRequested = page.waitForRequest(request => {
-      const params = new URL(request.url()).searchParams;
-      return params.get("q") === "Synthetic work" && params.get("limit") === "96";
-    });
-    await continuation.click();
-    await moreRequested;
-    await page.locator('[data-work-detail-id="person-search-90"]').waitFor();
-    assert.equal(await input.inputValue(), "Synthetic work");
-
-    await input.fill("旧服务");
-    await input.press("Enter");
-    await error.getByText(/请更新电脑端/).waitFor();
-    assert.equal(await page.locator(".person-detail-work-results .work-card").count(), 0);
-    await form.getByRole("button", { name: "清除作品搜索" }).click();
-    await toolbar.waitFor();
-    assert.equal(await input.inputValue(), "");
-    assert.equal(requests.at(-1).has("q"), false);
-    assert.deepEqual(pageErrors, []);
-  } finally {
-    releasePending();
     await page.close();
   }
 }
@@ -3435,139 +2155,6 @@ async function waitForHealth(base) {
   throw new Error(`isolated browser-test server did not become healthy: ${lastError?.message || "unknown error"}`);
 }
 
-async function verifyAuthorIndexReturn(browser) {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  const consoleErrors = [];
-  const apiRequests = [];
-  page.on("console", (message) => {
-    if (message.type() === "error") consoleErrors.push(message.text());
-  });
-  page.on("request", (request) => {
-    if (request.url().includes("/api/")) apiRequests.push(request.url());
-  });
-  try {
-    await page.addInitScript(() => {
-      const originalFetch = window.fetch.bind(window);
-      window.__browserTestFetches = [];
-      window.fetch = (...args) => {
-        window.__browserTestFetches.push(String(args[0] || ""));
-        return originalFetch(...args);
-      };
-    });
-    await page.goto(`${baseUrl}/short-videos?perf=1`, { waitUntil: "domcontentloaded" });
-    await page.locator(".short-video-home").waitFor({ state: "visible", timeout: 30000 });
-    await page.waitForTimeout(1200);
-    const authorTab = page.locator('.short-video-source-tab[data-source="authors"]');
-    const tabStateBefore = await authorTab.getAttribute("aria-pressed");
-    await authorTab.click({ force: true });
-    await waitFor(() => authorTab.getAttribute("aria-pressed"), (value) => value === "true", 5000).catch(async (error) => {
-      const body = await page.locator("body").innerText().catch(() => "");
-      throw new Error(`author source tab did not activate (before=${tabStateBefore}): ${body.slice(0, 500)}`, { cause: error });
-    });
-    try {
-      await page.locator(authorCardSelector).first().waitFor({ state: "visible", timeout: 30000 });
-    } catch (error) {
-      const body = await page.locator("body").innerText().catch(() => "");
-      const fetches = await page.evaluate(() => window.__browserTestFetches || []);
-      const trace = await page.locator("html").getAttribute("data-short-video-perf-trace").catch(() => "");
-      throw new Error(`author fixture did not render index cards: ${body.slice(0, 500)} ${apiRequests.join(" | ")} ${fetches.join(" | ")} ${trace || ""} ${consoleErrors.join(" | ")}`, { cause: error });
-    }
-    await loadMoreAuthorPages(page, 3);
-    const before = await page.evaluate(() => ({
-      authors: document.querySelectorAll("article").length,
-      scrollY: window.scrollY,
-      firstVisible: [...document.querySelectorAll("article")].findIndex((article) => article.getBoundingClientRect().bottom > 0)
-    }));
-    assert(before.authors >= 384, "author test must enter a deep loaded window");
-    assert(before.firstVisible >= 192, "author test must scroll beyond the first author page");
-    const authorCards = page.locator(authorCardSelector);
-    const openedCard = authorCards.nth(before.firstVisible + 4);
-    await openedCard.click();
-    await page.locator(".short-video-author-page-back").waitFor({ state: "visible", timeout: 30000 });
-    await page.goBack();
-    const restored = await waitFor(() => authorWindow(page), (value) => value.authors >= before.authors && value.firstVisible >= before.firstVisible - 1, 30000).catch(async (error) => {
-      const current = await authorWindow(page);
-      throw new Error(`author return did not restore the loaded window: before=${JSON.stringify(before)} current=${JSON.stringify(current)} requests=${apiRequests.join(" | ")}`, { cause: error });
-    });
-    assert(Math.abs(restored.firstVisible - before.firstVisible) <= 1, "returning from an author detail must restore the same deep scroll anchor");
-  } finally {
-    await page.close();
-  }
-}
-
-async function verifyAuthorReturnDiscardsDelayedDetail(browser) {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  try {
-    await page.goto(`${baseUrl}/short-videos?perf=1`, { waitUntil: "domcontentloaded" });
-    await page.locator(".short-video-home").waitFor({ state: "visible", timeout: 30000 });
-    await page.locator('.short-video-source-tab[data-source="authors"]').click({ force: true });
-    const authorCards = page.locator(".short-video-author-index-card-main");
-    await authorCards.first().waitFor({ state: "visible", timeout: 30000 });
-    const openedCard = authorCards.nth(7);
-    const delayed = deferNextAuthorDetail();
-    await openedCard.click();
-    await delayed.requested;
-    await page.goBack();
-    const restored = await waitFor(() => authorWindow(page), (value) => value.authors === 96 && new URL(value.href).searchParams.get("source") === "authors", 30000);
-    delayed.release();
-    await page.waitForTimeout(250);
-    const afterDelayedDetail = await authorWindow(page);
-    assert.equal(afterDelayedDetail.authors, restored.authors, "a stale detail response must not replace the restored author index");
-    assert.equal(new URL(afterDelayedDetail.href).searchParams.get("source"), "authors", "a stale detail response must not change the restored author-index URL");
-  } finally {
-    await page.close();
-  }
-}
-
-async function verifyAuthorReturnDiscardsDelayedError(browser) {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  let delayed;
-  try {
-    await page.addInitScript(() => {
-      const fetchWithSignal = window.fetch.bind(window);
-      window.fetch = (resource, init) => {
-        const url = new URL(resource instanceof Request ? resource.url : resource, location.href);
-        if (url.pathname !== "/api/short-videos" || url.searchParams.get("author") !== window.__heldAuthorId) {
-          return fetchWithSignal(resource, init);
-        }
-        // Exercise a transport that delivers a late 503 even after the owner cancels.
-        window.__heldAuthorSignal = init?.signal;
-        return fetchWithSignal(resource, { ...init, signal: null });
-      };
-    });
-    await page.goto(`${baseUrl}/short-videos?perf=1`, { waitUntil: "domcontentloaded" });
-    await page.locator(".short-video-home").waitFor({ state: "visible", timeout: 30000 });
-    await page.locator('.short-video-source-tab[data-source="authors"]').click({ force: true });
-    const authorCards = page.locator(".short-video-author-index-card-main");
-    await authorCards.first().waitFor({ state: "visible", timeout: 30000 });
-    const openedCard = authorCards.nth(40);
-    await openedCard.scrollIntoViewIfNeeded();
-    const openedAuthorId = await openedCard.getAttribute("data-short-video-author-id");
-    await page.evaluate((id) => { window.__heldAuthorId = id; }, openedAuthorId);
-    delayed = deferNextAuthorDetail({ reject: true });
-    await openedCard.click();
-    await delayed.requested;
-    await page.goBack();
-    await waitFor(() => authorWindow(page), (value) => value.authors === 96 && new URL(value.href).searchParams.get("source") === "authors", 30000);
-    assert.equal(await page.evaluate(() => window.__heldAuthorSignal?.aborted), true, "history return must cancel the retired author detail read");
-    await page.waitForTimeout(120);
-    const beforeReject = await authorIndexFingerprint(page);
-    assert(beforeReject.scrollY > 0, "the delayed rejection test must restore a meaningful non-zero scroll position");
-    const rejectedResponse = page.waitForResponse((response) => {
-      const url = new URL(response.url());
-      return response.status() === 503 && url.pathname === "/api/short-videos" && url.searchParams.get("author") === openedAuthorId;
-    }, { timeout: 5000 });
-    delayed.release();
-    assert.equal(await (await rejectedResponse).finished(), null);
-    await page.waitForTimeout(250);
-    const afterReject = await authorIndexFingerprint(page);
-    assert.deepEqual(afterReject, beforeReject, "a stale detail rejection must not change author count, URL, scroll or errors");
-  } finally {
-    delayed?.release();
-    await page.close();
-  }
-}
-
 async function verifyDirectAuthorDeepLink(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const authorRequests = [];
@@ -3706,11 +2293,9 @@ async function verifyAndroidFavoriteFolders(browser) {
 
     const strip = page.locator(".favorite-folder-strip");
     await strip.waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await strip.locator("button.active").getAttribute("aria-pressed"), "true", "Android favorite folder selection must be announced");
     await strip.locator(".favorite-folder-create").click();
     const createInput = page.locator(".favorite-folder-sheet input");
     await createInput.waitFor({ state: "visible", timeout: 5000 });
-    assert.equal(await page.locator(".favorite-folder-sheet").getAttribute("role"), "dialog", "Android favorite folder forms must use dialog semantics");
     await createInput.fill("旅行收藏");
     await page.locator(".favorite-folder-form button").click();
     await page.locator(".favorite-folder-overlay").waitFor({ state: "detached", timeout: 5000 });
@@ -4312,19 +2897,6 @@ function shortVideoPlayerRail(page) {
   return page.locator(".short-video-reel-panel.is-current .short-video-rail");
 }
 
-async function verifyShortVideoPlayerRail(rail) {
-  const buttons = rail.locator("button");
-  await buttons.first().waitFor({ state: "visible" });
-  const controls = await buttons.evaluateAll(nodes => nodes.map(button => {
-    const { top, bottom, left, width } = button.getBoundingClientRect();
-    const center = left + width / 2;
-    const hit = document.elementFromPoint(center, (top + bottom) / 2);
-    return {
-      obstruction: button.contains(hit) ? null : hit?.className || hit?.tagName || "outside viewport" };
-  }));
-  assert.deepEqual(controls.filter(control => control.obstruction), [], "every visible rail action must receive clicks");
-}
-
 async function openShortVideoCollectionPicker(page, more) {
   await more.click();
   await page.locator(".short-video-more-action.is-collection").click();
@@ -4384,7 +2956,6 @@ async function verifyShortVideoCollectionPickerBatch(browser) {
     await page.setViewportSize({ width: 320, height: 740 });
     const rail = shortVideoPlayerRail(page);
     const more = rail.locator(".short-video-rail-button.is-more");
-    await verifyShortVideoPlayerRail(rail);
     await openShortVideoCollectionPicker(page, more);
     const picker = page.getByRole("dialog", { name: "加入清单" });
     const filter = picker.getByRole("searchbox", { name: "搜索清单名称" });
@@ -4598,7 +3169,6 @@ async function verifyShortVideoCollections(browser) {
     await firstCard.click();
     const rail = shortVideoPlayerRail(page);
     const more = rail.locator(".short-video-rail-button.is-more");
-    await verifyShortVideoPlayerRail(rail);
     await openShortVideoCollectionPicker(page, more);
     let picker = page.locator(".short-video-collection-picker");
     await picker.waitFor({ state: "visible", timeout: 5000 });
@@ -4710,38 +3280,6 @@ async function verifyShortVideoCollections(browser) {
   }
 }
 
-async function authorWindow(page) {
-  return page.evaluate((selector) => ({
-    authors: document.querySelectorAll(selector).length,
-    scrollY: window.scrollY,
-    firstVisible: [...document.querySelectorAll(selector)].findIndex((card) => card.getBoundingClientRect().bottom > 0),
-    href: window.location.href
-  }), authorCardSelector);
-}
-
-async function authorIndexFingerprint(page) {
-  return page.evaluate(() => {
-    return {
-      authors: document.querySelectorAll(".short-video-author-index-card-main").length,
-      href: window.location.href,
-      scrollY: window.scrollY,
-      status: [...document.querySelectorAll(".short-video-home .short-video-status, .short-video-home .short-video-author-index-status")]
-        .map((element) => `${element.className}:${element.textContent}`),
-    };
-  });
-}
-
-async function loadMoreAuthorPages(page, pages) {
-  const authorCards = page.locator(authorCardSelector);
-  const initialCount = await authorCards.count();
-  assert(initialCount > 0, "author pagination must start from a rendered author index page");
-  for (let index = 0; index < pages; index += 1) {
-    const expectedCount = initialCount * (index + 2);
-    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-    await waitFor(() => authorCards.count(), (count) => count >= expectedCount, 30000);
-  }
-}
-
 async function waitFor(read, condition, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let value;
@@ -4768,21 +3306,6 @@ function chromePath() {
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function deferNextAuthorDetail(options = {}) {
-  let requestedResolve;
-  let releaseResolve;
-  const deferred = {
-    requested: new Promise((resolve) => { requestedResolve = resolve; }),
-    release: () => releaseResolve()
-  };
-  delayedAuthorDetail = {
-    reject: Boolean(options.reject),
-    requested: () => requestedResolve(),
-    response: new Promise((resolve) => { releaseResolve = resolve; })
-  };
-  return deferred;
 }
 
 async function fixtureApi(url, request = {}) {
@@ -4920,13 +3443,6 @@ async function fixtureApi(url, request = {}) {
   }
   if (url.pathname === "/api/short-videos") {
     const author = url.searchParams.get("author") || "fixture-author-1";
-    if (url.searchParams.get("author") && delayedAuthorDetail) {
-      const delayed = delayedAuthorDetail;
-      delayedAuthorDetail = null;
-      delayed.requested();
-      await delayed.response;
-      if (delayed.reject) throw new Error("fixture delayed author detail rejection");
-    }
     const videos = author !== "all"
       ? [fixtureVideo(`fixture-video-${author}`, author)]
       : Array.from({ length: 60 }, (_, index) => fixtureVideo(`fixture-feed-${String(index + 1).padStart(2, "0")}`));

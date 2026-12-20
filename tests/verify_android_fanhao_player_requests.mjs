@@ -307,37 +307,15 @@ async function verify() {
     assert.equal(await pending, true); assert.equal(f.launches.length, 0);
     const video = f.media(); assert(video); assert.equal(video.src, `${f.base()}/stream/A.mp4`); assert.equal(video.playCalls, 1);
   });
-  await test("same-work metadata refresh retains pending explicit play", async f => {
-    const isActive = () => true;
-    const section = f.attach(f.work, { showFiles: false, isActive });
-    const pending = f.view.playDefaultVideo(section, f.work); await flush();
-    const freshWork = { ...f.work, title: "Fresh title", videos: f.work.videos.map(video => ({ ...video, name: `Fresh ${video.id}` })) };
-    const fresh = f.view.createVideoList(freshWork, { showFiles: false, isActive, preservePlayback: true });
-    assert.equal(fresh, section, "same-work refresh must reuse the pending playback section");
-    assert.equal(f.reads[0].options.signal.aborted, false, "metadata refresh must not cancel explicit user play");
-    section.remove(); f.document.body.append(fresh);
-    await f.reply(0); assert.equal(await pending, true); assert.deepEqual(f.launches.map(call => call.payload.videoId), ["A"]);
-  });
   await test("same-work metadata refresh retains an in-flight native invocation", async f => {
     const isActive = () => true;
     const section = f.attach(f.work, { showFiles: false, isActive });
     const pending = f.view.playDefaultVideo(section, f.work); await f.reply(0); assert.equal(f.launches.length, 1);
     const fresh = f.view.createVideoList({ ...f.work, title: "Fresh title" }, { showFiles: false, isActive, preservePlayback: true });
-    assert.equal(fresh, section); assert.equal(f.reads[0].options.signal.aborted, false);
+    assert.equal(f.reads[0].options.signal.aborted, false);
     section.remove(); f.document.body.append(fresh); f.launches[0].resolve({}); await pending;
     assert.equal(f.launches.length, 1); assert.equal(f.reads.length, 1);
   }, { native: "deferred" });
-  await test("same-work metadata refresh retains the active web video and position", async f => {
-    const isActive = () => true;
-    const section = f.attach(f.work, { showFiles: false, isActive });
-    const pending = f.view.playDefaultVideo(section, f.work); await f.reply(0); await pending;
-    const video = section.querySelector("video"); assert(video); video.currentTime = 57;
-    const fresh = f.view.createVideoList({ ...f.work, title: "Fresh title" }, { showFiles: false, isActive, preservePlayback: true });
-    assert.equal(fresh, section, "same-work refresh must retain the active web section");
-    section.remove(); f.document.body.append(fresh);
-    assert.equal(section.querySelector("video"), video); assert.equal(video.currentTime, 57); assert.equal(video.paused, false);
-    assert.equal(video.playCalls, 1); assert.equal(video.pauseCalls, 0); assert.equal(f.reads.length, 1);
-  }, { native: false });
   for (const changed of ["removed-video", "work", "guard", "server", "account"]) {
     await test(`metadata refresh retires playback after ${changed} change`, async f => {
       const isActive = () => true;

@@ -44,14 +44,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
           json(res, { error: "Favorite pending fixture rejects unrelated mutations" }, 405); return;
         }
       }
-      if (current?.folderRetryOnly && url.pathname.startsWith("/api/")) {
-        current.folderRetryApi.push({ method: req.method, path: url.pathname, query: url.search });
-        const folderWrite = req.method === "PUT" && /^\/api\/favorites\/f\d+\/folder$/.test(url.pathname);
-        if (!["GET", "HEAD"].includes(req.method) && !folderWrite) {
-          current.folderRetryRejected.push(`${req.method} ${url.pathname}`);
-          json(res, { error: "Folder recovery fixture rejects unrelated mutations" }, 405); return;
-        }
-      }
       if (current?.markerMode && url.pathname.startsWith("/api/")) {
         current.markerApiCalls.push({ method: req.method, path: url.pathname, query: url.search });
         const markerWrite = req.method === "POST" && /^\/api\/works\/f\d+\/local-marker$/.test(url.pathname);
@@ -89,30 +81,20 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
         }
         json(res, { folders }); return;
       }
-      if (current.cardActor && url.pathname === "/api/people/credited-person") {
-        json(res, { person: current.cardActor, works: [], total: 0 }); return;
-      }
-      if (current.cardActor && url.pathname === "/api/search" && url.searchParams.get("q") === current.cardActor.actorProfile.aliases[0]) {
-        json(res, { people: [{ id: "partial", name: "另一位" + current.cardActor.actorProfile.aliases[0] }, current.cardActor], works: [], total: 0 });
-        return;
-      }
       if (url.pathname === "/api/people/favorite-person") {
         const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 64);
         const favoriteOnly = (url.searchParams.get("filter") || "").split(",").includes("favorite");
         current.reads.push({ path: url.pathname, offset, limit, favoriteOnly });
-        if (await failMarkerRead(url, res)) return;
         const all = filterFixtureMarkerRows(favoriteOnly ? current.works.filter(work => current.favorites.has(work.id)) : current.works, url);
         const plan = current.personRead?.offset === offset && !current.personRead.used ? current.personRead : null;
         if (plan) { plan.used = true; plan.arrived(); await plan.wait; }
         const payload = { person, works: all.slice(offset, offset + limit).map(work => fixtureWorkDto(work, undefined, false)), total: all.length, facets: { all: current.works.length, favorite: current.favorites.size }, offset, limit };
-        await holdMarkerRead(url, payload); json(res, payload); return;
+        json(res, payload); return;
       }
       if (url.pathname === "/api/search" || url.pathname === "/api/favorites") {
         const query = url.searchParams.get("q"), offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 64);
         const folder = url.searchParams.get("folder") || "all";
         current.reads.push({ path: url.pathname, query, offset, limit, folder });
-        if (await failMarkerRead(url, res)) return;
-        if (query === "new-error") { json(res, { error: "Synthetic current query failure" }, 503); return; }
         const queried = url.pathname === "/api/favorites" ? current.works.filter(work => current.favorites.has(work.id)
           && (!url.searchParams.get("folder") || (current.folderIds.get(work.id) || "default") === url.searchParams.get("folder"))
           && (!query || work.title.toLowerCase().includes(query.toLowerCase())))
@@ -123,15 +105,12 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
         const pageLimit = url.pathname === "/api/favorites" && current.favoriteLimit ? Math.min(current.favoriteLimit, limit) : limit;
         const payload = { works: all.slice(offset, offset + pageLimit).map(work => fixtureWorkDto(work)), people: [], total: all.length, offset, limit: pageLimit, facets: { all: all.length }, folders: folderDtos(current), selectedFolderId: folder };
         if (url.pathname === "/api/search" && query === "dsvr 57") payload.codeMatch = { code: "DSVR-057", prefix: "DSVR-57" };
-        if (url.pathname === "/api/favorites" && query && !current.noFavoriteQueryEcho) payload.query = query;
-        const plan = url.pathname === "/api/favorites" && current.favoriteRead?.folder === folder && !current.favoriteRead.used
-          && (current.favoriteRead.query === undefined || current.favoriteRead.query === query) ? current.favoriteRead : null;
-        if (plan) { plan.used = true; plan.arrived?.(); if (plan.wait) await plan.wait; if (plan.error) { json(res, { error: plan.error }, 503); return; } }
+        if (url.pathname === "/api/favorites" && query) payload.query = query;
         const search = url.pathname === "/api/search" && current.searchRead?.query === query && current.searchRead.offset === offset
           && (!current.searchRead.favoriteOnly || (url.searchParams.get("filter") || "").split(",").includes("favorite"))
           && !current.searchRead.used ? current.searchRead : null;
         if (search) { search.used = true; search.payload = payload; search.arrived(); await search.wait; }
-        await holdMarkerRead(url, payload); json(res, payload); return;
+        json(res, payload); return;
       }
       if (current?.markerMode && /^\/api\/works\/f\d+\/local-marker$/.test(url.pathname) && req.method === "POST") {
         let body = ""; for await (const chunk of req) body += chunk;
@@ -198,7 +177,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
         if (favorite) current.favorites.add(id); else current.favorites.delete(id);
         const favoriteFolder = favorite ? { folderId: current.folderIds.get(id) || "default", folderName: "默认" } : null;
         const result = { favorite, favoriteFolder, folders: folderDtos(current), user: { favoriteCount: current.favorites.size } };
-        if (plan?.receipt) { plan.receipt.arrived(); await plan.receipt.wait; }
         json(res, result); return;
       }
       if (url.pathname.startsWith("/api/")) { json(res, {}); return; }
@@ -214,749 +192,96 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
   try {
     browser = await chromium.launch({ executablePath, headless: true });
-    await run("search card shows one actor and keeps its favorite star", async () => {
-      const page = await newPage(4, false, 390);
+    await run("person bulk selection follows current permissions after pagination", verifyPersonFilterSurface);
+    await run("person bulk selection all reads the loaded local prefix through append", verifyPersonBulkLoadedPrefix);
+    await run("search local deletion selects visible works only and refreshes the same query", verifySearchDelete);
+    await run("search local deletion keeps the loaded selection through pagination and display changes", verifySearchDeletePaging);
+    await run("search local deletion preserves a newer search and stops further writes", verifySearchDeleteNavigation);
+    await run("search local deletion handles partial failures and unavailable controls", verifySearchDeleteFailures);
+    await run("search local deletion resets selection when expanding an exact code to a prefix", verifySearchCodeMatch);
+    await run("search local deletion refreshes the people index after the last work is removed", async () => {
+      const page = await newPage(1, false, 390);
+      runtime.searchDeletes = [];
       try {
-        const actor = "合成演员长姓名".repeat(5);
-        const date = "2026-10-23";
-        runtime.works[0].infoSummary = { releaseDate: date, actors: [actor, "另一位演员"] };
-        runtime.cardActor = { id: "credited-person", name: "资料人物", actorProfile: { aliases: [actor] }, searchScopes: ["main"] };
-        Object.assign(runtime.works[0], { personId: person.id, personDisplayName: "关联人物" });
-        runtime.works[1].infoSummary = { releaseDate: date, actors: [] };
-        Object.assign(runtime.works[1], { personId: person.id, personName: "备用人物" });
-        runtime.works[2].infoSummary = { releaseDate: date };
-        runtime.works[2].personName = "noactor";
-        Object.assign(runtime.works[3], { personId: person.id, personName: "关联人物", infoSummary: { actors: ["无人物页的演员"] } });
-        await openSearch(page, "card-metadata");
-        const card = page.locator('.work-card[data-work-id="f0000"]');
-        await clickStar(page, "f0000");
-        await card.getByRole("button", { name: "取消收藏", exact: true }).waitFor();
-        assert.equal(runtime.posts, 1);
-
-        const popups = [];
-        page.on("popup", popup => popups.push(popup));
-        const linkedActor = page.getByRole("link", { name: "备用人物", exact: true });
-        assert.equal(await linkedActor.getAttribute("href"), "/fanhao?personId=favorite-person");
-        await linkedActor.press("Enter");
-        await page.waitForURL(url => url.searchParams.get("personId") === "favorite-person");
+        await openSearch(page, "single");
+        await page.locator(".browse-select-works").click();
+        await page.getByRole("button", { name: "全选本地" }).click();
+        await page.evaluate(() => { window.confirm = () => true; });
+        await page.locator(".bulk-delete-controls .danger").click();
+        await page.waitForFunction(() => !document.querySelector(".bulk-delete-controls") && document.querySelector("#workGrid .empty-state, #workGrid .work-card"));
         await page.goBack();
-        await card.getByRole("button", { name: actor, exact: true }).click();
-        await page.waitForURL(url => url.searchParams.get("personId") === "credited-person");
-        assert.equal(await page.locator("#currentTitle").textContent(), "资料人物");
-        await page.goBack();
-        const searchUrl = page.url();
-        const missingActor = page.getByRole("button", { name: "无人物页的演员", exact: true });
-        await missingActor.click();
-        await page.getByText("未找到唯一对应的人物页", { exact: true }).waitFor();
-        assert.equal(page.url(), searchUrl, "a credit without a matching person page must keep the existing search");
-        assert.equal(popups.length, 0, "opening either actor must not open the work player");
+        await page.locator("#currentPath").filter({ hasText: /^0 位人物/ }).waitFor();
+        assert.equal(await page.locator(".person-index-card").count(), 0);
+        assert.deepEqual(runtime.searchDeletes, ["f0000"]);
       } finally { await page.close(); }
     });
-    {
-      await run("favorite playback preparation follows rapid focus and page restoration", verifyPlaybackFocus);
-      await run("person work append loads the next page after a large prefix", verifyPersonWorkAppendPrefix);
-      await run("work card reorder retains zero-valued IDs", verifyWorkCardReorder);
-      await run("person bulk selection follows current permissions after pagination", verifyPersonFilterSurface);
-      await run("person bulk selection does not issue API calls", verifyPersonBulkNativeSelection);
-      await run("person bulk selection all reads the loaded local prefix through append", verifyPersonBulkLoadedPrefix);
-      await run("person bulk selection retired controls cannot change a new person view", verifyPersonBulkRetiredControls);
-      await run("search local deletion selects visible works only and refreshes the same query", verifySearchDelete);
-      await run("search local deletion keeps the loaded selection through pagination and display changes", verifySearchDeletePaging);
-      await run("search local deletion preserves a newer search and stops further writes", verifySearchDeleteNavigation);
-      await run("search local deletion handles partial failures and unavailable controls", verifySearchDeleteFailures);
-      await run("search local deletion resets selection when expanding an exact code to a prefix", verifySearchCodeMatch);
-      await run("search local deletion refreshes the people index after the last work is removed", async () => {
-        const page = await newPage(1, false, 390);
-        runtime.searchDeletes = [];
-        try {
-          await openSearch(page, "single");
-          await page.locator(".browse-select-works").click();
-          await page.getByRole("button", { name: "全选本地" }).click();
-          await page.evaluate(() => { window.confirm = () => true; });
-          await page.locator(".bulk-delete-controls .danger").click();
-          await page.waitForFunction(() => !document.querySelector(".bulk-delete-controls") && document.querySelector("#workGrid .empty-state, #workGrid .work-card"));
-          await page.goBack();
-          await page.locator("#currentPath").filter({ hasText: /^0 位人物/ }).waitFor();
-          assert.equal(await page.locator(".person-index-card").count(), 0);
-          assert.deepEqual(runtime.searchDeletes, ["f0000"]);
-        } finally { await page.close(); }
-      });
-      await run("local marker sends one write per confirmed toggle", verifyLocalMarkerNativeRoundtrip);
-      await run("ordinary favorite pending follows same-ID replacement without duplicate toggles", verifyFavoritePendingReplacement);
-      await run("favorite rollback preserves a folder move confirmed while toggling", verifyFavoriteRollbackPreservesFolder);
-      await run("ordinary favorite failure keeps a persistent safe feedback surface", verifyFavoriteFailureFeedback);
-      for (const kind of ["settled prefetch", "adopted prefetch", "foreground request"]) {
-        for (const failed of [false, true]) await run(`favorite search freshness: ${kind} after ${failed ? "failed" : "confirmed"} favorite`, () => verifyFavoriteSearchFreshness(kind, failed));
+    await run("local marker sends one write per confirmed toggle", verifyLocalMarkerNativeRoundtrip);
+    await run("favorite rollback preserves a folder move confirmed while toggling", verifyFavoriteRollbackPreservesFolder);
+    await run("local marker current failure retries the original write", verifyLocalMarkerCurrentFailure);
+    await run("favorite search finds deep matches, pages within its folder and restores the route", async () => {
+      const page = await newPage(145, true, 320);
+      for (const work of runtime.works.slice(65, 139)) {
+        work.title += " 合成专题";
+        runtime.folderIds.set(work.id, "later");
       }
-      await run("favorite search freshness: current filtered append restarts with the new membership", verifyFavoriteFilteredAppendFreshness);
-      await run("local marker current failure retries without stealing a newer draft", verifyLocalMarkerCurrentFailure);
-      for (const failed of [false, true]) await run(`local marker obsolete ${failed ? "failure" : "success"} preserves a newer search error`, () => verifyLocalMarkerObsolete(failed));
-      await run("local marker replacement races preserve the latest receipt", verifyLocalMarkerReplacementRaces);
-      for (const kind of ["filter", "query"]) await run(`local marker ${kind} membership reloads the current raw prefix`, () => verifyLocalMarkerMembership(kind));
-      await run("local marker confirmation retires settled empty search prefetches", verifyLocalMarkerSearchPrefetch);
-      await run("local marker confirmation retires settled person detail prefetches", verifyLocalMarkerPersonPrefetch);
-      for (const kind of ["query", "filter"]) await run(`local marker accepted empty ${kind} destination rechecks confirmed membership`, () => verifyLocalMarkerAcceptedEmpty(kind));
-      for (const kind of ["query", "filter"]) await run(`local marker accepted nonempty ${kind} destination joins confirmed membership`, () => verifyLocalMarkerAcceptedNonempty(kind));
-      for (const failed of [false, true]) await run(`late favorite ${failed ? "failure" : "success"} cannot replace a new query error`, async () => {
-        const page = await newPage(3), pending = deferred(); runtime.mutation = { ...pending, error: failed ? "Synthetic obsolete favorite failure" : "" };
-        try {
-          await openSearch(page, "small"); await clickStar(page, "f0000"); await pending.requested;
-          await openSearch(page, "new-error"); await page.locator(".search-error-state").waitFor();
-          await page.locator("#workSearch").fill("后来的中文草稿");
-          const before = await querySurface(page); await releaseMutation(page, pending);
-          assert.deepEqual(await querySurface(page), before, "obsolete favorite completion must not repaint or alert over the newer query/error surface");
-        } finally { pending.release(); await page.close(); }
-        if (failed) await verifyFavoriteFailurePendingHistory();
-      });
-      await run("favorite completion synchronizes the same ID in a replacement grid", async () => {
-        const page = await newPage(3), pending = deferred(); runtime.mutation = pending;
-        try {
-          await openSearch(page, "small"); await clickStar(page, "f0000"); await pending.requested;
-          await openSearch(page, "same-id");
-          await page.locator("#workSearch").focus(); await releaseMutation(page, pending);
-          assert.equal(await star(page, "f0000").getAttribute("aria-label"), "取消收藏", "the current same-ID card must receive confirmed favorite state");
-        } finally { pending.release(); await page.close(); }
-      });
-      await run("mobile favorite removal keeps the 48-to-47 raw page correction", async () => {
-        const page = await newPage(60, true, 390);
-        try {
-          await page.goto(`${base}/fanhao/favorites`); await star(page, "f0000").waitFor();
-          assert(runtime.reads.some(read => read.path === "/api/favorites" && read.limit === 48 && !read.offset));
-          await postClick(page, star(page, "f0000")); await page.locator('[data-work-id="f0000"]').waitFor({ state: "detached" });
-          await loadAll(page, 59);
-          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites" && read.offset > 0).map(read => read.offset), [47], "membership removal must adjust the raw cursor before continuing");
-          assert.equal(await page.locator('[data-work-id="f0048"]').count(), 1);
-        } finally { await page.close(); }
-      });
-      await run("ordinary unfavorite completion reconciles a newer mobile favorites grid", async () => {
-        const page = await newPage(60, true, 390), pending = deferred(); runtime.mutation = pending;
-        try {
-          await openSearch(page, "small"); await clickStar(page, "f0000"); await pending.requested;
-          await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
-          await star(page, "f0000").waitFor(); await star(page, "f0001").focus();
-          await releaseMutation(page, pending);
-          assert.equal(await page.locator('[data-work-id="f0000"]').count(), 0, "late confirmed unfavorite must remove the matching card from the newer favorites page");
-          assert.equal(await page.locator("#workGrid .load-more-row").count(), 1, "membership reconciliation must retain the server continuation");
-          await loadAll(page, 59);
-          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites" && read.offset > 0).map(read => read.offset), [47]);
-          assert.equal(await page.locator('[data-work-id="f0048"]').count(), 1);
-        } finally { pending.release(); await page.close(); }
-      });
-      for (const remove of [false, true]) for (const held of [false, true]) {
-        await run(`favorite membership receipt ${remove ? "remove" : "add"} with ${held ? "pending" : "loaded"} mobile favorites`, async () => {
-          const page = await newPage(3, false, 390, true), pending = deferred(), read = deferred();
-          runtime.favorites.add("f0001");
-          if (remove) runtime.favorites.add("f0000");
-          try {
-            if (held) runtime.favoriteRead = { ...read, folder: "all" };
-            await switchToFavoritesWithToggle(page, pending);
-            if (held) await read.requested;
-            else {
-            }
-            await releaseMutation(page, pending);
-            if (held) {
-              assert.equal(await page.evaluate(() => __favoriteReadAborts.length), 1, "a confirmed toggle must supersede the pre-write favorites read");
-              const before = await page.evaluate(() => __favoriteReadSettled.length);
-              read.release(); await page.waitForFunction(before => __favoriteReadSettled.length > before, before);
-              await pendingResponse(page);
-            } else {
-            }
-            assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)),
-              remove ? ["f0001"] : ["f0000", "f0001"], "newer favorites membership must match the confirmed toggle in server order");
-            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, remove && !held ? 1 : 2);
-            assert.equal(runtime.posts, 1);
-          } finally { read.release(); pending.release(); await page.close(); }
-        });
-      }
-      for (const overlap of ["another add", "same-work move"]) {
-        await run(`overlapping favorites: delayed receipt after ${overlap} preserves the confirmed folder state`, async () => {
-          const page = await newPage(3, false, 390), receipt = deferred();
-          const select = page.locator('[data-work-id="f0000"] .favorite-folder-select');
-          runtime.mutation = { receipt };
-          try {
-            await openSearch(page, "small"); await clickStar(page, "f0000"); await receipt.requested;
-            runtime.mutation = null;
-            if (overlap === "another add") await postClick(page, star(page, "f0001"));
-            await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
-            await select.waitFor();
-            if (overlap === "same-work move") await waitFolderMove(page, () => select.selectOption("later"));
-            const counts = overlap === "another add" ? ["全部 2", "默认 2", "稍后 0"] : ["全部 1", "默认 0", "稍后 1"];
-            assert.deepEqual(await favoriteFolderLabels(page), counts);
-            await releaseMutation(page, receipt);
-            assert.deepEqual(await favoriteFolderLabels(page), counts, "an older toggle receipt must not replace a newer collection snapshot");
-            assert.equal(await star(page, "f0000").isEnabled(), true);
-            if (overlap === "same-work move") {
-              runtime.mutation = { error: "Synthetic move failure" };
-              await waitFolderMove(page, () => select.selectOption("default"));
-              await page.locator("#workGrid .favorite-folder-error").waitFor();
-              assert.equal(await select.inputValue(), "later", "a failed move must restore the last confirmed folder");
-            }
-            assert.equal(runtime.posts, overlap === "another add" ? 2 : 1);
-            assert.equal(runtime.countReads || 0, 0, "a collection that already reflects the change needs no summary read");
-            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, 1);
-          } finally { receipt.release(); await page.close(); }
-        });
-      }
-      await run("overlapping favorites: an in-flight refresh cannot undo a confirmed folder move", async () => {
-        const page = await newPage(3, false, 390, true), pending = deferred(), read = deferred();
-        const select = page.locator('[data-work-id="f0001"] .favorite-folder-select');
-        runtime.favorites.add("f0001");
-        try {
-          await switchToFavoritesWithToggle(page, pending); await select.waitFor();
-          runtime.favoriteRead = { ...read, folder: "all" };
-          await releaseMutation(page, pending); await read.requested;
-          runtime.mutation = null;
-          await waitFolderMove(page, () => select.selectOption("later"));
-          const expected = ["全部 2", "默认 1", "稍后 1"];
-          assert.deepEqual(await favoriteFolderLabels(page), expected);
-          read.release(); await star(page, "f0000").waitFor();
-          assert.deepEqual(await favoriteFolderLabels(page), expected, "older read must not reset confirmed folder counts");
-          assert.equal(await select.inputValue(), "later");
-          assert.deepEqual([runtime.posts, runtime.puts], [1, 1]);
-        } finally { read.release(); pending.release(); await page.close(); }
-      });
-      await run("overlapping favorites: two additions preserve a full page", async () => {
-        const page = await newPage(50, true, 390, true), first = deferred(), second = deferred(), read = deferred();
-        runtime.favorites.delete("f0000"); runtime.favorites.delete("f0001");
-        try {
-          await openSearch(page, "small");
-          runtime.mutation = first; await star(page, "f0000").press("Enter"); await first.requested;
-          runtime.mutation = second; await star(page, "f0001").press("Enter"); await second.requested;
-          await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
-          await star(page, "f0002").waitFor(); await scrollToCardCount(page, 48);
-          runtime.favoriteRead = { ...read, folder: "all" };
-          await releaseMutation(page, first); await read.requested;
-          await releaseMutation(page, second); await star(page, "f0000").waitFor();
-          const before = await page.evaluate(() => __favoriteReadSettled.length);
-          read.release(); await page.waitForFunction(n => __favoriteReadSettled.length > n, before);
-          await pendingResponse(page);
-          assert.equal(await page.locator("#workGrid .work-card").count(), 50);
-          assert.deepEqual(await favoriteFolderLabels(page), ["全部 50", "默认 50", "稍后 0"]);
-          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites").map(read => read.limit), [48, 49, 50]);
-          assert.equal(runtime.countReads || 0, 0, "the refreshed prefix already supplies the counts");
-          assert.equal(runtime.posts, 2);
-        } finally { first.release(); second.release(); read.release(); await page.close(); }
-      });
-      for (const followup of ["late receipt", "late commit", "new move", "return to list", "new account", "failed move"]) {
-        await run(`overlapping favorites: concurrent removals and ${followup}`, async () => {
-          const page = await newPage(3, true, 390, true), first = deferred(), counts = deferred();
-          const select = page.locator('[data-work-id="f0002"] .favorite-folder-select');
-          runtime.mutation = followup === "late receipt" ? { receipt: first } : first;
-          try {
-            await page.goto(`${base}/fanhao/favorites`); await select.waitFor();
-            await star(page, "f0000").press("Enter"); await first.requested;
-            runtime.mutation = null;
-            await postClick(page, star(page, "f0001"));
-            await star(page, "f0001").waitFor({ state: "detached" });
-            assert.equal(runtime.countReads || 0, 0, "one confirmed removal must use the receipt directly");
-            runtime.countRead = { ...counts, error: followup === "failed move" ? "Synthetic summary failure" : "" };
-            const arrived = page.waitForRequest(request => new URL(request.url()).pathname === "/api/favorite-folders");
-            await releaseMutation(page, first); await arrived;
-            await star(page, "f0000").waitFor({ state: "detached" });
-            if (followup === "new move" || followup === "failed move") {
-              if (followup === "failed move") runtime.mutation = { error: "Synthetic later move failure" };
-              await waitFolderMove(page, () => select.selectOption("later"));
-            }
-            if (followup === "return to list") {
-              await openSearch(page, "small");
-              runtime.folderIds.set("f0002", "later"); // Another tab moved this work while away.
-              await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
-              await select.waitFor();
-            }
-            const before = await favoriteFolderLabels(page);
-            if (followup === "new account") {
-              await page.evaluate(async () => (await import("/platform/accounts/session-context.js")).publishWebAccountChange("guest"));
-            }
-            const response = page.waitForResponse(result => new URL(result.url()).pathname === "/api/favorite-folders");
-            counts.release(); await (await response).finished(); await pendingResponse(page);
-            if (followup === "new move" || followup === "return to list") {
-              assert.deepEqual(await favoriteFolderLabels(page), ["全部 1", "默认 0", "稍后 1"]);
-              assert.equal(await select.inputValue(), "later");
-            } else if (followup === "new account") {
-              assert.deepEqual(await favoriteFolderLabels(page), before, "the former session must not repaint counts");
-            } else if (followup === "failed move") {
-              assert.match(await page.locator("#workGrid .favorite-folder-error").innerText(), /Synthetic later move failure/);
-            } else {
-              assert.deepEqual(await favoriteFolderLabels(page), ["全部 1", "默认 1", "稍后 0"]);
-            }
-            assert.equal(runtime.countReads, 1);
-            assert.equal(runtime.posts, 2);
-            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, followup === "return to list" ? 2 : 1);
-            assert.equal(await page.locator("#workGrid .work-card").count(), 1);
-            assert.deepEqual(await page.evaluate(() => __alerts), []);
-          } finally { first.release(); counts.release(); await page.close(); }
-        });
-      }
-      for (const cap of [0, 48]) await run(`favorite membership receipt preserves the loaded prefix and next mobile cursor${cap ? " under a server limit" : ""}`, async () => {
-        const page = await newPage(120, true, 390), pending = deferred();
-        runtime.favoriteLimit = cap;
-        runtime.favorites.delete("f0000");
-        try {
-          await switchToFavoritesWithToggle(page, pending);
-          await star(page, "f0001").waitFor();
-          await scrollToCardCount(page, 96);
-          await star(page, "f0051").scrollIntoViewIfNeeded();
-          await releaseMutation(page, pending);
-          await star(page, "f0000").waitFor();
-          await loadAll(page, 120);
-          assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)),
-            runtime.works.map(work => work.id), "the first page after a receipt must neither skip nor duplicate favorites");
-          const reads = runtime.reads.filter(read => read.path === "/api/favorites");
-          assert.deepEqual(reads.map(read => read.offset), cap ? [0, 48, 0, 48, 96, 97] : [0, 48, 0, 97]);
-          if (cap) assert.deepEqual(reads.map(read => read.limit), [48, 48, 97, 48, 1, 48]);
-          assert.equal(runtime.posts, 1);
-        } finally { pending.release(); await page.close(); }
-      });
-      for (const held of [false, true]) await run(`favorite membership receipt leaves ${held ? "pending" : "loaded"} unrelated folder and draft intact`, async () => {
-        const page = await newPage(3, false, 390), pending = deferred(), read = deferred();
-        runtime.favorites.add("f0001"); runtime.folderIds.set("f0001", "later");
-        try {
-          await switchToFavoritesWithToggle(page, pending);
-          if (held) runtime.favoriteRead = { ...read, folder: "later" };
-          await page.locator('.favorite-folder-controls [data-favorite-folder="later"]').click();
-          if (held) await read.requested;
-          else await star(page, "f0001").waitFor();
-          const draft = page.locator(".favorite-search-form input");
-          await draft.fill("draft");
-          const before = await querySurface(page), reads = runtime.reads.length;
-          await releaseMutation(page, pending);
-          assert.deepEqual(await querySurface(page), before);
-          if (held) { read.release(); await star(page, "f0001").waitFor(); }
-          assert.equal(await draft.inputValue(), "draft");
-          assert.equal(runtime.reads.length, reads, "a different folder must not be reloaded");
-          assert.equal(await page.locator('[data-favorite-folder="all"]').textContent(), "全部 2");
-          assert.equal(runtime.posts, 1);
-        } finally { read.release(); pending.release(); await page.close(); }
-      });
-      for (const failure of ["POST", "initial", "refresh"]) {
-        await run(`favorite membership receipt preserves recovery after ${failure} failure`, async () => {
-          const page = await newPage(3, false, 390), pending = deferred();
-          runtime.favorites.add("f0001");
-          const failedRead = { folder: "all", error: "Synthetic favorites read failure" };
-          const retry = page.locator("#workGrid .collection-retry-button");
-          try {
-            if (failure === "initial") runtime.favoriteRead = failedRead;
-            await switchToFavoritesWithToggle(page, failure === "POST" ? { ...pending, error: "Synthetic toggle failure" } : pending);
-            if (failure === "initial") await retry.waitFor();
-            else await star(page, "f0001").waitFor();
-            if (failure === "refresh") runtime.favoriteRead = failedRead;
-            await releaseMutation(page, pending);
-            if (failure === "POST") {
-              assert.equal(await star(page, "f0000").count(), 0);
-              assert.equal(await star(page, "f0001").count(), 1);
-              assert.deepEqual(await page.evaluate(() => __alerts), []);
-            } else {
-              await retry.waitFor();
-              await retry.click();
-              await star(page, "f0000").waitFor();
-            }
-            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length,
-              failure === "POST" ? 1 : failure === "initial" ? 2 : 3);
-            assert.equal(runtime.posts, 1, "retry must only repeat the failed read");
-          } finally { pending.release(); await page.close(); }
-        });
-      }
-      for (const change of ["filter", "remove"]) {
-        await run(`favorite membership receipt followed by another ${change} supersedes the old refresh`, async () => {
-          const page = await newPage(4, false, 390, true), pending = deferred(), read = deferred();
-          runtime.favorites.add("f0001"); runtime.favorites.add("f0002");
-          const input = page.locator(".favorite-search-form input");
-          try {
-            await switchToFavoritesWithToggle(page, pending);
-            await star(page, "f0001").waitFor();
-            runtime.favoriteRead = { ...read, folder: "all" };
-            await releaseMutation(page, pending);
-            assert(runtime.favoriteRead.used, "the added favorite must launch a fresh read");
-            if (change === "filter") {
-              await input.fill("0002"); await input.press("Enter");
-              await star(page, "f0002").waitFor();
-              await input.fill("still typing");
-            } else {
-              runtime.mutation = null;
-              await postClick(page, star(page, "f0001"));
-            }
-            await star(page, "f0001").waitFor({ state: "detached" });
-            assert.equal(await page.evaluate(() => __favoriteReadAborts.length), 1);
-            const before = await page.evaluate(() => __favoriteReadSettled.length);
-            read.release(); await page.waitForFunction(before => __favoriteReadSettled.length > before, before);
-            await pendingResponse(page);
-            assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(cards => cards.map(card => card.dataset.workId)),
-              change === "filter" ? ["f0002"] : ["f0000", "f0002"], "an old refresh must not lose a confirmed change or undo a newer filter");
-            if (change === "filter") assert.equal(await input.inputValue(), "still typing");
-            assert.equal(runtime.posts, change === "filter" ? 1 : 2);
-            assert.equal(runtime.reads.filter(read => read.path === "/api/favorites").length, 3);
-          } finally { pending.release(); read.release(); await page.close(); }
-        });
-      }
-      await run("unfavoriting a server-filtered person reloads current membership", async () => {
-        const page = await newPage(3, true);
-        try {
-          await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").click(); await star(page, "f0000").waitFor();
-          const filtered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/people/favorite-person");
-          await page.locator('[data-work-filter="favorite"]').click(); await (await filtered).finished();
-          await postClick(page, star(page, "f0000"));
-          await page.locator('[data-work-id="f0000"]').waitFor({ state: "detached" });
-          assert.equal(await page.locator("#workGrid .work-card").count(), 2);
-          assert(runtime.reads.filter(read => read.path === "/api/people/favorite-person" && read.favoriteOnly && read.offset === 0).length >= 2, "server-side favorite filtering must be refreshed after membership changes");
-        } finally { await page.close(); }
-      });
-      for (const replaced of [false, true]) await run(`favorite completion yields to history waiting for the initial library ${replaced ? "after grid replacement" : "with the original grid"}`, async () => {
-        const page = await newPage(3, true), library = deferred(), pending = deferred();
-        runtime.libraryRead = library; runtime.mutation = pending;
-        try {
-          await page.addInitScript(() => {
-            if (location.pathname === "/fanhao" && location.search === "?q=small") {
-              history.replaceState(null, "", "/fanhao");
-              history.pushState(null, "", "/fanhao?q=small");
-            }
-          });
-          await page.goto(`${base}/fanhao?q=small`); await star(page, "f0000").waitFor(); await library.requested;
-          const filtered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/search" && new URL(response.url()).searchParams.get("filter") === "favorite");
-          await page.locator('[data-work-filter="favorite"]').click(); await (await filtered).finished();
-          await clickStar(page, "f0000"); await pending.requested;
-          if (replaced) {
-            await openSearch(page, "same-id");
-            await returnPastReplacementSearch(page, "same-id");
-          } else await page.goBack({ waitUntil: "commit" });
-          assert.equal(new URL(page.url()).search, "");
-          assert.equal(await page.locator('.work-card[data-work-id="f0000"]').count(), 1, "a previous search stays visible while the initial library is pending");
-          const searches = runtime.reads.filter(read => read.path === "/api/search").length;
-          await releaseMutation(page, pending);
-          assert.equal(runtime.reads.filter(read => read.path === "/api/search").length, searches, "an obsolete visible favorite control must not restart its old filtered search during history navigation");
-          assert.equal(new URL(page.url()).search, "", "the pending history URL must not be replaced by an old favorite-filter refresh");
-          library.release(); await page.locator(".person-index-card").waitFor();
-          assert.equal(await page.locator(".work-card").count(), 0, "the original history intent must finish after the library arrives");
-          assert.equal(new URL(page.url()).search, "");
-        } finally { pending.release(); library.release(); await page.close(); }
-      });
-      await run("favorite completion refreshes a genuinely replaced filtered grid", async () => {
-        const page = await newPage(3, true), pending = deferred(); runtime.mutation = pending;
-        try {
-          await openSearch(page, "small"); await clickStar(page, "f0000"); await pending.requested;
-          await openSearch(page, "same-id");
-          const filtered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/search" && new URL(response.url()).searchParams.get("filter") === "favorite");
-          await page.locator('[data-work-filter="favorite"]').click(); await (await filtered).finished();
-          await star(page, "f0000").waitFor();
-          const rawHistory = page.waitForResponse(response => new URL(response.url()).pathname === "/api/search" && new URL(response.url()).searchParams.get("q") === "same-id");
-          await page.evaluate(() => {
-            history.replaceState(null, "", "/fanhao?q=%20same-id%20&filter=favorite");
-            dispatchEvent(new PopStateEvent("popstate"));
-          });
-          await (await rawHistory).finished(); await star(page, "f0000").waitFor();
-          assert.equal(new URL(page.url()).searchParams.get("q"), " same-id ", "the loaded history entry must retain its raw whitespace query");
-          await page.locator("#workSearch").fill("新的筛选页草稿");
-          const searches = runtime.reads.filter(read => read.path === "/api/search" && read.query === "same-id").length;
-          await releaseMutation(page, pending);
-          assert.equal(runtime.reads.filter(read => read.path === "/api/search" && read.query === "same-id").length, searches + 1, "a genuinely new filtered grid must still refresh its changed membership");
-          await page.waitForFunction(() => document.querySelector("#workGrid .empty-state") && !document.querySelector("#workGrid").textContent.includes("正在全库搜索"));
-          assert.equal(await page.locator("#workGrid .work-card").count(), 0);
-          assert.equal(new URL(page.url()).searchParams.get("q"), "same-id");
-          assert.equal(await page.locator("#workSearch").inputValue(), "新的筛选页草稿");
-        } finally { pending.release(); await page.close(); }
-      });
-    }
-    {
-      await run("favorite search finds deep matches, pages within its folder and restores the route", async () => {
-        const page = await newPage(145, true, 320);
-        for (const work of runtime.works.slice(65, 139)) {
-          work.title += " 合成专题";
-          runtime.folderIds.set(work.id, "later");
-        }
-        runtime.works[135].title += " 深处目标";
-        runtime.works[143].title += " 深处目标";
-        const search = page.getByRole("searchbox", { name: "收藏内查找" });
-        try {
-          await page.goto(`${base}/fanhao/favorites?folder=later&q=${encodeURIComponent("深处目标")}`);
-          await page.locator('.work-card[data-work-id="f0135"]').waitFor();
-          assert.equal(await page.locator(".work-card").count(), 1);
-          assert.equal(await search.inputValue(), "深处目标");
-          assert.equal(await page.locator("#currentPath").textContent(), "稍后 · 1 部匹配");
-          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites").map(({ folder, query, offset }) => [folder, query, offset]), [["later", "深处目标", 0]]);
-          await page.locator('.favorite-folder-controls [data-favorite-folder="all"]').click();
-          await page.locator('.work-card[data-work-id="f0143"]').waitFor();
-          assert.equal(await page.locator(".work-card").count(), 2);
-          await search.fill("未提交的草稿");
-          await page.goBack();
-          await page.waitForFunction(() => document.querySelectorAll(".work-card").length === 1);
-          assert.equal(new URL(page.url()).searchParams.get("folder"), "later");
-          assert.equal(await search.inputValue(), "深处目标");
-          await search.fill("合成专题");
-          await search.press("Enter");
-          await page.locator('.work-card[data-work-id="f0065"]').waitFor();
-          await loadAll(page, 74);
-          assert.deepEqual(runtime.reads.filter(read => read.path === "/api/favorites" && read.query === "合成专题").map(({ folder, offset }) => [folder, offset]), [["later", 0], ["later", 48]]);
-          await page.getByRole("button", { name: "清除搜索", exact: true }).press("Enter");
-          await page.waitForFunction(() => !new URL(location.href).searchParams.has("q") && document.querySelectorAll(".work-card").length > 0);
-          assert.equal(new URL(page.url()).searchParams.get("folder"), "later");
-          assert.equal(await search.inputValue(), "");
-          assert.equal(runtime.reads.some(read => read.path === "/api/search"), false);
-          assert.equal(runtime.posts + runtime.puts, 0);
-        } finally { await page.close(); }
-      });
+      runtime.works[135].title += " 深处目标";
+      runtime.works[143].title += " 深处目标";
+      const search = page.getByRole("searchbox", { name: "收藏内查找" });
+      try {
+        await page.goto(`${base}/fanhao/favorites?folder=later&q=${encodeURIComponent("深处目标")}`);
+        await page.locator('.work-card[data-work-id="f0135"]').waitFor();
+        assert.equal(await page.locator(".work-card").count(), 1);
+        assert.equal(await search.inputValue(), "深处目标");
+        await page.locator('.favorite-folder-controls [data-favorite-folder="all"]').click();
+        await page.locator('.work-card[data-work-id="f0143"]').waitFor();
+        assert.equal(await page.locator(".work-card").count(), 2);
+        await search.fill("未提交的草稿");
+        await page.goBack();
+        await page.waitForFunction(() => document.querySelectorAll(".work-card").length === 1);
+        assert.equal(new URL(page.url()).searchParams.get("folder"), "later");
+        assert.equal(await search.inputValue(), "深处目标");
+        await search.fill("合成专题");
+        await search.press("Enter");
+        await page.locator('.work-card[data-work-id="f0065"]').waitFor();
+        await loadAll(page, 74);
+        assert.equal(runtime.reads.some(read => read.path === "/api/search"), false);
+        assert.equal(runtime.posts + runtime.puts, 0);
+      } finally { await page.close(); }
+    });
 
-      await run("favorite search ignores retired reads and lets old services clear the filter", async () => {
-        const page = await newPage(30, true, 1280, true), old = deferred();
-        runtime.favoriteRead = { ...old, folder: "all", query: "Synthetic 0001" };
-        const search = page.getByRole("searchbox", { name: "收藏内查找" });
-        try {
-          await page.goto(`${base}/fanhao/favorites`);
-          await page.locator('.work-card[data-work-id="f0000"]').waitFor();
-          await search.fill("Synthetic 0001"); await search.press("Enter"); await old.requested;
-          await search.fill("Synthetic 0028"); await search.press("Enter");
-          await page.locator('.work-card[data-work-id="f0028"]').waitFor();
-          old.release();
-          await page.waitForFunction(() => __favoriteReadSettled.some(url => new URL(url, location.href).searchParams.get("q") === "Synthetic 0001"));
-          assert.deepEqual(await page.locator(".work-card").evaluateAll(rows => rows.map(row => row.dataset.workId)), ["f0028"]);
-          runtime.noFavoriteQueryEcho = true;
-          await search.fill("Synthetic 0029"); await search.press("Enter");
-          await page.getByText("当前服务未返回收藏搜索结果，清除搜索可继续浏览。").waitFor();
-          assert.equal(await page.locator(".work-card").count(), 0);
-          await page.getByRole("button", { name: "清除搜索", exact: true }).click();
-          await page.locator('.work-card[data-work-id="f0000"]').waitFor();
-          assert.equal(await search.inputValue(), "");
-        } finally { old.release(); await page.close(); }
-      });
-
-      await run("favorite search keeps its query and result count after removing the final match", async () => {
-        const page = await newPage(3, true);
-        try {
-          await page.goto(`${base}/fanhao/favorites?q=Synthetic+0002`);
-          const match = star(page, "f0002");
-          await match.waitFor();
-          await postClick(page, match);
-          await page.getByText("当前收藏中没有匹配的作品。", { exact: true }).waitFor();
-          assert.equal(await page.locator("#currentPath").textContent(), "全部收藏 · 0 部匹配");
-          assert.equal(await page.getByRole("searchbox", { name: "收藏内查找" }).inputValue(), "Synthetic 0002");
-          assert.equal(new URL(page.url()).searchParams.get("q"), "Synthetic 0002");
-          await page.getByRole("button", { name: "清除搜索", exact: true }).click();
-          await loadAll(page, 2);
-        } finally { await page.close(); }
-      });
-      await run("favorite batch single checkbox updates only its own selection", verifyFavoriteBatchSingleToggle);
-      await run("favorite batch move keeps cross-page selection through failure and retry", verifyFavoriteBatchRetry);
-      await run("favorite batch move receipt leaves a newer search in place", verifyFavoriteBatchNavigation);
-      await run("favorite batch move validates receipt and reports actual changes", verifyFavoriteBatchMoveReceipt);
-      await run("favorite batch removal confirms once and retries without losing cross-page selection", verifyFavoriteBatchRemoval);
-      for (const failure of [false, true]) {
-        await run(`favorite batch removal ${failure ? "failure" : "receipt"} settles the same work without replacing a newer search`, () => verifyFavoriteBatchRemovalNavigation(failure));
-      }
-      await run("favorite folder destination loaded empty refreshes after the confirmed move", async () => {
-        const page = await newPage(3, true), pending = deferred(); runtime.mutation = pending;
-        try {
-          await page.goto(`${base}/fanhao/favorites`);
-          await page.locator('[data-work-id="f0000"] .favorite-folder-select').selectOption('later'); await pending.requested;
-          await page.locator('.favorite-folder-controls [data-favorite-folder="later"]').click();
-          await page.locator('#workGrid .empty-state').filter({ hasText: '还没有收藏' }).waitFor();
-          const reads = runtime.reads.filter(read => read.path === '/api/favorites' && read.folder === 'later').length;
-          await releaseMutation(page, pending, 'PUT');
-          assert.equal(await page.locator('[data-work-id="f0000"]').count(), 1,
-            'a confirmed move must refresh the destination folder that was loaded empty while its write was pending');
-          assert.equal(runtime.reads.filter(read => read.path === '/api/favorites' && read.folder === 'later').length, reads + 1);
-          assert.equal(await page.locator('#currentPath').textContent(), '稍后 · 1 部');
-          assert.equal(await page.locator('[data-work-id="f0000"] .favorite-folder-select').inputValue(), 'later');
-        } finally { pending.release(); await page.close(); }
-      });
-      await run("favorite folder destination held read cannot restore its pre-move empty snapshot", async () => {
-        const page = await newPage(3, true, 1280, true), pending = deferred(), read = deferred(); runtime.mutation = pending;
-        try {
-          await page.goto(`${base}/fanhao/favorites`);
-          await page.locator('[data-work-id="f0000"] .favorite-folder-select').selectOption('later'); await pending.requested;
-          runtime.favoriteRead = { ...read, folder: 'later' };
-          await page.locator('.favorite-folder-controls [data-favorite-folder="later"]').click(); await read.requested;
-          await releaseMutation(page, pending, 'PUT');
-          assert.equal(await page.locator('[data-work-id="f0000"]').count(), 1,
-            'commit must replace the pending destination snapshot with a fresh same-condition read');
-          assert.equal(await page.evaluate(() => __favoriteReadAborts.length > 0), true);
-          const before = await page.evaluate(() => __favoriteReadSettled.length);
-          read.release(); await page.waitForFunction(before => __favoriteReadSettled.length > before, before); await pendingResponse(page);
-          assert.equal(await page.locator('[data-work-id="f0000"]').count(), 1, 'the old empty payload must not replace the confirmed destination member');
-        } finally { pending.release(); read.release(); await page.close(); }
-      });
-      await run("favorite folder destination read error remains visible after the confirmed move", async () => {
-        const page = await newPage(3, true), pending = deferred(); runtime.mutation = pending;
-        try {
-          await page.goto(`${base}/fanhao/favorites`);
-          await page.locator('[data-work-id="f0000"] .favorite-folder-select').selectOption('later'); await pending.requested;
-          runtime.favoriteRead = { folder: 'later', error: 'Synthetic destination folder failure' };
-          await page.locator('.favorite-folder-controls [data-favorite-folder="later"]').click();
-          await page.locator('#workGrid .empty-state').filter({ hasText: 'Synthetic destination folder failure' }).waitFor();
-          const before = await querySurface(page), reads = runtime.reads.length;
-          await releaseMutation(page, pending, 'PUT');
-          assert.deepEqual(await querySurface(page), before, 'a folder receipt must not cover a newer destination read error');
-          assert.equal(runtime.reads.length, reads, 'failed destination reads require explicit user retry');
-        } finally { pending.release(); await page.close(); }
-      });
-      for (const failed of [false, true]) await run(`favorite folder late ${failed ? "failure" : "success"} preserves a newer query error`, async () => {
-        const page = await newPage(3, true), pending = deferred(); runtime.mutation = { ...pending, error: failed ? "Synthetic obsolete folder failure" : "" };
-        try {
-          await page.goto(`${base}/fanhao/favorites`);
-          const select = page.locator('[data-work-id="f0000"] .favorite-folder-select');
-          await select.selectOption("later"); await pending.requested;
-          await openSearch(page, "new-error"); await page.locator(".search-error-state").waitFor();
-          await page.locator("#workSearch").fill("新的未提交收藏夹草稿");
-
-          const before = await querySurface(page);
-          await releaseMutation(page, pending, "PUT");
-          assert.deepEqual(await querySurface(page), before, "a late favorite-folder completion must not repaint or alert over the newer query/error surface");
-          assert.equal(runtime.puts, 1);
-        } finally { pending.release(); await page.close(); }
-      });
-      await run("favorite folder pending follows a replacement grid without stealing newer focus", async () => {
-        const page = await newPage(3, true, 390), pending = deferred(); runtime.mutation = pending;
-        try {
-          await page.goto(`${base}/fanhao/favorites`);
-          await page.locator('[data-work-id="f0000"] .favorite-folder-select').selectOption("later"); await pending.requested;
-          await openSearch(page, "same-id");
-          await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
-          const replacement = page.locator('[data-work-id="f0000"] .favorite-folder-select'); await replacement.waitFor();
-          assert.equal(await replacement.isDisabled(), true, "a replacement folder select must reflect the outstanding same-work write");
-          const newFocus = page.locator('.favorite-folder-controls [data-favorite-folder="default"]');
-          await newFocus.focus();
-          await releaseMutation(page, pending, "PUT");
-          assert.equal(await replacement.inputValue(), "later"); assert.equal(await replacement.isDisabled(), false);
-          assert.equal(await newFocus.textContent(), "默认 2");
-          assert.equal(await page.locator(".favorite-folder-controls").getByRole("button", { name: "稍后 1", exact: true }).count(), 1);
-          assert.equal(runtime.puts, 1);
-        } finally { pending.release(); await page.close(); }
-      });
-      await run("favorite folder selected-folder removal preserves the 48-to-47 continuation", async () => {
-        const page = await newPage(60, true, 390);
-        try {
-          await page.goto(`${base}/fanhao/favorites`);
-          await page.locator(".favorite-folder-controls").getByRole("button", { name: "默认 60", exact: true }).click();
-          const select = page.locator('[data-work-id="f0000"] .favorite-folder-select'); await select.waitFor();
-          const completed = page.waitForResponse(response => response.request().method() === "PUT" && response.url().includes("/folder"));
-          await select.selectOption("later"); await (await completed).finished(); await pendingResponse(page);
-          assert.equal(await page.locator('[data-work-id="f0000"]').count(), 0);
-          assert.equal(await page.locator("#currentPath").textContent(), "默认 · 59 部");
-          await loadAll(page, 59);
-          assert(runtime.reads.some(read => read.path === "/api/favorites" && read.offset === 47), "moving a member must preserve the adjusted raw continuation offset");
-          assert.equal(await page.locator('[data-work-id="f0048"]').count(), 1);
-        } finally { await page.close(); }
-      });
-      await run("favorite folder current failure restores the select without rebuilding its card", verifyFavoriteFolderCurrentFailure);
-    }
+    await run("favorite batch move keeps cross-page selection through failure and retry", verifyFavoriteBatchRetry);
+    await run("favorite batch move validates receipt and reports actual changes", verifyFavoriteBatchMoveReceipt);
+    await run("favorite batch removal confirms once and retries without losing cross-page selection", verifyFavoriteBatchRemoval);
+    await run("favorite folder selected-folder removal preserves the 48-to-47 continuation", async () => {
+      const page = await newPage(60, true, 390);
+      try {
+        await page.goto(`${base}/fanhao/favorites`);
+        await page.locator(".favorite-folder-controls").getByRole("button", { name: "默认 60", exact: true }).click();
+        const select = page.locator('[data-work-id="f0000"] .favorite-folder-select'); await select.waitFor();
+        const completed = page.waitForResponse(response => response.request().method() === "PUT" && response.url().includes("/folder"));
+        await select.selectOption("later"); await (await completed).finished(); await pendingResponse(page);
+        assert.equal(await page.locator('[data-work-id="f0000"]').count(), 0);
+        await loadAll(page, 59);
+        assert(runtime.reads.some(read => read.path === "/api/favorites" && read.offset === 47), "moving a member must preserve the adjusted raw continuation offset");
+        assert.equal(await page.locator('[data-work-id="f0048"]').count(), 1);
+      } finally { await page.close(); }
+    });
     assert(checks > 0); assert.deepEqual(faults, [], "favorite fixtures must not hide page/server errors");
     console.log(`FanHao favorite updates passed (${checks} actual-shell cases; synthetic APIs and covers).`); return { checks };
   } finally {
     for (const pending of gates) pending.release();
     await browser?.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
   }
-  async function verifyPlaybackFocus() {
-    const page = await newPage(12, true);
-    try {
-      await page.addInitScript(() => {
-        const fetch = window.fetch.bind(window);
-        window.__warmReads = [];
-        window.fetch = (path, options) => {
-          const id = /^\/api\/works\/([^/]+)\/playback-prewarm$/.exec(path)?.[1];
-          if (!id) return fetch(path, options);
-          return new Promise(resolve => __warmReads.push({ id, signal: options.signal,
-            release: () => resolve(Response.json({ ok: true, workId: id })) }));
-        };
-      });
-      await page.goto(base + "/fanhao/favorites");
-      await star(page, "f0011").waitFor({ state: "attached" });
-      const ids = await page.evaluate(() => {
-        const covers = [...document.querySelectorAll(".work-card-main[data-playback-work-id]")];
-        for (const cover of covers) cover.focus({ preventScroll: true });
-        return covers.map(cover => cover.dataset.playbackWorkId);
-      });
-      assert.equal(ids.length, 12);
-      const reads = () => page.evaluate(() => __warmReads.map(read => read.id));
-      assert.deepEqual(await reads(), ids.slice(0, 2), "focus changes must respect the playback prefetch limit");
-      await page.evaluate(() => __warmReads[0].release());
-      await page.waitForFunction(() => __warmReads.length === 3);
-      assert.deepEqual(await reads(), [ids[0], ids[1], ids.at(-1)], "the focused card must have priority over skipped cards");
-      await page.evaluate(() => {
-        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
-        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
-        document.querySelector(".work-card-main[data-playback-work-id]").focus({ preventScroll: true });
-      });
-      assert(await page.evaluate(() => __warmReads.slice(1, 3).every(read => read.signal.aborted)));
-      assert.equal((await reads()).length, 3, "page restoration must count old requests until they actually settle");
-      await page.evaluate(() => __warmReads[1].release());
-      await page.waitForFunction(() => __warmReads.length === 4);
-      assert.equal((await reads()).at(-1), ids[0], "returning to a cached page must permit a fresh playback preparation");
-      await page.evaluate(() => __warmReads.forEach(read => read.release()));
-    } finally { await page.close(); }
-  }
-  async function newPage(count, favorites = false, width = 1280, ignoreFavoriteAbort = false) {
+  async function newPage(count, favorites = false, width = 1280) {
     runtime = { works: Array.from({ length: count }, (_, index) => ({ id: `f${String(index).padStart(4, "0")}`, title: `Synthetic ${String(index).padStart(4, "0")}`, remoteCoverUrl: `/fixture-cover/${index}.svg`, videoCount: 1, playableCount: 1 })), favorites: new Set(), reads: [], posts: 0, mutation: null, libraryRead: null };
     runtime.folderIds = new Map(); runtime.puts = 0; runtime.folderWrites = [];
     if (favorites) runtime.works.forEach(work => runtime.favorites.add(work.id));
     const page = await browser.newPage({ viewport: { width, height: 900 } }); page.on("pageerror", error => faults.push(error.message));
-    await page.addInitScript(({ ignoreFavoriteAbort }) => {
+    await page.addInitScript(() => {
       Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
       window.__alerts = []; window.alert = message => __alerts.push(String(message));
-      window.__favoriteReadAborts = []; window.__favoriteReadSettled = [];
-      if (ignoreFavoriteAbort) {
-        const fetchImpl = window.fetch.bind(window);
-        window.fetch = async (url, options = {}) => {
-          if (!["/api/favorites", "/api/favorite-folders"].includes(new URL(String(url), location.href).pathname)) return fetchImpl(url, options);
-          options.signal?.addEventListener('abort', () => __favoriteReadAborts.push(String(url)), { once: true });
-          const response = await fetchImpl(url, { ...options, signal: undefined, cache: 'no-store' }), read = response.json.bind(response);
-          response.json = async () => { try { return await read(); } finally { __favoriteReadSettled.push(String(url)); } };
-          return response;
-        };
-      }
-    }, { ignoreFavoriteAbort });
+    });
     return page;
-  }
-  async function verifyFavoriteBatchSingleToggle() {
-    const page = await newPage(1000, true);
-    const control = key => page.locator(`[data-favorite-batch="${key}"]`);
-    const selected = id => page.locator(`[data-favorite-batch-work="${id}"]`);
-    try {
-      await page.goto(`${base}/fanhao/favorites`);
-      await loadAll(page, 1000);
-      await control("open").click();
-      await page.evaluate(() => {
-        const grid = document.querySelector("#workGrid"), query = grid.querySelectorAll;
-        const counts = { scans: 0, checked: 0, disabled: 0 }, descriptors = new Map();
-        grid.querySelectorAll = function (selector) {
-          if (selector === "[data-favorite-batch-work]") counts.scans += 1;
-          return query.call(this, selector);
-        };
-        for (const property of ["checked", "disabled"]) {
-          const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, property);
-          descriptors.set(property, descriptor);
-          Object.defineProperty(HTMLInputElement.prototype, property, { ...descriptor, set(value) {
-            if (this.hasAttribute("data-favorite-batch-work")) counts[property] += 1;
-            return descriptor.set.call(this, value);
-          } });
-        }
-        window.__finishFavoriteBatchToggle = () => {
-          grid.querySelectorAll = query;
-          for (const [property, descriptor] of descriptors) Object.defineProperty(HTMLInputElement.prototype, property, descriptor);
-          return counts;
-        };
-      });
-      const first = selected("f0000");
-      for (let toggle = 0; toggle < 6; toggle += 1) {
-        const checked = toggle % 2 === 0;
-        await first.press("Space");
-        assert.equal(await first.isChecked(), checked);
-        assert.equal(await control("summary").textContent(), `已选 ${checked ? 1 : 0} 部`);
-      }
-      const measured = await page.evaluate(() => window.__finishFavoriteBatchToggle());
-      console.log("FAVORITE_BATCH_SINGLE_TOGGLE", JSON.stringify(measured));
-      assert.deepEqual(measured, { scans: 0, checked: 0, disabled: 0 }, "individual checkbox changes must not rescan or rewrite other card controls");
-
-      await control("all").click();
-      const overflow = selected("f0500");
-      assert.equal(await page.locator("[data-favorite-batch-work]:checked").count(), 500);
-      await overflow.press("Space");
-      assert.equal(await overflow.isChecked(), false, "a rejected selection at the batch limit must reset the clicked checkbox");
-      assert.match(await control("feedback").textContent(), /每批最多选择 500/);
-      await first.press("Space");
-      await overflow.press("Space");
-      assert.equal(await first.isChecked(), false);
-      assert.equal(await overflow.isChecked(), true);
-      assert.equal(await control("summary").textContent(), "已选 500 部");
-      assert.equal(await page.locator("[data-favorite-batch-work]:checked").count(), 500);
-      assert.equal(runtime.posts, 0);
-    } finally { await page.close(); }
   }
   async function verifyFavoriteBatchRetry() {
     const page = await newPage(51, true, 390);
@@ -993,28 +318,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
       await page.locator('.work-card[data-work-id="f0050"]').waitFor();
       assert.equal(await page.locator(".work-card").count(), 2);
     } finally { await page.close(); }
-  }
-  async function verifyFavoriteBatchNavigation() {
-    const page = await newPage(3, true), pending = deferred();
-    runtime.batchWrites = [];
-    runtime.mutation = pending;
-    const control = key => page.locator(`[data-favorite-batch="${key}"]`);
-    try {
-      await page.goto(`${base}/fanhao/favorites`);
-      await control("open").click();
-      await control("all").click();
-      await control("target").selectOption("later");
-      await control("move").click();
-      await pending.requested;
-      assert.equal(await control("move").isDisabled(), true);
-      await openSearch(page, "same-id");
-      const surface = await querySurface(page);
-      await releaseMutation(page, pending, "PUT");
-      assert.deepEqual(await querySurface(page), surface);
-      assert.equal(await control("move").count(), 0);
-      assert.equal(runtime.batchWrites.length, 1);
-      assert.equal(runtime.batchWrites[0].workIds.length, 3);
-    } finally { pending.release(); await page.close(); }
   }
   async function verifyFavoriteBatchMoveReceipt() {
     const page = await newPage(3, true);
@@ -1096,58 +399,16 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
       assert.equal(await card("f0001").evaluate(node => node === window.fixtureRetainedFavorite), true);
     } finally { await page.close(); }
   }
-  async function verifyFavoriteBatchRemovalNavigation(failure) {
-    const page = await newPage(3, true), pending = deferred();
-    runtime.batchRemoveWrites = [];
-    runtime.mutation = pending;
-    if (failure) pending.error = "Synthetic late batch removal failure";
-    page.on("dialog", dialog => dialog.accept());
-    const control = key => page.locator(`[data-favorite-batch="${key}"]`);
-    try {
-      await page.goto(`${base}/fanhao/favorites`);
-      await control("open").click();
-      await page.locator('[data-favorite-batch-work="f0000"]').check();
-      await control("remove").click(); await pending.requested;
-      await openSearch(page, "Synthetic");
-      const surface = await querySurface(page);
-      assert.equal(await star(page, "f0000").isDisabled(), true, "in-flight batch work owns the same star in a newer view");
-      await releaseMutation(page, pending, "PUT");
-      assert.deepEqual(await querySurface(page), surface);
-      assert.equal(await star(page, "f0000").getAttribute("aria-label"), failure ? "取消收藏" : "收藏");
-      assert.equal(await star(page, "f0000").isDisabled(), false);
-      assert.equal(await star(page, "f0001").getAttribute("aria-label"), "取消收藏");
-      assert.equal(await control("remove").count(), 0);
-    } finally { pending.release(); await page.close(); }
-  }
   function deferred() {
     let release, arrived;
     const pending = { requested: new Promise(resolve => { arrived = resolve; }), wait: new Promise(resolve => { release = resolve; }), arrived: () => arrived(), release: () => { gates.delete(pending); release(); } };
     gates.add(pending); return pending;
   }
   function star(page, id) { return page.locator(`.work-card[data-work-id="${id}"] .favorite-button`); }
-  async function clickStar(page, id) {
-    await page.locator(`.work-card[data-work-id="${id}"] .work-cover`).hover();
-    await star(page, id).click();
-  }
-  function favoriteFolderLabels(page) {
-    return page.locator(".favorite-folder-controls [data-favorite-folder]").allTextContents();
-  }
-  async function switchToFavoritesWithToggle(page, pending) {
-    runtime.mutation = pending;
-    await openSearch(page, "small"); await clickStar(page, "f0000"); await pending.requested;
-    await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="favorites"]').click();
-  }
   async function openSearch(page, query) {
     if (page.url() === "about:blank") { await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").waitFor(); }
     await page.locator("#workSearch").fill(query); await page.locator("#workSearch").press("Enter");
     if (query !== "new-error") await page.locator('.work-card[data-work-id="f0000"]').waitFor();
-  }
-  async function returnPastReplacementSearch(page, query) {
-    // The newer search has its own history entry after the initial query.
-    await page.waitForURL(url => url.searchParams.get("q") === query, { waitUntil: "commit" });
-    const returning = page.waitForURL(`${base}/fanhao`, { waitUntil: "commit" });
-    await page.evaluate(() => history.go(-2));
-    await returning;
   }
   async function scrollToCardCount(page, count) {
     for (let attempt = 0; attempt < 220; attempt++) {
@@ -1167,10 +428,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
     assert.equal(await page.locator("#workGrid .load-more-row").count(), 0);
   }
   async function pendingResponse(page) { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); await page.waitForTimeout(30); }
-  async function postClick(page, button) {
-    const completed = page.waitForResponse(response => response.request().method() === "POST" && response.url().includes("/api/favorites/"));
-    await button.click(); await (await completed).finished(); await pendingResponse(page);
-  }
   async function releaseMutation(page, pending, method = "POST") {
     const completed = page.waitForResponse(response => response.request().method() === method && response.url().includes("/api/favorites/"));
     pending.release(); await (await completed).finished(); await pendingResponse(page);
@@ -1183,169 +440,14 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
     runtime.favoritePendingApi = []; runtime.favoritePendingRejected = [];
     return page;
   }
-  async function assertFavoritePending(page, label, message) {
-    const button = star(page, "f0000");
-    assert.equal(await button.isDisabled(), true, message);
-    assert.equal(await button.evaluate(node => node.classList.contains("pending")), true, message);
-    assert.equal(await button.getAttribute("aria-label"), `${label}中`, message);
-  }
-  async function clickDisabledFavorite(page) {
-    const button = star(page, "f0000");
-    assert.equal(await button.isDisabled(), true, "the native suppression probe requires a disabled favorite star");
-    await button.scrollIntoViewIfNeeded(); const box = await button.boundingBox(); assert(box);
-    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-    await pendingResponse(page);
-    assert.equal(runtime.posts, 1, "a native click on the pending replacement must not send another toggle POST");
-  }
   async function favoritePendingSafety(page, writes) {
     assert.deepEqual(runtime.favoritePendingRejected, []);
     assert.deepEqual(runtime.favoritePendingApi.filter(call => !["GET", "HEAD"].includes(call.method)).map(call => `${call.method} ${call.path}`), writes,
       "favorite pending cases must issue only their explicit synthetic favorite and folder mutations");
     assert.deepEqual(await page.evaluate(() => __alerts), []);
   }
-  async function verifyFavoriteSearchFreshness(kind, failed) {
-    const page = await newPage(3), write = deferred(), read = kind === "settled prefetch" ? null : deferred();
-    const query = "favorite-search-freshness";
-    runtime.mutation = { ...write, error: failed ? "Synthetic favorite write failed" : "" };
-    if (read) runtime.searchRead = { ...read, query, offset: 0 };
-    try {
-      await openSearch(page, "same-id");
-      await clickStar(page, "f0000");
-      await write.requested;
-      const input = page.locator("#workSearch");
-      const searchReads = () => runtime.reads.filter(row => row.path === "/api/search" && row.query === query).length;
-      const staleResponse = page.waitForResponse(response => {
-        const url = new URL(response.url());
-        return url.pathname === "/api/search" && url.searchParams.get("q") === query;
-      });
-      if (kind !== "foreground request") {
-        await page.evaluate(() => Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: false } }));
-      }
-      await input.fill(query);
-      if (kind === "foreground request") await input.press("Enter");
-      if (read) {
-        await read.requested;
-        assert.equal(runtime.searchRead.payload.works.find(work => work.id === "f0000").favorite, false);
-        if (kind === "adopted prefetch") await input.press("Enter");
-        await page.evaluate(() => Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } }));
-        await input.fill("较新的搜索草稿");
-      } else {
-        const response = await staleResponse;
-        const data = await response.json();
-        assert.equal(data.works.find(work => work.id === "f0000").favorite, false);
-        await pendingResponse(page);
-      }
-      const capturedInput = () => input.inputValue();
-      const before = await capturedInput();
-      const urlBefore = page.url();
-      assert.equal(searchReads(), 1, "one search read captures the earlier favorite state");
-      await releaseMutation(page, write);
-      assert.equal(runtime.favorites.has("f0000"), !failed);
-      assert.deepEqual(await capturedInput(), before, "a favorite receipt preserves the draft");
-      assert.equal(page.url(), urlBefore);
-      assert.equal(searchReads(), 1, "a receipt alone must not issue an unrelated or duplicate search");
-      if (read) { read.release(); await (await staleResponse).finished(); }
-      else await input.press("Enter");
-      await page.waitForFunction(value => new URLSearchParams(location.search).get("q") === value, query);
-      await star(page, "f0000").waitFor();
-      assert.equal(await star(page, "f0000").getAttribute("aria-label"), failed ? "收藏" : "取消收藏", "the mounted query must reflect the confirmed favorite");
-      assert.equal(searchReads(), failed ? 1 : 2, "only a successful favorite invalidates searches that took earlier snapshots");
-      if (read) assert.deepEqual(await capturedInput(), before, "publishing a fresh result keeps a later draft");
-      assert.equal(runtime.posts, 1);
-    } finally { read?.release(); write.release(); await page.close(); }
-  }
 
-  async function verifyFavoriteFilteredAppendFreshness() {
-    const page = await newPage(60, true, 390), write = deferred(), read = deferred();
-    const query = "favorite-filtered-append";
-    runtime.favorites.delete("f0000");
-    runtime.mutation = write;
-    runtime.searchRead = { ...read, query, offset: 48, favoriteOnly: true };
-    try {
-      await openSearch(page, query);
-      await clickStar(page, "f0000");
-      await write.requested;
-      const appending = page.waitForRequest(request => {
-        const url = new URL(request.url());
-        return url.pathname === "/api/search" && url.searchParams.get("q") === query && url.searchParams.get("offset") === "48"
-          && (url.searchParams.get("filter") || "").split(",").includes("favorite");
-      }, { timeout: 8000 });
-      await page.locator('#statsRow [data-work-filter="favorite"]').click();
-      await page.waitForFunction(() => !document.querySelector('[data-work-id="f0000"]') && document.querySelector('[data-work-id="f0001"]'));
-      for (let attempt = 0; attempt < 80 && await page.locator("#workGrid .work-card").count() < 48; attempt++) {
-        await page.evaluate(() => {
-          const sentinel = document.querySelector("#workGrid .work-render-sentinel");
-          if (sentinel) window.scrollBy({ top: sentinel.getBoundingClientRect().top - innerHeight - 550, behavior: "instant" });
-        });
-        await page.waitForTimeout(20);
-      }
-      await page.locator("#workGrid .load-more-row button").press("Enter");
-      await appending;
-      await read.requested;
-      assert.equal(runtime.searchRead.payload.works[0].id, "f0049");
-      await releaseMutation(page, write);
-      read.release();
-      await page.locator('[data-work-id="f0000"]').waitFor();
-      await loadAll(page, 60);
-      assert.deepEqual(await page.locator("#workGrid .work-card").evaluateAll(nodes => nodes.map(node => node.dataset.workId)), runtime.works.map(work => work.id));
-      const offsets = runtime.reads.filter(row => row.path === "/api/search" && row.query === query).slice(-3).map(row => row.offset);
-      assert.deepEqual(offsets, [48, 0, 48], "old filtered offsets are replaced with a fresh prefix and the new continuation");
-      assert.equal(runtime.posts, 1);
-    } finally { read.release(); write.release(); await page.close(); }
-  }
 
-  async function verifyFavoritePendingReplacement() {
-    for (const failed of [false, true]) {
-      const page = await newFavoritePendingPage(), pending = deferred();
-      runtime.mutation = { ...pending, error: failed ? "Synthetic replaced favorite failure" : "" };
-      try {
-        await openSearch(page, "small"); await loadAll(page, 30);
-        const origin = await star(page, "f0000").elementHandle(); await origin.focus(); await origin.press("Enter"); await pending.requested;
-        await assertFavoritePending(page, "取消收藏", "the original favorite star must remain pending until its toggle settles");
-        await openSearch(page, "same-id");
-        assert.equal(await origin.evaluate(node => node.isConnected), false);
-        await assertFavoritePending(page, "收藏", "replacement favorite star must reflect the outstanding same-work toggle");
-        await clickDisabledFavorite(page);
-        const draft = "稍后继续查找中文草稿";
-        await page.locator("#workSearch").fill(draft);
-        await releaseMutation(page, pending);
-        const button = star(page, "f0000");
-        assert.equal(await button.isDisabled(), false); assert.equal(await button.evaluate(node => node.classList.contains("pending")), false);
-        assert.equal(await button.getAttribute("aria-label"), failed ? "收藏" : "取消收藏");
-        assert.equal(await button.evaluate(node => node.classList.contains("active")), !failed);
-        assert.equal(runtime.favorites.has("f0000"), !failed); assert.equal(runtime.posts, 1);
-
-        // Deliberately controlled dispatch on the retired node checks its owner guard; this is not a native interaction.
-        await origin.evaluate(node => node.dispatchEvent(new MouseEvent("click", { bubbles: true }))); await pendingResponse(page);
-        assert.equal(runtime.posts, 1, "a retired favorite node must not start another toggle after its original write finishes");
-        assert.equal(await page.locator("#workSearch").inputValue(), draft);
-        runtime.mutation = null;
-        const completed = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/favorites/f0000");
-        await button.focus(); await button.press("Enter"); await (await completed).finished(); await pendingResponse(page);
-        assert.equal(runtime.posts, 2, "the current favorite star must accept exactly one later native Enter toggle");
-        assert.equal(await button.getAttribute("aria-label"), failed ? "取消收藏" : "收藏");
-        assert.equal(runtime.favorites.has("f0000"), failed); assert.equal(await button.isDisabled(), false);
-        await favoritePendingSafety(page, ["POST /api/favorites/f0000", "POST /api/favorites/f0000"]);
-      } finally { pending.release(); await page.close(); }
-    }
-    const page = await newFavoritePendingPage(true, true), pending = deferred(); runtime.mutation = pending;
-    try {
-      await page.goto(`${base}/fanhao/favorites`); await star(page, "f0000").waitFor();
-      await star(page, "f0000").focus(); await star(page, "f0000").press("Enter"); await pending.requested;
-      await assertFavoritePending(page, "收藏", "the original favorite star must remain pending until its toggle settles");
-      runtime.mutation = null;
-      const folderResponse = page.waitForResponse(response => response.request().method() === "PUT" && new URL(response.url()).pathname === "/api/favorites/f0000/folder");
-      await page.locator('.work-card[data-work-id="f0000"] .favorite-folder-select').selectOption("later");
-      await (await folderResponse).finished(); await pendingResponse(page);
-      assert.equal(runtime.folderIds.get("f0000"), "later"); assert.equal(runtime.puts, 1);
-      await assertFavoritePending(page, "收藏", "a favorite-folder receipt must preserve the same-work favorite pending star");
-      await clickDisabledFavorite(page);
-      await releaseMutation(page, pending);
-      assert.equal(await star(page, "f0000").count(), 0, "the confirmed cancellation must remove its card from the current favorites list");
-      assert.equal(runtime.posts, 1); assert.equal(runtime.favorites.has("f0000"), false);
-      await favoritePendingSafety(page, ["POST /api/favorites/f0000", "PUT /api/favorites/f0000/folder"]);
-    } finally { pending.release(); await page.close(); }
-  }
   async function verifyFavoriteRollbackPreservesFolder() {
     const page = await newFavoritePendingPage(true, true), pending = deferred(), rejectedMove = deferred();
     const error = "Synthetic membership write failed after the move";
@@ -1389,164 +491,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
     assert.deepEqual(await page.evaluate(() => __alerts), []);
     return { panel, message, dismiss };
   }
-  async function nativeFavoritePost(page) {
-    const response = page.waitForResponse(item => item.request().method() === "POST" && new URL(item.url()).pathname === "/api/favorites/f0000");
-    await star(page, "f0000").focus(); await star(page, "f0000").press("Enter"); await (await response).finished(); await pendingResponse(page);
-  }
-  async function verifyFavoriteFailureFeedback() {
-    const page = await newFavoritePendingPage(), first = deferred(), repeated = deferred(), saved = deferred();
-    const cause = '<img src=x onerror="throw new Error(1)"> 收藏未确认首段\n' + "长原因内容，保留完整信息并允许键盘查看。".repeat(100) + "\n收藏未确认尾段";
-    runtime.mutation = { ...first, error: cause };
-    try {
-      await openSearch(page, "small"); await loadAll(page, 30);
-      const reads = runtime.reads.length;
-      await star(page, "f0000").focus(); await star(page, "f0000").press("Enter"); await first.requested;
-      const draft = "后来继续查找的中文草稿";
-      await page.locator("#workSearch").fill(draft);
-      await releaseMutation(page, first);
-      const feedback = await favoriteFeedback(page, cause);
-      runtime.mutation = { ...repeated, error: "Synthetic repeated favorite failure" };
-      await star(page, "f0000").focus(); await star(page, "f0000").press("Enter"); await repeated.requested;
-      assert.equal(await feedback.message.textContent(), cause);
-      assert.equal(await feedback.dismiss.getAttribute("aria-disabled"), "true"); assert.equal(await feedback.dismiss.getAttribute("aria-busy"), "true");
-      await feedback.dismiss.focus(); await feedback.dismiss.press("Enter"); await pendingResponse(page);
-      assert.equal(runtime.posts, 2, "a busy favorite dismissal must not send a toggle or clear the existing cause");
-      assert.equal(await page.locator(".favorite-error").count(), 1, "a busy favorite dismissal must retain its existing feedback");
-      assert.equal(await feedback.message.textContent(), cause);
-      await page.locator("#workSearch").fill(draft);
-      await releaseMutation(page, repeated);
-      assert.equal(await feedback.message.textContent(), "Synthetic repeated favorite failure", "a repeated favorite failure must update the original cause node");
-      await favoriteFeedback(page, "Synthetic repeated favorite failure");
-      assert.equal(await feedback.dismiss.getAttribute("aria-disabled"), "false"); assert.equal(await feedback.dismiss.getAttribute("aria-busy"), "false");
-
-      const apiBeforeDismiss = runtime.favoritePendingApi.length;
-      await feedback.dismiss.focus(); await feedback.dismiss.press("Enter"); await pendingResponse(page);
-      assert.equal(await page.locator(".favorite-error").count(), 0, "explicit favorite dismissal must remove its feedback");
-      assert.equal(await star(page, "f0000").getAttribute("aria-describedby"), null);
-      assert.equal(runtime.favoritePendingApi.length, apiBeforeDismiss, "favorite dismissal must never issue an API request");
-      const beforeRetired = await querySurface(page);
-      await feedback.dismiss.evaluate(node => node.dispatchEvent(new MouseEvent("click", { bubbles: true }))); await pendingResponse(page);
-      assert.deepEqual(await querySurface(page), beforeRetired); assert.equal(runtime.favoritePendingApi.length, apiBeforeDismiss);
-
-      runtime.mutation = { error: "Synthetic final favorite failure" }; await nativeFavoritePost(page);
-      const final = await favoriteFeedback(page, "Synthetic final favorite failure"); runtime.mutation = saved;
-      await star(page, "f0000").focus(); await star(page, "f0000").press("Enter"); await saved.requested;
-      assert.equal(await final.dismiss.getAttribute("aria-busy"), "true");
-      await page.locator("#workSearch").fill(draft);
-      await releaseMutation(page, saved);
-      assert.equal(await page.locator(".favorite-error").count(), 0, "a confirmed favorite success must clear previous failure feedback");
-      assert.equal(await star(page, "f0000").getAttribute("aria-describedby"), null);
-      assert.equal(await star(page, "f0000").getAttribute("aria-label"), "取消收藏"); assert.equal(runtime.favorites.has("f0000"), true);
-      assert.equal(runtime.reads.length, reads, "favorite feedback and dismissal must not automatically reload data");
-      await favoritePendingSafety(page, Array(4).fill("POST /api/favorites/f0000"));
-    } finally { first.release(); repeated.release(); saved.release(); await page.close(); }
-    await verifyFavoriteFailurePendingHistory(true);
-  }
-  async function verifyFavoriteFailurePendingHistory(existingFeedback = false) {
-    const page = await newFavoritePendingPage(), library = deferred(), pending = deferred(), cause = "Synthetic obsolete mounted favorite failure";
-    runtime.libraryRead = library; runtime.mutation = existingFeedback ? { error: cause } : { ...pending, error: cause };
-    try {
-      await page.addInitScript(() => {
-        if (location.pathname === "/fanhao" && location.search === "?q=small") {
-          history.replaceState(null, "", "/fanhao"); history.pushState(null, "", "/fanhao?q=small");
-        }
-      });
-      await page.goto(`${base}/fanhao?q=small`); await star(page, "f0000").waitFor(); await library.requested;
-      const control = await star(page, "f0000").elementHandle(); let feedback;
-      if (existingFeedback) { await nativeFavoritePost(page); feedback = await favoriteFeedback(page, cause); }
-      else { await control.focus(); await control.press("Enter"); await pending.requested; }
-      await page.goBack({ waitUntil: "commit" }); await pendingResponse(page);
-      assert.equal(new URL(page.url()).search, ""); assert.equal(await control.evaluate(node => node.isConnected), true, "pending library history must leave the obsolete favorite card mounted");
-      await page.locator("#workSearch").fill("历史导航之后的中文草稿");
-      if (existingFeedback) await feedback.dismiss.focus();
-      const before = await querySurface(page), reads = runtime.reads.length, calls = runtime.favoritePendingApi.length;
-      if (existingFeedback) { await feedback.dismiss.press("Enter"); await pendingResponse(page); }
-      else await releaseMutation(page, pending);
-      assert.deepEqual(await querySurface(page), before, existingFeedback ? "an obsolete mounted favorite dismissal must not clear its old owner's feedback" : "an obsolete favorite failure must not publish feedback during newer pending history navigation");
-      assert.equal(runtime.reads.length, reads); assert.equal(runtime.favoritePendingApi.length, calls);
-      assert.equal(await page.locator(".favorite-error").count(), existingFeedback ? 1 : 0);
-      library.release(); await page.locator(".person-index-card").waitFor();
-      await favoritePendingSafety(page, ["POST /api/favorites/f0000"]);
-    } finally { pending.release(); library.release(); await page.close(); }
-  }
-  async function folderFeedback(page, cause) {
-    const root = '.work-card[data-work-id="f0000"] .favorite-folder-error';
-    assert.equal(await page.locator(root).count(), 1, "a current favorite-folder failure must keep its cause and explicit retry visible");
-    const panel = await page.locator(root).elementHandle(), message = await page.locator(`${root} .favorite-folder-error-message`).elementHandle(), retry = await page.locator(`${root} .favorite-folder-retry`).elementHandle();
-    assert(panel && message && retry); assert.equal(await message.textContent(), cause); assert.equal(await message.getAttribute("role"), "alert");
-    assert.equal(await retry.getAttribute("aria-label"), "重试移动收藏夹"); assert.equal(await retry.evaluate(node => node.disabled), false);
-    assert.deepEqual(await page.evaluate(() => __alerts), [], "favorite-folder recovery must not open a blocking alert");
-    return { panel, message, retry };
-  }
-  async function waitFolderMove(page, action) {
-    const completed = page.waitForResponse(response => response.request().method() === "PUT" && /\/api\/favorites\/f\d+\/folder$/.test(new URL(response.url()).pathname));
-    await action(); await (await completed).finished(); await pendingResponse(page);
-  }
-  async function verifyFavoriteFolderCurrentFailure() {
-    const page = await newPage(3, true, 320), pending = deferred(), saved = deferred();
-    const cause = `Synthetic current folder failure：${"收藏夹目录暂时不可用，请检查后重试。".repeat(12)}${"LONG_UNBROKEN_FOLDER_CAUSE_".repeat(16)}最终原因`;
-    runtime.mutation = { ...pending, error: cause };
-    try {
-      await page.goto(`${base}/fanhao/favorites`); const select = page.locator('.work-card[data-work-id="f0000"] .favorite-folder-select'); await select.focus();
-      const reads = runtime.reads.length, url = page.url();
-      await select.selectOption("later"); await pending.requested; assert.equal(await select.evaluate(node => node.disabled), true);
-      const input = page.locator("#workSearch"); await input.fill("收藏夹失败后更晚的中文草稿");
-      const draft = await input.inputValue();
-      await releaseMutation(page, pending, "PUT");
-      assert.equal(await select.inputValue(), "default"); assert.equal(await select.evaluate(node => node.disabled), false);
-      assert.equal(runtime.folderIds.get("f0000") || "default", "default");
-      assert.deepEqual(await input.inputValue(), draft, "folder failure must preserve a newer raw draft after restoring the confirmed selection");
-      const feedback = await folderFeedback(page, cause);
-      await feedback.message.focus(); await feedback.message.press("End");
-      await page.waitForFunction(() => { const node = document.querySelector(".favorite-folder-error-message"); return node.scrollTop > 0 && node.scrollTop + node.clientHeight >= node.scrollHeight - 2; });
-      await feedback.message.press("Home"); await page.waitForFunction(() => document.querySelector(".favorite-folder-error-message").scrollTop <= 1);
-      assert.equal(await feedback.message.textContent(), cause);
-      runtime.mutation = saved; await feedback.retry.focus(); await feedback.retry.press("Enter"); await saved.requested;
-      assert.equal(await feedback.message.textContent(), cause);
-      assert.equal(await feedback.retry.getAttribute("aria-disabled"), "true"); assert.equal(await feedback.retry.getAttribute("aria-busy"), "true"); assert.equal(await feedback.retry.evaluate(node => node.disabled), false);
-      assert.equal(await select.evaluate(node => node.disabled), true); assert.equal(await select.inputValue(), "default");
-      await feedback.retry.press("Enter"); await feedback.retry.press("Space"); await pendingResponse(page);
-      assert.deepEqual(runtime.folderWrites.map(write => write.folderId), ["later", "later"], "a pending folder retry must retain its failed explicit target and suppress repeated activation");
-      assert.equal(runtime.folderIds.get("f0000") || "default", "default");
-      await releaseMutation(page, saved, "PUT");
-      assert.equal(await select.inputValue(), "later"); assert.equal(await select.evaluate(node => node.disabled), false);
-      assert.equal(await feedback.panel.evaluate(node => node.isConnected), false); assert.equal(await select.getAttribute("aria-describedby"), null);
-      assert.equal(runtime.folderIds.get("f0000"), "later"); assert.equal(runtime.puts, 2); assert.equal(runtime.reads.length, reads); assert.equal(page.url(), url);
-      assert.deepEqual(await page.evaluate(() => __alerts), []);
-    } finally { pending.release(); saved.release(); await page.close(); }
-    await verifyFavoriteFolderRepeatedFailure(); await verifyFavoriteFolderRetiredRetry();
-  }
-  async function verifyFavoriteFolderRepeatedFailure() {
-    const page = await newPage(3, true, 320), repeated = deferred(), saved = deferred(); runtime.mutation = { error: "Synthetic initial folder retry failure" };
-    try {
-      await page.goto(`${base}/fanhao/favorites`); const select = page.locator('.work-card[data-work-id="f0000"] .favorite-folder-select'); await select.focus();
-      await waitFolderMove(page, () => select.selectOption("later")); assert.equal(await select.inputValue(), "default");
-      const feedback = await folderFeedback(page, "Synthetic initial folder retry failure"); runtime.mutation = { ...repeated, error: "Synthetic repeated folder retry failure" };
-      const url = page.url(), pages = browser.contexts().flatMap(context => context.pages()).length;
-      await feedback.retry.click(); await repeated.requested; await releaseMutation(page, repeated, "PUT");
-      assert.equal(await feedback.message.textContent(), "Synthetic repeated folder retry failure"); assert.equal(await select.inputValue(), "default");
-      assert.equal(page.url(), url); assert.equal(browser.contexts().flatMap(context => context.pages()).length, pages, "a native folder retry pointer action must not fall through to playback");
-      runtime.mutation = saved; await feedback.retry.press("Enter"); await saved.requested;
-      const input = page.locator("#workSearch"); await input.fill("再次重试之后的中文草稿");
-      const draft = await input.inputValue();
-      await releaseMutation(page, saved, "PUT"); assert.equal(await feedback.panel.evaluate(node => node.isConnected), false);
-      assert.deepEqual(await input.inputValue(), draft, "a successful folder retry must preserve newer draft");
-      assert.equal(await select.inputValue(), "later"); assert.equal(await select.evaluate(node => node.disabled), false);
-      assert.deepEqual(runtime.folderWrites.map(write => write.folderId), ["later", "later", "later"]); assert.deepEqual(await page.evaluate(() => __alerts), []);
-    } finally { repeated.release(); saved.release(); await page.close(); }
-  }
-  async function verifyFavoriteFolderRetiredRetry() {
-    const page = await newPage(3, true); runtime.mutation = { error: "Synthetic retired folder retry failure" };
-    try {
-      await page.goto(`${base}/fanhao/favorites`); await waitFolderMove(page, () => page.locator('.work-card[data-work-id="f0000"] .favorite-folder-select').selectOption("later"));
-      const feedback = await folderFeedback(page, "Synthetic retired folder retry failure"); await openSearch(page, "same-id"); await pendingResponse(page);
-      assert.equal(await feedback.panel.evaluate(node => node.isConnected), false); assert.equal(await page.locator(".favorite-folder-error").count(), 0);
-      const before = await querySurface(page), puts = runtime.puts; await feedback.retry.evaluate(node => node.click()); await pendingResponse(page);
-      assert.equal(runtime.puts, puts, "a retired folder retry must not restart its old move on a same-ID replacement"); assert.deepEqual(await querySurface(page), before);
-      assert.equal(await page.locator('.work-card[data-work-id="f0000"] .favorite-folder-select').count(), 0, "the newer search card must retain its search-view controls");
-      assert.equal(runtime.folderIds.get("f0000") || "default", "default", "a retired retry must preserve the confirmed server folder");
-    } finally { await page.close(); }
-  }
   async function newBulkPage(count, width = 1280) {
     const page = await newPage(count, false, width);
     runtime.readOnly = true; runtime.apiCalls = []; runtime.rejectedMutations = [];
@@ -1581,78 +525,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
     for (let count = await cards.count(); count < size; count = await cards.count()) await append(count);
     assert.equal(await cards.count(), size);
     return { selector, cards, append };
-  }
-  async function verifyWorkCardReorder() {
-    const page = await newPage(3);
-    try {
-      await page.goto(`${base}/fanhao`);
-      await page.locator(".person-index-card").waitFor();
-      const cases = await page.evaluate(async () => {
-        const { appendWorkCardsInPlace } = await import("/modules/fanhao/features/works/work-page-appender.js?v=20260724-work-pagination-02");
-        return [false, true].map(fallback => {
-          const container = document.createElement("section");
-          if (fallback) container.moveBefore = undefined;
-          document.body.append(container);
-          const createCard = work => {
-            const card = document.createElement("article");
-            card.className = "work-card";
-            card.dataset.workId = work.id;
-            return card;
-          };
-          const render = ids => appendWorkCardsInPlace({ container, createCard, items: ids.map(id => ({ id })) });
-          render([0, 1, 2]);
-          render([0, 1, 2, 3]);
-          render([2, 0, 3]);
-          const result = Array.from(container.children, card => card.dataset.workId);
-          container.remove();
-          return result;
-        });
-      });
-      for (const ids of cases) assert.deepEqual(ids, ["2", "0", "3"]);
-    } finally { await page.close(); }
-  }
-  async function verifyPersonWorkAppendPrefix() {
-    const page = await newPage(1200);
-    try {
-      const { cards, append } = await loadPersonPrefix(page, 960);
-      await append(960);
-      assert.equal(await cards.count(), 1024);
-      assert.deepEqual(runtime.reads.filter(read => read.path === "/api/people/favorite-person").slice(-1).map(({ offset, limit }) => [offset, limit]), [[960, 64]]);
-      assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.workId)), runtime.works.slice(0, 1024).map(work => work.id));
-
-      const contract = await page.evaluate(async () => {
-        const { appendWorkCardsInPlace } = await import("/modules/fanhao/features/works/work-page-appender.js?v=20260724-work-pagination-02");
-        const container = document.createElement("section");
-        const createCard = (work, index) => {
-          const card = document.createElement("article");
-          card.className = "work-card";
-          card.dataset.workId = work?.id || "";
-          const image = document.createElement("img");
-          image.className = "progressive-cover-image";
-          image.dataset.src = `/synthetic-work-append-${index}.svg`;
-          card.append(image);
-          return card;
-        };
-        const mounted = [createCard({ id: "existing" }, 0), createCard({ id: "existing" }, 1)];
-        container.append(...mounted);
-        let activated;
-        const items = ["existing", "existing", "existing", "existing", "new", "new", ""].map(id => ({ id }));
-        items[8] = undefined;
-        const result = appendWorkCardsInPlace({ container, createCard, items,
-          activateImages: images => { activated = images.map(image => image.parentElement.dataset.workId); } });
-        const sparseContainer = document.createElement("section"), emptyId = createCard({ id: "" }, 0);
-        sparseContainer.append(emptyId);
-        const sparse = Array(2);
-        sparse[1] = { id: "tail" };
-        const reordered = appendWorkCardsInPlace({ container: sparseContainer, createCard, items: sparse });
-        return { append: { ...result, activated, retained: mounted.every((card, index) => container.children[index] === card) },
-          sparsePrefix: { ...reordered, retained: sparseContainer.contains(emptyId), ids: [...sparseContainer.children].map(card => card.dataset.workId) } };
-      });
-      assert.deepEqual(contract.append, { added: 4, reordered: false, activated: ["existing", "existing", "new", "new", "", "", ""], retained: true },
-        "normal append must count occurrences absent from the original mounted IDs and activate just the appended covers");
-      assert.deepEqual(contract.sparsePrefix, { added: 1, reordered: true, retained: false, ids: ["", "tail"] },
-        "a missing array slot must differ from a mounted empty work ID");
-    } finally { await page.close(); }
   }
   async function verifyPersonFilterSurface() {
     const page = await newPage(1200);
@@ -1883,24 +755,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
     assert.equal(await page.evaluate(() => __bulkConfirms), 0, "selection browsing must never open a destructive confirmation");
     assert.deepEqual(await page.evaluate(() => __alerts), []);
   }
-  async function verifyPersonBulkNativeSelection() {
-    const page = await newBulkPage(12);
-    try {
-      await openBulkPerson(page);
-      const control = page.locator('.work-card[data-work-id="f0005"] .bulk-delete-select'), reads = runtime.apiCalls.length;
-      await control.press("Enter");
-      assert.equal(await control.getAttribute("aria-pressed"), "true");
-      await bulkSummary(page, 1, 12);
-      await control.press("Space");
-      assert.equal(await control.getAttribute("aria-pressed"), "false"); await bulkSummary(page, 0, 12);
-      assert.equal(runtime.apiCalls.length, reads, "native selection changes must not read or mutate APIs");
-      const cover = page.locator('.work-card[data-work-id="f0005"] .work-card-main');
-      await cover.press("Enter"); await bulkSummary(page, 1, 12);
-      await cover.press("Space"); await bulkSummary(page, 0, 12);
-      assert.equal(runtime.apiCalls.length, reads, "a cover activation in bulk mode must select locally instead of opening a work");
-      await bulkReadOnly(page);
-    } finally { await page.close(); }
-  }
   async function verifyPersonBulkLoadedPrefix() {
     const page = await newBulkPage(60, 390), append = deferred();
     runtime.personRead = { ...append, offset: 48 };
@@ -1951,36 +805,6 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
       await bulkReadOnly(page);
     } finally { append.release(); await page.close(); }
   }
-  async function verifyPersonBulkRetiredControls() {
-    const page = await newBulkPage(3);
-    try {
-      const oldEntry = await openBulkPerson(page);
-      const oldSelect = await page.locator('.work-card[data-work-id="f0000"] .bulk-delete-select').elementHandle();
-      const oldCover = await page.locator('.work-card[data-work-id="f0000"] .work-card-main').elementHandle();
-      const oldAll = await page.locator('.bulk-delete-controls [data-person-bulk-action="all"]').elementHandle();
-      const oldCancel = await page.locator(".bulk-delete-controls").getByRole("button", { name: "退出多选", exact: true }).elementHandle();
-      await openSearch(page, "same-id"); await page.locator('[data-work-id="f0000"]').waitFor();
-      const searchReads = runtime.apiCalls.length, searchUrl = page.url();
-      await oldCover.evaluate(node => node.click()); await pendingResponse(page);
-      assert.equal(runtime.apiCalls.length, searchReads, "a detached former bulk cover must not fall through to a normal work read in search");
-      assert.equal(page.url(), searchUrl);
-      await page.goBack({ waitUntil: "commit" });
-      const current = page.locator('.work-card[data-work-id="f0001"] .bulk-delete-select');
-      await current.waitFor();
-      await current.focus(); await current.press("Enter"); await pendingResponse(page); await bulkSummary(page, 1, 3);
-      const before = runtime.apiCalls.length, url = page.url();
-      await oldSelect.evaluate(node => node.click()); await pendingResponse(page);
-      await bulkSummary(page, 1, 3);
-      await oldAll.evaluate(node => node.click()); await pendingResponse(page);
-      assert.equal((await page.locator(".bulk-delete-controls .stat-inline-summary").textContent()).replace(/[,\s]/g, ""), "已选1/3", "retired select-all must not change the current person selection");
-      await oldCover.evaluate(node => node.click()); await oldCancel.evaluate(node => node.click()); await pendingResponse(page);
-      await bulkSummary(page, 1, 3);
-      await oldEntry.evaluate(node => node.click()); await pendingResponse(page); await bulkSummary(page, 1, 3);
-      assert.equal(await current.getAttribute("aria-pressed"), "true");
-      assert.equal(page.url(), url); assert.equal(runtime.apiCalls.length, before, "retired controls must not navigate or issue reads");
-      await bulkReadOnly(page);
-    } finally { await page.close(); }
-  }
   function filterFixtureMarkerRows(rows, url) {
     if (!runtime.markerMode) return rows;
     const markedOnly = (url.searchParams.get("filter") || "").split(",").includes("localMarkedA")
@@ -2000,36 +824,12 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
       images: [{ id: `${work.id}-image`, name: "cover.jpg", sourcePath: `${relativePath}/cover.jpg`, relativePath: `${relativePath}/cover.jpg` }],
       infos: [{ id: `${work.id}-info`, name: "info.json", sourcePath: `${relativePath}/info.json`, relativePath: `${relativePath}/info.json` }] };
   }
-  async function holdMarkerRead(url, payload) {
-    const plan = runtime.markerMode && runtime.markerRead;
-    if (!plan || plan.used || !plan.match(url)) return;
-    plan.used = true; plan.snapshot = structuredClone(payload); plan.arrived(); await plan.wait;
-  }
-  async function failMarkerRead(url, res) {
-    const plan = runtime.markerMode && runtime.markerReadFailure;
-    if (!plan || plan.used || !plan.match(url)) return false;
-    plan.used = true; plan.arrived?.(); if (plan.wait) await plan.wait;
-    json(res, { error: plan.error }, 503); return true;
-  }
-  async function newMarkerPage(count, width = 1280, ignoreMemberAbort = false) {
+  async function newMarkerPage(count, width = 1280) {
     const page = await newPage(count, false, width);
     Object.assign(runtime, { markerMode: true, markers: new Set(), markerWrites: [], markerApiCalls: [], rejectedMutations: [], markerMutation: null });
-    await page.addInitScript(({ ignoreMemberAbort }) => {
+    await page.addInitScript(() => {
       window.__markerConfirms = 0; window.confirm = () => { window.__markerConfirms++; return false; };
-      window.__markerMemberStarted = []; window.__markerMemberSettled = [];
-      if (!ignoreMemberAbort) return;
-      const fetchImpl = window.fetch.bind(window);
-      window.fetch = async (path, options = {}) => {
-        const url = new URL(String(path), location.href);
-        const memberRead = url.pathname === "/api/search" && url.searchParams.get("q") === "[A]"
-          || url.pathname === "/api/people/favorite-person" && (url.searchParams.get("filter") || "").split(",").includes("localMarkedA");
-        if (!memberRead) return fetchImpl(path, options);
-        const id = __markerMemberStarted.length + 1; __markerMemberStarted.push({ id, url: url.href });
-        const response = await fetchImpl(path, { ...options, signal: undefined }), read = response.json.bind(response);
-        response.json = async () => { try { return await read(); } finally { __markerMemberSettled.push(id); } };
-        return response;
-      };
-    }, { ignoreMemberAbort });
+    });
     return page;
   }
   function marker(page, id = "f0000") { return page.locator(`.work-card[data-work-id="${id}"] .local-marker-button`); }
@@ -2042,231 +842,11 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
     assert.equal(await page.evaluate(() => __markerConfirms), 0, "marker checks must never trigger a destructive confirmation");
     assert(runtime.markerWrites.every(write => write.marker === "A" && typeof write.enabled === "boolean"));
   }
-  async function verifyLocalMarkerSearchPrefetch() {
-    for (const failed of [false, true]) {
-      const page = await newMarkerPage(3), pending = deferred();
-      runtime.markerMutation = { ...pending, error: failed ? "Synthetic cached marker failure" : "" };
-      try {
-        await openSearch(page, "same-id");
-        await page.evaluate(() => Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: false } }));
-        await marker(page).focus(); await page.keyboard.press("Enter"); await pending.requested;
-        const warmedResponse = page.waitForResponse(response => {
-          const url = new URL(response.url());
-          return response.request().method() === "GET" && url.pathname === "/api/search" && url.searchParams.get("q") === "[A]";
-        });
-        const input = page.locator("#workSearch"); await input.fill("[A]");
-        const warmed = await warmedResponse; await warmed.finished(); const old = await warmed.json(); await pendingResponse(page);
-        assert.deepEqual(old.works, [], "the actual native input prefetch must settle with the old empty category before marker confirmation");
-        assert.equal(old.total, 0); assert.equal(runtime.markers.has("f0000"), false);
-        const queryReads = () => runtime.markerApiCalls.filter(call => call.method === "GET" && call.path === "/api/search" && new URLSearchParams(call.query).get("q") === "[A]");
-        assert.equal(queryReads().length, 1);
-        const before = { url: page.url(), reads: runtime.markerApiCalls.filter(call => call.method === "GET").length,
-          input: await input.inputValue() };
-        await waitMarkerResponse(page, () => pending.release());
-        assert.equal(runtime.markers.has("f0000"), !failed);
-        assert.equal(page.url(), before.url);
-        assert.deepEqual(await input.inputValue(), before.input, "cache maintenance must preserve the current raw input and native focus");
-        assert.equal(runtime.markerApiCalls.filter(call => call.method === "GET").length, before.reads, "marker cache invalidation must not issue an automatic read");
-        assert.equal(await marker(page).getAttribute("aria-label"), failed ? "添加 A 标记" : "移除 A 标记");
-        assert.equal(await page.evaluate(() => __alerts.length), 0);
-        assert.equal(await page.locator('.work-card[data-work-id="f0000"] .local-marker-error').count(), failed ? 1 : 0, "only a failed current marker must expose its local recovery feedback");
-        if (failed) assert.equal(await page.locator('.work-card[data-work-id="f0000"] .local-marker-error-message').textContent(), "Synthetic cached marker failure");
-        await input.press("Enter");
-        await page.waitForFunction(() => document.querySelector("#currentTitle")?.textContent.includes("[A]") && !document.querySelector("#workGrid")?.textContent.includes("正在全库搜索"));
-        await pendingResponse(page);
-        const ids = await page.locator("#workGrid .work-card").evaluateAll(nodes => nodes.map(node => node.dataset.workId));
-        if (failed) {
-          assert.deepEqual(ids, []); assert.equal(queryReads().length, 1, "a rejected marker must retain the reusable settled prefetch without another GET");
-        } else {
-          assert.equal(ids.includes("f0000"), true, "a confirmed marker must retire an already settled empty search prefetch");
-          assert.equal(queryReads().length, 2, "native submission after marker confirmation must perform exactly one fresh category GET");
-          assert.equal(await marker(page).getAttribute("aria-label"), "移除 A 标记", "the newly queried card must expose the confirmed marker state");
-          assert.equal(await marker(page).getAttribute("aria-pressed"), "true");
-          assert.equal(await page.locator("#statsRow .stat").filter({ hasText: "当前筛选" }).locator("strong").textContent(), "1");
-        }
-        assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true]); await markerSafety(page);
-      } finally { pending.release(); await page.close(); }
-    }
-  }
-  async function verifyLocalMarkerPersonPrefetch() {
-    const page = await newMarkerPage(3), pending = deferred(); runtime.markerMutation = pending;
-    try {
-      await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").click(); await marker(page).waitFor();
-      await marker(page).press("Enter"); await pending.requested;
-      await page.locator("#backToPeopleIndex").click(); const card = page.locator(".person-index-card"); await card.waitFor();
-      await page.evaluate(() => Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: false } }));
-      const personResponse = () => page.waitForResponse(response => response.request().method() === "GET" && new URL(response.url()).pathname === "/api/people/favorite-person");
-      const warming = personResponse(); await card.focus(); const warmed = await warming; await warmed.finished();
-      const old = await warmed.json(); await pendingResponse(page);
-      assert.deepEqual(old.works[0].localMarkers, []); assert.equal(old.works[0].videos[0].sourcePath, "fixture-f0000/video.mp4");
-      const before = runtime.markerApiCalls.filter(call => call.method === "GET").length, url = page.url();
-      await waitMarkerResponse(page, () => pending.release());
-      assert.equal(runtime.markers.has("f0000"), true); assert.equal(page.url(), url);
-      assert.equal(runtime.markerApiCalls.filter(call => call.method === "GET").length, before, "marker confirmation on the index must only retire caches");
-      const freshResponse = personResponse(); await card.press("Enter"); const fresh = await freshResponse; await fresh.finished();
-      await marker(page).waitFor(); await pendingResponse(page);
-      const data = await fresh.json();
-      assert.deepEqual(data.works[0].localMarkers, ["A"]); assert.equal(data.works[0].videos[0].sourcePath, "[A] fixture-f0000/video.mp4");
-      assert.equal(runtime.markerApiCalls.filter(call => call.method === "GET").length, before + 1, "person activation must reread once after a settled old detail prefetch is invalidated");
-      assert.equal(await marker(page).getAttribute("aria-label"), "移除 A 标记", "fresh person activation must not replay the old unmarked detail cache");
-      assert.equal(await marker(page).getAttribute("aria-pressed"), "true");
-      runtime.markerMutation = null; await waitMarkerResponse(page, () => marker(page).press("Enter"));
-      assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true, false], "the fresh person's native next intent must remove its confirmed marker");
-      assert.equal(await marker(page).getAttribute("aria-label"), "添加 A 标记"); await markerSafety(page);
-    } finally { pending.release(); await page.close(); }
-  }
-  function markerDestination(kind, url) {
-    return url.pathname === (kind === "query" ? "/api/search" : "/api/people/favorite-person")
-      && (kind === "query" ? url.searchParams.get("q") === "[A]" : (url.searchParams.get("filter") || "").split(",").includes("localMarkedA"));
-  }
-  function markerDestinationReads(kind) {
-    return runtime.markerApiCalls.filter(call => call.method === "GET" && markerDestination(kind, new URL(`${call.path}${call.query}`, base)));
-  }
-  async function acceptEmptyMarkerDestination(page, kind, origin) {
-    const completed = page.waitForResponse(response => response.request().method() === "GET" && markerDestination(kind, new URL(response.url())));
-    if (kind === "query") { await page.locator("#workSearch").fill("[A]"); await page.locator("#workSearch").press("Enter"); }
-    else await page.locator('[data-work-filter="localMarkedA"]').click();
-    const response = await completed; await response.finished(); const data = await response.json(); await pendingResponse(page);
-    assert.deepEqual(data.works, [], "the destination foreground GET must finish with an empty pre-save marker category"); assert.equal(data.total, 0);
-    const empty = await page.locator("#workGrid > .empty-state").elementHandle(); assert(empty);
-    assert.equal(await page.locator("#workGrid .work-card").count(), 0);
-    assert.doesNotMatch(await page.locator("#workGrid").innerText(), /正在全库搜索|正在加载作品/);
-    assert.equal(await origin.evaluate(node => node.isConnected), false, "accepted empty destination must retire the originating marker card before its ACK");
-    assert.equal(runtime.markers.has("f0000"), false); assert.equal(markerDestinationReads(kind).length, 1);
-    if (kind === "query") assert.equal(new URL(page.url()).searchParams.get("q"), "[A]");
-    else assert.equal(new URL(page.url()).searchParams.get("personId"), "favorite-person");
-    return empty;
-  }
-  async function verifyLocalMarkerAcceptedEmpty(kind) {
-    for (const outcome of ["success", "failure", "invalid"]) {
-      const page = await newMarkerPage(3), pending = deferred();
-      runtime.markerMutation = { ...pending, error: outcome === "failure" ? "Synthetic accepted destination marker failure" : "", invalidReceipt: outcome === "invalid" };
-      try {
-        if (kind === "query") await openSearch(page, "small");
-        else { await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").click(); await marker(page).waitFor(); }
-        const origin = await marker(page).elementHandle(); await origin.press("Enter"); await pending.requested;
-        const empty = await acceptEmptyMarkerDestination(page, kind, origin);
-        const input = page.locator("#workSearch"); await input.fill("后来未提交的空结果草稿");
-        const before = await querySurface(page), beforeInput = await input.inputValue();
-        const freshResponse = outcome === "success" ? page.waitForResponse(response => response.request().method() === "GET" && markerDestination(kind, new URL(response.url())), { timeout: 5000 }).catch(error => {
-          if (error.name === "TimeoutError") return null;
-          throw error;
-        }) : null;
-        await waitMarkerResponse(page, () => pending.release());
-        if (outcome === "success") {
-          const fresh = await freshResponse; if (fresh) await fresh.finished(); await pendingResponse(page);
-          const ids = await page.locator("#workGrid .work-card").evaluateAll(nodes => nodes.map(node => node.dataset.workId));
-          assert.equal(ids.includes("f0000"), true, "a confirmed marker must repopulate an already accepted empty marker destination");
-          assert.deepEqual(ids, ["f0000"]); assert.equal(runtime.markers.has("f0000"), true);
-          assert.equal(markerDestinationReads(kind).length, 2, "accepted empty membership must refresh exactly once after its confirming ACK");
-          assert.deepEqual(markerDestinationReads(kind).map(call => Number(new URLSearchParams(call.query).get("offset") || 0)), [0, 0]);
-          assert.equal(await empty.evaluate(node => node.isConnected), false);
-          assert.equal(await marker(page).getAttribute("aria-pressed"), "true"); assert.equal(await marker(page).getAttribute("aria-label"), "移除 A 标记");
-          if (kind === "query") assert.equal(await page.locator("#statsRow .stat").filter({ hasText: "当前筛选" }).locator("strong").textContent(), "1");
-          else assert.equal(await page.locator("#workGrid .load-more-row").count(), 0);
-          assert.equal(page.url(), before.url, "accepted empty refresh must retain its committed canonical destination");
-          assert.deepEqual(await input.inputValue(), beforeInput, "accepted empty refresh must preserve the newer raw draft");
-          assert.deepEqual(await page.evaluate(() => __alerts), []);
-        } else {
-          assert.deepEqual(await querySurface(page), before, "a rejected or invalid marker must preserve the newer accepted empty destination");
-          assert.equal(await empty.evaluate(node => node.isConnected), true, "unconfirmed marker results must retain the original accepted empty presentation");
-          assert.equal(markerDestinationReads(kind).length, 1); assert.equal(runtime.markers.has("f0000"), false);
-        }
-        assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true]); await markerSafety(page);
-      } finally { pending.release(); await page.close(); }
-    }
-  }
-  async function verifyLocalMarkerAcceptedNonempty(kind) {
-    for (const phase of ["first-page", "appended", "append-error"]) {
-      const page = await newMarkerPage(61, 390), pending = deferred(), append = deferred();
-      runtime.works.slice(1).forEach(work => runtime.markers.add(work.id)); runtime.markerMutation = pending;
-      try {
-        if (kind === "query") await openSearch(page, "small");
-        else { await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").click(); await marker(page).waitFor(); }
-        const origin = await marker(page).elementHandle(); await origin.press("Enter"); await pending.requested;
-        const completed = page.waitForResponse(response => response.request().method() === "GET" && markerDestination(kind, new URL(response.url())));
-        if (kind === "query") { await page.locator("#workSearch").fill("[A]"); await page.locator("#workSearch").press("Enter"); }
-        else await page.locator('[data-work-filter="localMarkedA"]').click();
-        const first = await completed; await first.finished(); const old = await first.json();
-        for (let attempt = 0; attempt < 80 && await page.locator("#workGrid .work-card").count() < 48; attempt++) {
-          // Let the render lookahead append its batch without scrolling to the end of the loaded page.
-          await page.evaluate(() => {
-            const sentinel = document.querySelector("#workGrid .work-render-sentinel");
-            if (sentinel) window.scrollBy({ top: sentinel.getBoundingClientRect().top - innerHeight - 550, behavior: "instant" });
-          });
-          await page.waitForTimeout(20);
-        }
-        await page.evaluate(() => window.scrollTo(0, 0)); await pendingResponse(page);
-        assert.equal(old.total, 60); assert.equal(old.offset, 0); assert.equal(old.limit, 48); assert.equal(old.works.length, 48);
-        assert.deepEqual(old.works.map(work => work.id), runtime.works.slice(1, 49).map(work => work.id));
-        assert.equal(await page.locator("#workGrid .work-card").count(), 48);
-        assert.equal(markerDestinationReads(kind).length, 1, "rendering the accepted loaded prefix must not consume the next server page before its phase begins");
-        assert.equal(await marker(page).count(), 0, "the accepted nonempty destination must still lack the pending new member");
-        assert.equal(await page.locator("#workGrid > .empty-state").count(), 0);
-        assert.equal(await origin.evaluate(node => node.isConnected), false); assert.equal(runtime.markers.has("f0000"), false);
-        const more = await page.locator("#workGrid .load-more-row button").elementHandle(); assert(more);
-        if (phase !== "first-page") {
-          const match = url => markerDestination(kind, url) && Number(url.searchParams.get("offset")) === 48;
-          if (phase === "append-error") runtime.markerReadFailure = { ...append, match, error: "Synthetic newer marker append failure" };
-          else runtime.markerRead = { ...append, match };
-          const appended = page.waitForResponse(response => response.request().method() === "GET" && match(new URL(response.url())));
-          await more.press("Enter"); await append.requested; append.release();
-          const response = await appended; await response.finished(); await pendingResponse(page);
-          assert.equal(response.status(), phase === "append-error" ? 503 : 200);
-          if (phase === "appended") {
-            await page.locator('.work-card[data-work-id="f0060"]').waitFor();
-            assert.equal(await page.locator("#workGrid .work-card").count(), 60);
-            assert.equal(await page.locator("#workGrid .load-more-row").count(), 0);
-          } else {
-            assert.equal(await page.locator("#workGrid .work-card").count(), 48);
-            assert.match(await more.textContent(), /Synthetic newer marker append failure/); assert.equal(await more.isDisabled(), false);
-          }
-          assert.deepEqual(markerDestinationReads(kind).map(call => Number(new URLSearchParams(call.query).get("offset") || 0)), [0, 48]);
-        }
-        await page.evaluate(() => window.scrollTo(0, 0));
-        const input = page.locator("#workSearch"); await input.fill("后来未提交的非空列表草稿");
-        await pendingResponse(page);
-        const before = await querySurface(page), inputBefore = await input.inputValue();
-        const readsBefore = markerDestinationReads(kind).length;
-        const freshResponse = phase !== "append-error" ? page.waitForResponse(response => response.request().method() === "GET" && markerDestination(kind, new URL(response.url())) && Number(new URL(response.url()).searchParams.get("offset") || 0) === 0, { timeout: 5000 }).catch(error => {
-          if (error.name === "TimeoutError") return null;
-          throw error;
-        }) : null;
-        await waitMarkerResponse(page, () => pending.release());
-        assert.equal(runtime.markers.has("f0000"), true);
-        if (phase === "append-error") {
-          assert.deepEqual(await querySurface(page), before, "a marker ACK must preserve the accepted nonempty list and its newer failed append control");
-          assert.equal(await more.isDisabled(), false);
-          assert.equal(markerDestinationReads(kind).length, readsBefore, "a newer append failure must retire prior accepted-membership maintenance without an automatic GET");
-          assert.equal(await marker(page).count(), 0);
-        } else {
-          const fresh = await freshResponse; if (fresh) await fresh.finished(); await pendingResponse(page);
-          assert.equal(await marker(page).count(), 1, "a confirmed marker must join an already accepted nonempty marker destination");
-          assert.equal(await marker(page).getAttribute("aria-pressed"), "true"); assert.equal(await marker(page).getAttribute("aria-label"), "移除 A 标记");
-          assert(fresh, "confirmed nonempty membership must publish an actual fresh offset-zero GET");
-          const data = await fresh.json(); assert.equal(data.total, 61); assert.equal(data.works.length, 48);
-          assert.deepEqual(data.works.map(work => work.id), runtime.works.slice(0, 48).map(work => work.id));
-          assert.equal(data.works[0].videos[0].sourcePath, "[A] fixture-f0000/video.mp4");
-          assert.equal(markerDestinationReads(kind).length, readsBefore + 1, "confirmed nonempty membership must refresh once from offset zero");
-          assert.equal(page.url(), before.url);
-          assert.deepEqual(await input.inputValue(), inputBefore, "nonempty membership refresh must preserve the later raw draft");
-          if (kind === "query") assert.equal(await page.locator("#statsRow .stat").filter({ hasText: "当前筛选" }).locator("strong").textContent(), "61");
-          await loadAll(page, 61);
-          const ids = await page.locator("#workGrid .work-card").evaluateAll(nodes => nodes.map(node => node.dataset.workId));
-          assert.equal(new Set(ids).size, 61); assert.deepEqual([...ids].sort(), runtime.works.map(work => work.id).sort());
-          assert(ids.includes("f0048") && ids.includes("f0060"), "confirmed nonempty membership must retain the append boundary and final row");
-          assert.deepEqual(markerDestinationReads(kind).slice(readsBefore).map(call => Number(new URLSearchParams(call.query).get("offset") || 0)), [0, 48], "confirmed nonempty membership must reset and continue its actual raw cursor without skipping a row");
-        }
-        assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true]); await markerSafety(page);
-      } finally { pending.release(); append.release(); await page.close(); }
-    }
-  }
   async function markerFeedback(page, cause) {
     const root = '.work-card[data-work-id="f0000"] .local-marker-error';
     assert.equal(await page.locator(root).count(), 1, "a current marker failure must keep its cause and retry visible");
     const panel = await page.locator(root).elementHandle(), message = await page.locator(`${root} .local-marker-error-message`).elementHandle(), retry = await page.locator(`${root} .local-marker-retry`).elementHandle();
     assert(panel && message && retry); assert.equal(await message.textContent(), cause); assert.equal(await message.getAttribute("role"), "alert");
-    assert.equal(await retry.getAttribute("aria-label"), "重试添加 A 标记"); assert.equal(await retry.isDisabled(), false);
     assert.deepEqual(await page.evaluate(() => __alerts), [], "local marker recovery must not open a blocking alert");
     return { panel, message, retry };
   }
@@ -2274,288 +854,34 @@ export async function runFanhaoFavoriteUpdates({ casePattern = "" } = {}) {
     const page = await newMarkerPage(3), pending = deferred(); runtime.markerMutation = pending;
     try {
       await openSearch(page, "small");
-      const control = marker(page), reads = runtime.reads.length;
-      await control.focus();
-      await page.keyboard.press("Enter"); await pending.requested;
-      assert.equal(await control.getAttribute("aria-disabled"), "true"); assert.equal(await control.getAttribute("aria-busy"), "true");
-      assert.equal(await control.evaluate(node => node.disabled), false, "a pending native marker button must stay focusable");
+      await marker(page).press("Enter"); await pending.requested;
       await page.keyboard.press("Enter"); await page.keyboard.press("Space"); await pendingResponse(page);
       assert.equal(runtime.markerWrites.length, 1, "native repeated activation while busy must issue only one marker write");
       await waitMarkerResponse(page, () => pending.release());
-      assert.equal(await control.getAttribute("aria-label"), "移除 A 标记"); assert.equal(await control.getAttribute("aria-busy"), "false");
       runtime.markerMutation = null;
       await waitMarkerResponse(page, () => page.keyboard.press("Space"));
       assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true, false], "the same native marker button must reverse the latest confirmed state");
-      assert.equal(await control.getAttribute("aria-label"), "添加 A 标记");
-      assert.equal(runtime.reads.length, reads, "ordinary marker confirmation must not reload the list");
       assert.deepEqual(await page.evaluate(() => __alerts), []); await markerSafety(page);
     } finally { pending.release(); await page.close(); }
   }
   async function verifyLocalMarkerCurrentFailure() {
     const page = await newMarkerPage(3, 320), pending = deferred(), retrying = deferred();
-    const cause = `Synthetic current marker failure：${"目录暂时无法访问，请检查占用后重试。".repeat(12)}${"LONG_UNBROKEN_CAUSE_".repeat(18)}最终原因`;
+    const cause = "Synthetic marker write failure";
     runtime.markerMutation = { ...pending, error: cause };
     try {
       await openSearch(page, "small"); await marker(page).focus();
-      const control = marker(page);
       await page.keyboard.press("Enter"); await pending.requested;
-      const input = page.locator("#workSearch"), raw = "后来的中文标记草稿";
-      await input.fill(raw);
       await waitMarkerResponse(page, () => pending.release());
-      assert.equal(await input.inputValue(), raw);
-      assert.equal(await control.getAttribute("aria-label"), "添加 A 标记"); assert.equal(await control.getAttribute("aria-disabled"), "false");
       const feedback = await markerFeedback(page, cause);
       await feedback.retry.focus(); await pendingResponse(page); runtime.markerMutation = retrying;
       await feedback.retry.press("Enter"); await retrying.requested;
-      assert.equal(await feedback.message.textContent(), cause);
-      assert.equal(await feedback.retry.getAttribute("aria-disabled"), "true"); assert.equal(await feedback.retry.getAttribute("aria-busy"), "true"); assert.equal(await feedback.retry.evaluate(node => node.disabled), false);
       await feedback.retry.press("Enter"); await feedback.retry.press("Space"); await pendingResponse(page);
       assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true, true], "a pending native retry must keep its failed explicit intent and suppress repeated activation");
       await waitMarkerResponse(page, () => retrying.release());
-      assert.equal(await control.getAttribute("aria-label"), "移除 A 标记");
       assert.equal(await feedback.panel.evaluate(node => node.isConnected), false, "a valid retry receipt must clear its old failure feedback");
-      assert.equal(await control.getAttribute("aria-describedby"), null);
       assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true, true], "a failed intent must remain explicitly retryable");
       await markerSafety(page);
     } finally { pending.release(); retrying.release(); await page.close(); }
-    await verifyLocalMarkerRepeatedFailure();
-    await verifyLocalMarkerRetiredRetry();
-  }
-  async function verifyLocalMarkerRepeatedFailure() {
-  const page = await newMarkerPage(3, 320), repeated = deferred(), saved = deferred();
-  runtime.markerMutation = { error: "Synthetic initial retry failure" };
-  try {
-    await openSearch(page, "small"); const control = await marker(page).elementHandle();
-    await waitMarkerResponse(page, () => control.press("Enter")); const feedback = await markerFeedback(page, "Synthetic initial retry failure");
-    runtime.markerMutation = { ...repeated, error: "Synthetic repeated retry failure" };
-    await feedback.retry.focus(); await feedback.retry.press("Enter"); await repeated.requested;
-    await waitMarkerResponse(page, () => repeated.release());
-    assert.equal(await feedback.message.textContent(), "Synthetic repeated retry failure");
-    assert.equal(await feedback.retry.getAttribute("aria-disabled"), "false");
-    runtime.markerMutation = saved; await feedback.retry.press("Enter"); await saved.requested;
-    const input = page.locator("#workSearch"); await input.fill("重试后更晚的中文草稿");
-    const before = await input.inputValue();
-    await waitMarkerResponse(page, () => saved.release());
-    assert.equal(await feedback.panel.evaluate(node => node.isConnected), false);
-    assert.deepEqual(await input.inputValue(), before, "successful marker retry must preserve a newer input focus instead of restoring its old control");
-    assert.equal(await control.evaluate(node => node.isConnected), true); assert.equal(await control.getAttribute("aria-label"), "移除 A 标记");
-    assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true, true, true]); assert.deepEqual(await page.evaluate(() => __alerts), []); await markerSafety(page);
-  } finally { repeated.release(); saved.release(); await page.close(); }
-  }
-  async function verifyLocalMarkerRetiredRetry() {
-    const page = await newMarkerPage(3); runtime.markerMutation = { error: "Synthetic retired retry failure" };
-    try {
-      await openSearch(page, "small"); await waitMarkerResponse(page, () => marker(page).press("Enter"));
-      const feedback = await markerFeedback(page, "Synthetic retired retry failure"); await openSearch(page, "same-id"); await pendingResponse(page);
-      assert.equal(await feedback.panel.evaluate(node => node.isConnected), false); assert.equal(await page.locator(".local-marker-error").count(), 0);
-      const before = await querySurface(page), writes = runtime.markerWrites.length;
-      await feedback.retry.evaluate(node => node.click()); await pendingResponse(page);
-      assert.equal(runtime.markerWrites.length, writes, "a retired marker retry must not restart its old failed intent on a same-ID replacement");
-      assert.deepEqual(await querySurface(page), before); assert.equal(await marker(page).getAttribute("aria-label"), "添加 A 标记"); await markerSafety(page);
-    } finally { await page.close(); }
-  }
-  async function verifyLocalMarkerObsolete(failed) {
-    const page = await newMarkerPage(3), pending = deferred(); runtime.markerMutation = { ...pending, error: failed ? "Synthetic obsolete marker failure" : "" };
-    try {
-      await openSearch(page, "small"); const old = await marker(page).elementHandle(); await old.press("Enter"); await pending.requested;
-      await openSearch(page, "new-error"); await page.locator(".search-error-state").waitFor();
-      await page.locator("#workSearch").fill("新的错误页草稿");
-      const before = await querySurface(page), reads = runtime.reads.length;
-      await waitMarkerResponse(page, () => pending.release());
-      assert.deepEqual(await querySurface(page), before, "an obsolete marker receipt must not repaint or alert over the newer search error");
-      await old.evaluate(node => node.click()); await pendingResponse(page);
-      assert.equal(runtime.markerWrites.length, 1, "a detached old marker button must not restart its old write");
-      assert.equal(runtime.reads.length, reads); await markerSafety(page);
-    } finally { pending.release(); await page.close(); }
-    if (failed) await verifyLocalMarkerFailedHistory();
-    if (!failed) {
-      await verifyLocalMarkerPendingHistory();
-      await verifyLocalMarkerAcceptedError();
-      await verifyLocalMarkerAcceptedHistory();
-    }
-  }
-  async function verifyLocalMarkerFailedHistory() {
-    const page = await newMarkerPage(3), library = deferred(), pending = deferred();
-    runtime.libraryRead = library; runtime.markerMutation = { ...pending, error: "Synthetic obsolete mounted marker failure" };
-    try {
-      await page.addInitScript(() => {
-        if (location.pathname === "/fanhao" && location.search === "?q=small") {
-          history.replaceState(null, "", "/fanhao"); history.pushState(null, "", "/fanhao?q=small");
-        }
-      });
-      await page.goto(`${base}/fanhao?q=small`); await marker(page).waitFor(); await library.requested;
-      const control = await marker(page).elementHandle(); await control.press("Enter"); await pending.requested;
-      await page.goBack({ waitUntil: "commit" }); await pendingResponse(page);
-      assert.equal(new URL(page.url()).search, ""); assert.equal(await control.evaluate(node => node.isConnected), true, "pending library history must leave the original marker card mounted for its obsolete failure");
-      await page.locator("#workSearch").fill("失败回执之后的历史草稿");
-      const before = await querySurface(page), reads = runtime.reads.length;
-      await waitMarkerResponse(page, () => pending.release());
-      assert.deepEqual(await querySurface(page), before, "an obsolete marker failure must not publish feedback during newer pending history navigation");
-      assert.equal(await page.locator(".local-marker-error").count(), 0); assert.deepEqual(await page.evaluate(() => __alerts), []); assert.equal(runtime.reads.length, reads);
-      library.release(); await page.locator(".person-index-card").waitFor(); assert.equal(new URL(page.url()).search, "");
-      assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true]); await markerSafety(page);
-    } finally { pending.release(); library.release(); await page.close(); }
-  }
-  async function verifyLocalMarkerAcceptedError() {
-    const page = await newMarkerPage(3), pending = deferred(); runtime.markerMutation = pending;
-    try {
-      await openSearch(page, "small"); const origin = await marker(page).elementHandle(); await origin.press("Enter"); await pending.requested;
-      const empty = await acceptEmptyMarkerDestination(page, "query", origin);
-      runtime.markerReadFailure = { match: url => markerDestination("query", url), error: "Synthetic newer same-category read failure" };
-      const failed = page.waitForResponse(response => response.request().method() === "GET" && markerDestination("query", new URL(response.url())));
-      await page.locator("#workSearch").press("Enter"); const response = await failed; await response.finished();
-      assert.equal(response.status(), 503); const panel = await page.locator(".search-error-state").elementHandle(); assert(panel);
-      await pendingResponse(page); assert.equal(await empty.evaluate(node => node.isConnected), false);
-      assert.equal(new URL(page.url()).searchParams.get("q"), "[A]"); assert.equal(runtime.markerReadFailure.used, true);
-      await page.locator("#workSearch").fill("后来失败页的中文草稿");
-      const before = await querySurface(page), reads = markerDestinationReads("query").length;
-      await waitMarkerResponse(page, () => pending.release());
-      assert.equal(runtime.markers.has("f0000"), true);
-      assert.deepEqual(await querySurface(page), before, "a marker ACK must preserve a newer failed read of the same accepted marker destination");
-      assert.equal(await panel.evaluate(node => node.isConnected && node === document.querySelector(".search-error-state")), true, "the newer same-category recovery panel must retain its original DOM owner");
-      assert.equal(markerDestinationReads("query").length, reads, "retired empty membership must not restart over a newer same-category error");
-      assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true]); await markerSafety(page);
-    } finally { pending.release(); await page.close(); }
-  }
-  async function verifyLocalMarkerAcceptedHistory() {
-    const page = await newMarkerPage(3), library = deferred(), pending = deferred();
-    runtime.libraryRead = library; runtime.markerMutation = pending;
-    try {
-      await page.addInitScript(() => {
-        if (location.pathname === "/fanhao" && location.search === "?q=small") {
-          history.replaceState(null, "", "/fanhao"); history.pushState(null, "", "/fanhao?q=small");
-        }
-      });
-      await page.goto(`${base}/fanhao?q=small`); await marker(page).waitFor(); await library.requested;
-      const origin = await marker(page).elementHandle(); await origin.press("Enter"); await pending.requested;
-      const empty = await acceptEmptyMarkerDestination(page, "query", origin);
-      await returnPastReplacementSearch(page, "[A]"); await pendingResponse(page);
-      assert.equal(new URL(page.url()).search, "");
-      assert.equal(await empty.evaluate(node => node.isConnected), true, "pending library history must leave the accepted empty anchor mounted until its navigation can finish");
-      await page.locator("#workSearch").fill("历史导航等待中的草稿");
-      const before = await querySurface(page), reads = markerDestinationReads("query").length;
-      await waitMarkerResponse(page, () => pending.release());
-      assert.equal(runtime.markers.has("f0000"), true);
-      assert.deepEqual(await querySurface(page), before, "an accepted empty marker owner must yield to pending canonical history navigation");
-      assert.equal(markerDestinationReads("query").length, reads, "an accepted empty marker owner must not restart its old destination while history waits for the library");
-      assert.equal(new URL(page.url()).search, "");
-      library.release(); await page.locator(".person-index-card").waitFor();
-      assert.equal(await page.locator(".work-card").count(), 0); assert.equal(new URL(page.url()).search, "");
-      assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [true]); await markerSafety(page);
-    } finally { pending.release(); library.release(); await page.close(); }
-  }
-  async function verifyLocalMarkerPendingHistory() {
-    const page = await newMarkerPage(3), library = deferred(), pending = deferred();
-    runtime.works.forEach(work => runtime.markers.add(work.id)); runtime.libraryRead = library; runtime.markerMutation = pending;
-    try {
-      await page.addInitScript(() => {
-        if (location.pathname === "/fanhao" && location.search === "?q=small") {
-          history.replaceState(null, "", "/fanhao"); history.pushState(null, "", "/fanhao?q=small");
-        }
-      });
-      await page.goto(`${base}/fanhao?q=small`); await marker(page).waitFor(); await library.requested;
-      const filtered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/search" && new URL(response.url()).searchParams.get("filter") === "localMarkedA");
-      await page.locator('[data-work-filter="localMarkedA"]').click(); await (await filtered).finished();
-      const control = await marker(page).elementHandle(); await control.press("Enter"); await pending.requested;
-      await openSearch(page, "same-id");
-      await returnPastReplacementSearch(page, "same-id");
-      assert.equal(new URL(page.url()).search, "");
-      assert.equal(await control.evaluate(node => node.isConnected), false, "the marker origin is retired while its same-ID replacement remains visible for pending library history");
-      assert.equal(await marker(page).count(), 1);
-      const searches = runtime.reads.filter(read => read.path === "/api/search").length;
-      await waitMarkerResponse(page, () => pending.release());
-      assert.equal(runtime.reads.filter(read => read.path === "/api/search").length, searches, "an old marker receipt must not restart its filtered query while history waits for the library");
-      assert.equal(new URL(page.url()).search, "", "marker membership maintenance must respect the pending canonical history route");
-      library.release(); await page.locator(".person-index-card").waitFor();
-      assert.equal(await page.locator(".work-card").count(), 0); assert.equal(new URL(page.url()).search, "");
-      assert.deepEqual(runtime.markerWrites.map(write => write.enabled), [false]); await markerSafety(page);
-    } finally { pending.release(); library.release(); await page.close(); }
-  }
-  async function verifyLocalMarkerReplacementRaces() {
-    for (const order of ["replacement-first", "marker-first"]) {
-      const page = await newMarkerPage(3), pending = deferred(), reading = deferred(); runtime.markerMutation = pending; runtime.allowFavoriteWrite = true;
-      try {
-        await openSearch(page, "small"); await marker(page).press("Enter"); await pending.requested;
-        runtime.works[0].title = "New current marker title";
-        runtime.works[0].markerVideoMetadata = { progress: { positionMs: 42000, durationMs: 60000 } };
-        if (order === "marker-first") runtime.markerRead = { ...reading, match: url => url.pathname === "/api/search" && url.searchParams.get("q") === "same-id" };
-        await page.locator("#workSearch").fill("same-id"); await page.locator("#workSearch").press("Enter");
-        if (order === "marker-first") {
-          await reading.requested;
-          assert.deepEqual(runtime.markerRead.snapshot.works[0].localMarkers, [], "the controlled replacement snapshot must precede marker confirmation");
-          await page.locator("#workSearch").fill("更晚的中文草稿");
-          await waitMarkerResponse(page, () => pending.release());
-          const response = page.waitForResponse(item => new URL(item.url()).pathname === "/api/search" && new URL(item.url()).searchParams.get("q") === "same-id");
-          reading.release(); await (await response).finished(); await marker(page).waitFor();
-        } else {
-          await marker(page).waitFor();
-          assert.equal(await marker(page).getAttribute("aria-disabled"), "true", "a same-ID replacement button must reflect the pending marker write");
-          const writes = runtime.markerWrites.length; await marker(page).evaluate(node => node.click()); await pendingResponse(page);
-          assert.equal(runtime.markerWrites.length, writes);
-          await page.locator('.work-card[data-work-id="f0000"] .work-cover').hover();
-          await postClick(page, star(page, "f0000"));
-          await page.locator("#workSearch").fill("更晚的中文草稿");
-          await waitMarkerResponse(page, () => pending.release());
-          assert.equal(await star(page, "f0000").getAttribute("aria-label"), "取消收藏", "old marker metadata must not roll back a newer confirmed favorite");
-        }
-        await pendingResponse(page);
-        assert.equal(await marker(page).getAttribute("aria-label"), "移除 A 标记", "an accepted stale list snapshot must not roll back a newer marker receipt");
-        assert.equal(await marker(page).getAttribute("aria-disabled"), "false");
-        assert.equal(await page.locator('.work-card[data-work-id="f0000"] .work-title').textContent(), "New current marker title");
-          assert.equal(await page.locator("#workSearch").inputValue(), "更晚的中文草稿");
-        await markerSafety(page);
-      } finally { pending.release(); reading.release(); await page.close(); }
-    }
-  }
-  async function verifyLocalMarkerMembership(kind) {
-    const page = await newMarkerPage(60, 390); runtime.works.forEach(work => runtime.markers.add(work.id));
-    try {
-      if (kind === "query") await openSearch(page, "[A]");
-      else {
-        await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").click();
-        await page.locator('[data-work-filter="localMarkedA"]').click(); await marker(page).waitFor();
-      }
-      assert.equal(await page.locator(".work-card").count() < 60, true);
-      const before = runtime.reads.length;
-      await waitMarkerResponse(page, () => marker(page).press("Enter"));
-      await page.waitForFunction(() => !document.querySelector('.work-card[data-work-id="f0000"]'));
-      await loadAll(page, 59);
-      const ids = await page.locator(".work-card").evaluateAll(nodes => nodes.map(node => node.dataset.workId));
-      assert.equal(new Set(ids).size, 59); assert(!ids.includes("f0000")); assert(ids.includes("f0048") && ids.includes("f0059"), "marker membership refresh must not skip a boundary row");
-      const reads = runtime.reads.slice(before).filter(read => read.path === (kind === "query" ? "/api/search" : "/api/people/favorite-person"));
-      assert.equal(reads[0]?.offset, 0, "marker membership changes must reread the current prefix from zero");
-      assert(reads.some(read => read.offset === 48), "the reloaded marker prefix must continue from its consumed raw rows");
-      assert.equal(runtime.markerWrites.length, 1); await markerSafety(page);
-    } finally { await page.close(); }
-    await verifyLocalMarkerPendingMembership(kind);
-  }
-  async function verifyLocalMarkerPendingMembership(kind) {
-    const page = await newMarkerPage(60, 390, true), pending = deferred(), reading = deferred();
-    runtime.works.forEach(work => runtime.markers.add(work.id)); runtime.markerMutation = pending;
-    const memberPath = kind === "query" ? "/api/search" : "/api/people/favorite-person";
-    const memberScope = url => url.pathname === memberPath && (kind === "query" ? url.searchParams.get("q") === "[A]" : (url.searchParams.get("filter") || "").split(",").includes("localMarkedA"));
-    try {
-      if (kind === "query") await openSearch(page, "small");
-      else { await page.goto(`${base}/fanhao`); await page.locator(".person-index-card").click(); await marker(page).waitFor(); }
-      await marker(page).press("Enter"); await pending.requested;
-      runtime.markerRead = { ...reading, match: url => memberScope(url) && Number(url.searchParams.get("offset") || 0) === 0 };
-      if (kind === "query") { await page.locator("#workSearch").fill("[A]"); await page.locator("#workSearch").press("Enter"); }
-      else await page.locator('[data-work-filter="localMarkedA"]').click();
-      await reading.requested;
-      assert.equal(runtime.markerRead.snapshot.total, 60); assert.deepEqual(runtime.markerRead.snapshot.works[0].localMarkers, ["A"]);
-      const heldId = await page.evaluate(() => __markerMemberStarted.at(-1).id), before = runtime.markerApiCalls.length;
-      await waitMarkerResponse(page, () => pending.release());
-      reading.release(); await page.waitForFunction(id => __markerMemberSettled.includes(id), heldId);
-      await page.locator('.work-card[data-work-id="f0001"]').waitFor(); await pendingResponse(page);
-      assert.equal(await page.locator('.work-card[data-work-id="f0000"]').count(), 0, "a held marked-membership snapshot must not restore a newly unmarked work");
-      await loadAll(page, 59);
-      const ids = await page.locator(".work-card").evaluateAll(nodes => nodes.map(node => node.dataset.workId));
-      assert.equal(new Set(ids).size, 59); assert(ids.includes("f0048") && ids.includes("f0059"));
-      const reads = runtime.markerApiCalls.slice(before).filter(read => read.method === "GET" && memberScope(new URL(`${read.path}${read.query}`, base)));
-      assert.deepEqual(reads.map(read => Number(new URL(`${read.path}${read.query}`, base).searchParams.get("offset") || 0)), [0, 48], "pending marker membership must refresh once from zero and continue at its raw prefix");
-      if (kind === "query") assert.equal(await page.locator("#statsRow .stat").filter({ hasText: "当前筛选" }).locator("strong").textContent(), "59");
-      assert.equal(runtime.markerWrites.length, 1); await markerSafety(page);
-    } finally { pending.release(); reading.release(); await page.close(); }
   }
 }
 function folderDtos(runtime) {

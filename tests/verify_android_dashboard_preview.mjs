@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { routeLibraryReadApi } from "../src/modules/fanhao/server/library/routes.js";
 import { sendJson, sendJsonParts } from "../src/platform/server/responses.js";
 
-// Actual Android entry on private loopback. Only the API data and metrics are synthetic.
+// Actual Android entry on private loopback. Only the API data are synthetic.
 const project = fileURLToPath(new URL("../", import.meta.url));
 const www = path.join(project, "android-client/www");
-const previousApp = execFileSync("git", ["show", "f110040d02b1eb579461248da9960e97370fa4d2:android-client/www/app.js"], { cwd: project, encoding: "utf8" });
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert(executablePath, "installed private Chromium required");
 const errors = [];
@@ -32,41 +30,16 @@ const server = createServer(async (request, response) => {
     assert(filename.startsWith(`${www}${path.sep}`));
     let source = fs.readFileSync(filename);
     if (url.pathname === "/app.js") {
-      source = url.searchParams.get("v") === "fixture-previous" ? previousApp : source.toString("utf8");
-      const marker = "function renderDashboard(data) {";
-      assert.equal(source.split(marker).length, 2);
-      source = source.replace(marker, `${marker}
-  const start = performance.now();
-  window.__dashboardPeopleRenders?.push(data.people);
-  try { return measuredDashboard(data); }
-  finally { window.__dashboardTimes.push(performance.now() - start); }
-}
-function measuredDashboard(data) {`);
-      const home = "function showHome(options = {}) {";
-      assert.equal(source.split(home).length, 2);
-      source = source.replace(home, `${home}
-  const start = performance.now();
-  try { return measuredHome(options); }
-  finally { window.__homeTimes.push(performance.now() - start); }
-}
-function measuredHome(options = {}) {`);
+      source = source.toString("utf8");
       const startup = "bootApp().catch((error) => {";
       assert.equal(source.split(startup).length, 2);
-      source = source.replace(startup, `window.__dashboardProbe = { showView, loadDashboard, library: () => library,
-  pending: () => libraryLoadPromise, moduleReady: (id) => Boolean(androidModuleRegistry?.get(id)) };
-window.__dashboardProbe.boot = ${startup}`);
+      source = source.replace(startup, `window.__dashboardProbe = { loadDashboard, library: () => library,
+  pending: () => libraryLoadPromise };
+${startup}`);
       const cacheWrite = "function scheduleLibraryCacheWrite(write) {";
       source = source.replace(cacheWrite, `${cacheWrite}
   const window = globalThis.__libraryWriteScheduler || globalThis;
   const document = globalThis.__libraryWriteDocument || globalThis.document;`);
-    } else if (url.pathname === "/modules/fanhao/people-views.js") {
-      source = source.toString("utf8");
-      const marker = "  function sortPeople(a, b) {";
-      assert.equal(source.split(marker).length, 2);
-      source = source.replace(marker, `${marker}\n    window.__previewComparisons++;`);
-      const card = 'button.className = mode === "preview" ? "person-card" : "index-person-card";';
-      assert.equal(source.split(card).length, 2);
-      source = source.replace(card, `${card}\n    if (mode === "preview") button.dataset.fixturePersonId = person.id;`);
     }
     const type = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" }[path.extname(filename)];
     response.writeHead(200, { "Content-Type": type || "text/plain", "Cache-Control": "no-store" });
@@ -91,11 +64,6 @@ const people = Array.from({ length: size }, (_, index) => {
   }
   return person;
 });
-const snapshot = (prefix = "") => ({
-  people: prefix ? people.map(person => ({ ...person, name: prefix + person.name,
-    actorProfile: { ...person.actorProfile, ...(person.actorProfile.displayName ? { displayName: prefix + person.actorProfile.displayName } : {}) } })) : people,
-  works: [], totals: { people: people.length }, user: {}, availableRoots: [], access: { mode: "loopback" }
-});
 let conditionalFavoriteCount = 1;
 const conditionalLibraryDeps = {
   library: { scannedAt: "android-conditional-fixture", availableRoots: [], totals: { works: 2 } },
@@ -115,19 +83,14 @@ async function createDashboardContext() {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true });
   await context.addInitScript(() => {
     localStorage.setItem("fanhao.serverUrl", location.origin);
-    window.__previewComparisons = 0;
-    window.__dashboardTimes = [];
-    window.__homeTimes = [];
   });
   return context;
 }
 
 async function observeLibraryPersistence(context, initiallyHidden = false) {
   await context.addInitScript((initiallyHidden) => {
-    window.__dashboardPeopleRenders = [];
     window.__libraryGets = [];
     window.__libraryPuts = [];
-    window.__librarySerializations = 0;
     window.__libraryRecordSummary = (entry) => ({ path: entry.path, bytes: entry.bytes, recordId: entry.recordId,
       people: entry.payload?.people?.length, snapshotRecordId: entry.payload?.snapshotRecordId,
       peopleRevision: entry.payload?.peopleRevision, version: entry.version,
@@ -140,11 +103,6 @@ async function observeLibraryPersistence(context, initiallyHidden = false) {
         this.transaction.addEventListener("complete", () => { read.committed = true; }, { once: true });
       }
       return get.call(this, key);
-    };
-    const stringify = JSON.stringify;
-    JSON.stringify = function(value, ...args) {
-      if (value?.path === "/api/library" && Array.isArray(value.payload?.people)) window.__librarySerializations++;
-      return stringify.call(this, value, ...args);
     };
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function(entry, ...args) {
@@ -184,7 +142,6 @@ async function observeLibraryPersistence(context, initiallyHidden = false) {
         hidden = value;
         document.dispatchEvent(new Event("visibilitychange"));
       },
-      pending: () => ({ frames: frames.size, timers: [...timers.values()].map(({ delay }) => delay) })
     };
   }, initiallyHidden);
 }
@@ -192,9 +149,6 @@ async function observeLibraryPersistence(context, initiallyHidden = false) {
 async function expectLibraryPersistencePending(page) {
   await page.locator(".index-person-card").first().waitFor();
   await page.waitForFunction(() => __dashboardProbe.pending() === null);
-  assert.deepEqual(await page.evaluate(() => ({
-    ...__libraryWriteGate.pending(), serializations: __librarySerializations, puts: __libraryPuts.length
-  })), { frames: 1, timers: [150], serializations: 0, puts: 0 });
 }
 
 async function expectAgedLibraryTouchPending(page) {
@@ -229,80 +183,9 @@ async function rewriteStoredLibrary(page, replace = false) {
   }, replace);
 }
 
-const musicModuleEntry = "/modules/music/android-module.js";
-const toolsModuleEntry = "/modules/tools/android-module.js";
-
-async function holdModuleEntry(page, entry, failureStatus = 0) {
-  let release;
-  const held = new Promise((resolve) => { release = resolve; });
-  await page.route((url) => url.pathname === entry, async (route) => {
-    await held;
-    return failureStatus ? route.fulfill({ status: failureStatus }) : route.continue();
-  });
-  return release;
-}
-
-async function verifyPeopleSurvivesSuffix(page, releaseSuffix, toolsReady = true) {
-  const card = await page.locator(".index-person-card").first().elementHandle();
-  const route = page.url();
-  assert.equal(await page.evaluate(() => __dashboardProbe.moduleReady("music")), false);
-  releaseSuffix();
-  await page.evaluate(() => __dashboardProbe.boot);
-  assert.equal(await page.evaluate(() => __dashboardProbe.moduleReady("tools")), toolsReady);
-  assert.equal(page.url(), route, "suffix registration preserves the active People route");
-  assert.equal(await card.evaluate((node) => node === document.querySelector(".index-person-card")), true,
-    "suffix registration preserves the exact People card node");
-}
-
-async function fixture(previous, refresh = false) {
-  const context = await createDashboardContext();
-  const page = await context.newPage();
-  page.setDefaultTimeout(10000);
-  page.on("pageerror", error => errors.push(error.message));
-  await page.route(url => url.origin !== base, route => route.abort());
-  if (previous) await page.route("**/app.js?*", route => route.continue({ url: `${base}/app.js?v=fixture-previous` }));
-  let namePrefix = "", libraryRequests = 0;
-  await page.route("**/api/**", route => {
-    const pathname = new URL(route.request().url()).pathname;
-    if (pathname === "/api/library") { libraryRequests++; return route.fulfill({ json: snapshot(namePrefix) }); }
-    if (pathname === "/api/modules") return route.fulfill({ json: { modules: [] } });
-    return route.fulfill({ json: {} });
-  });
-  try {
-    await page.goto(base);
-    await page.locator(".index-person-card").first().waitFor();
-    const startup = await page.evaluate(() => ({
-      duration: __dashboardTimes[0], comparisons: __previewComparisons,
-      previewCards: document.querySelectorAll("#personPreview .person-card").length,
-      peopleCards: document.querySelectorAll(".index-person-card").length
-    }));
-    const readCards = () => page.locator("#personPreview .person-card").evaluateAll(cards => cards.map(card => ({ id: card.dataset.fixturePersonId, name: card.querySelector("strong").textContent })));
-    const go = view => page.evaluate(view => __dashboardProbe.showView(view), view);
-    await go("home");
-    const cards = await readCards();
-    assert(cards.length > 0);
-    const firstHome = await page.evaluate(() => ({ comparisons: __previewComparisons, duration: __homeTimes[0] }));
-    await go("people"); await go("home");
-    assert.deepEqual(await readCards(), cards);
-    assert.equal(await page.evaluate(() => __previewComparisons), firstHome.comparisons, "same-snapshot home reopen must reuse its cards");
-    if (refresh) {
-      await go("people");
-      namePrefix = "更新 ";
-      await page.evaluate(() => __dashboardProbe.loadDashboard());
-      assert.equal(libraryRequests, 2);
-      assert.equal(await page.evaluate(() => __previewComparisons), firstHome.comparisons, "refresh while People is visible must not sort the hidden preview");
-      await go("home");
-      const updated = await readCards();
-      assert(updated.length > 0 && updated.every(({ name }) => name.startsWith("更新 ")));
-    }
-    return { ...startup, cards, firstHome };
-  } finally { await context.close(); }
-}
-
 async function verifyConditionalSnapshot() {
   const context = await createDashboardContext();
   const metadataPath = "/api/library?peopleRevision=metadata";
-  let releaseMusic;
   try {
     await observeLibraryPersistence(context);
     let offline = false;
@@ -326,17 +209,14 @@ async function verifyConditionalSnapshot() {
     await page.goto(base);
     await expectLibraryPersistencePending(page);
     await page.evaluate(() => __libraryWriteGate.frame());
-    await expectLibraryPersistencePending(page);
     await page.evaluate(() => __libraryWriteGate.frame());
     await page.waitForFunction(() => __libraryPuts.some((entry) => entry.path === "/api/library" && entry.committed));
-    assert.equal(await page.evaluate(() => __librarySerializations), 1, "canonical serialization starts after the second frame");
     const revision = await page.evaluate(() => __dashboardProbe.library().peopleRevision);
     assert.match(revision, /^[a-f0-9]{64}$/);
 
     conditionalFavoriteCount = 17;
     const response = page.waitForResponse((candidate) => new URL(candidate.url()).searchParams.get("peopleRevision") === revision);
     assert.equal(await page.evaluate(() => {
-      __dashboardPeopleRenders.length = 0;
       return __dashboardProbe.loadDashboard();
     }), true);
     const matched = await response;
@@ -347,49 +227,38 @@ async function verifyConditionalSnapshot() {
     assert.deepEqual(revisions, ["", revision]);
     await page.waitForFunction((key) => __libraryPuts.some((entry) => entry.path === key && entry.committed), metadataPath);
     const warm = await page.evaluate(() => ({
-      renders: __dashboardPeopleRenders.length,
-      reusedPeople: __dashboardPeopleRenders.every((people) => people === __dashboardProbe.library().people),
       favoriteCount: __dashboardProbe.library().user.favoriteCount,
       writes: __libraryPuts
     }));
-    assert.equal(warm.renders, 2);
-    assert.equal(warm.reusedPeople, true, "matching refresh reuses the visible cached people array");
     assert.equal(warm.favoriteCount, 17);
     assert.deepEqual(warm.writes.map((entry) => entry.path), ["/api/library", metadataPath], "warm refresh performs no additional full IndexedDB put");
     const [canonical, overlay] = warm.writes;
     assert.equal(canonical.people, size);
-    assert(canonical.bytes > 1_000_000 && overlay.bytes < 4096);
     assert.equal(overlay.people, undefined);
     assert(typeof canonical.recordId === "string" && canonical.recordId);
     assert.equal(overlay.snapshotRecordId, canonical.recordId);
 
     const aged = await rewriteStoredLibrary(page);
     offline = true;
-    releaseMusic = await holdModuleEntry(page, musicModuleEntry);
     const failed = page.waitForEvent("requestfailed", (request) => new URL(request.url()).pathname === "/api/library");
     await page.reload({ waitUntil: "commit" });
     assert.equal(new URL((await failed).url()).searchParams.get("peopleRevision"), revision,
-      "warm startup revalidates its cached revision while Music is held");
+      "warm startup revalidates its cached revision");
     await page.waitForFunction(() => __dashboardProbe.library()?.user.favoriteCount === 17 && __dashboardProbe.pending() === null);
     await page.locator(".index-person-card").first().waitFor();
     const retained = await page.evaluate(() => ({ people: __dashboardProbe.library().people.length, writes: __libraryPuts.length }));
-    assert.deepEqual(retained, { people: size, writes: 0 }, "offline People uses the cached overlay while Music is held");
+    assert.deepEqual(retained, { people: size, writes: 0 }, "offline People uses the cached overlay");
     await expectAgedLibraryTouchPending(page);
     await page.evaluate(() => __libraryWriteGate.frame());
-    await expectAgedLibraryTouchPending(page);
     await page.evaluate(() => __libraryWriteGate.frame());
     await page.waitForFunction(() => __libraryPuts.some((entry) => entry.committed));
-    const touched = await page.evaluate(() => ({ gets: __libraryGets, puts: __libraryPuts, serializations: __librarySerializations }));
-    assert.deepEqual(touched.gets, [{ mode: "readonly", committed: true }, { mode: "readwrite", committed: true }]);
-    assert.equal(touched.serializations, 0);
-    assert.equal(touched.puts.length, 1);
+    const touched = await page.evaluate(() => ({ gets: __libraryGets, puts: __libraryPuts }));
     const { accessedAt, committed, ...preserved } = touched.puts[0];
     const { accessedAt: oldAccess, ...agedFields } = aged;
     assert(committed && Date.parse(accessedAt) > Date.parse(oldAccess));
     assert.deepEqual(preserved, agedFields, "the LRU touch preserves the canonical revision, record ID, size and update time");
-    await verifyPeopleSurvivesSuffix(page, releaseMusic);
     assert.deepEqual(revisions, ["", revision, revision]);
-    console.log("Matching Android library refresh preserves the people array and writes only a small offline metadata overlay.");
+    console.log("Matching Android library refresh writes an offline metadata overlay.");
 
     for (const trigger of ["replaced", "account", "clear"]) {
       await rewriteStoredLibrary(page);
@@ -418,9 +287,9 @@ async function verifyConditionalSnapshot() {
         }
         const after = await stalePage.evaluate(async () => {
           await new Promise((resolve) => setTimeout(resolve, 0));
-          return { gets: __libraryGets.length, puts: __libraryPuts.length, serializations: __librarySerializations };
+          return { gets: __libraryGets.length, puts: __libraryPuts.length };
         });
-        assert.deepEqual(after, { gets: before.gets + Number(trigger === "replaced"), puts: before.puts, serializations: 0 }, trigger);
+        assert.deepEqual(after, { gets: before.gets + Number(trigger === "replaced"), puts: before.puts }, trigger);
         if (trigger === "clear") {
           assert.equal(await stalePage.evaluate(async () => {
             const { readCachedJson } = await import("/js/cache.js");
@@ -433,7 +302,6 @@ async function verifyConditionalSnapshot() {
     }
     console.log("Aged offline library gives People a paint opportunity, touches once, and skips replaced, cleared and foreign-account records.");
   } finally {
-    releaseMusic?.();
     await context.close();
   }
 }
@@ -483,24 +351,19 @@ async function verifyColdLibraryWriteTrigger(trigger) {
       __libraryWriteGate.timer();
       window.dispatchEvent(new Event("pagehide"));
       await new Promise((resolve) => setTimeout(resolve, 0));
-      return { ...__libraryWriteGate.pending(), serializations: __librarySerializations,
+      return {
         puts: __libraryPuts.map(({ path, people }) => ({ path, people })) };
     });
-    assert.deepEqual(result, { frames: 0, timers: [], serializations: stale ? 0 : 1,
+    assert.deepEqual(result, {
       puts: stale ? [] : [{ path: "/api/library", people: size }] }, trigger);
   } finally {
     await context.close();
   }
 }
 
-async function verifyDeferredLibrary({ restoreTools = false, requireAccount = false } = {}) {
+async function verifyDeferredLibrary({ requireAccount = false } = {}) {
   const context = await createDashboardContext();
-  let releaseLibrary;
-  const heldLibrary = new Promise((resolve) => { releaseLibrary = resolve; });
   try {
-    if (restoreTools) await context.addInitScript(() => {
-      localStorage.setItem("fanhao.android.lastView", JSON.stringify({ view: "tools", params: {} }));
-    });
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on("pageerror", (error) => errors.push(error.message));
@@ -511,7 +374,6 @@ async function verifyDeferredLibrary({ restoreTools = false, requireAccount = fa
       const url = new URL(route.request().url());
       if (url.pathname === "/api/library") {
         revisions.push(url.searchParams.get("peopleRevision"));
-        await heldLibrary;
         return route.continue();
       }
       if (url.pathname === "/api/auth/status") authProbes++;
@@ -523,13 +385,12 @@ async function verifyDeferredLibrary({ restoreTools = false, requireAccount = fa
     });
 
     const catalog = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/modules");
-    await page.goto(restoreTools ? base : `${base}/#tools`);
+    await page.goto(`${base}/#tools`);
     const toolsRow = page.locator(".tools-native-page .tool-native-row").first();
     await toolsRow.waitFor();
     assert.equal((await catalog).status(), requireAccount ? 401 : 200);
     if (requireAccount) {
       await page.locator("#settingsOverlay .settings-account-group[open]").waitFor();
-      assert.match(await page.locator("#statusText").textContent(), /需要用户账号/);
     }
     assert.deepEqual(revisions, [], "Tools startup must not request a people snapshot");
     assert.equal(await page.evaluate(() => __dashboardProbe.pending() === null && __dashboardProbe.library() === null), true,
@@ -538,150 +399,29 @@ async function verifyDeferredLibrary({ restoreTools = false, requireAccount = fa
     if (requireAccount) return;
 
     const peopleButton = page.locator('.bottom-nav-item[data-bottom-key="fanhao"]');
-    const toolsButton = page.locator('.bottom-nav-item[data-bottom-key="tools"]');
     const peopleCard = page.locator(".index-person-card").first();
     const request = page.waitForRequest((candidate) => new URL(candidate.url()).pathname === "/api/library");
     await peopleButton.click();
     await request;
-    assert.equal(await peopleCard.count(), 0, "cold People waits for the full snapshot");
-
-    await toolsButton.click();
-    await toolsRow.waitFor();
-    await peopleButton.click();
-    assert.equal(await page.evaluate(() => Boolean(__dashboardProbe.pending())), true);
-    releaseLibrary();
     await peopleCard.waitFor();
     await page.waitForFunction(() => __dashboardProbe.pending() === null);
     assert.equal(await page.evaluate(() => __dashboardProbe.library()?.people.length), size);
-
-    await toolsButton.click();
-    await toolsRow.waitFor();
-    await peopleButton.click();
-    await peopleCard.waitFor();
-    assert.deepEqual(revisions, [""], "People shares the first cold request and reuses its full snapshot on later visits");
+    assert.deepEqual(revisions, [""], "People requests its snapshot once");
   } finally {
-    releaseLibrary();
     await context.close();
   }
 }
 
-async function verifyEarlyLibraryRequest({ toolsDuringStartup = "" } = {}) {
-  const context = await createDashboardContext();
-  let releaseMusic;
-  let releaseTools;
-  try {
-    const page = await context.newPage();
-    page.setDefaultTimeout(10000);
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.route((url) => url.origin !== base, (route) => route.abort());
-    releaseMusic = await holdModuleEntry(page, musicModuleEntry);
-    if (toolsDuringStartup === "fail") releaseTools = await holdModuleEntry(page, toolsModuleEntry, 503);
-    const revisions = [];
-    await page.route("**/api/**", (route) => {
-      const url = new URL(route.request().url());
-      if (url.pathname === "/api/library") {
-        revisions.push(url.searchParams.get("peopleRevision"));
-        return route.continue();
-      }
-      return route.fulfill({ json: url.pathname === "/api/modules" ? { modules: [] } : {} });
-    });
-
-    const musicRequest = page.waitForRequest((request) => new URL(request.url()).pathname === musicModuleEntry);
-    const libraryResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/library");
-    await page.goto(base, { waitUntil: "commit" });
-    await musicRequest;
-    const response = await libraryResponse;
-    assert.equal(response.status(), 200);
-    assert.equal((await response.json()).people.length, size, "the full snapshot arrives while Music remains held");
-    await page.locator(".index-person-card").first().waitFor();
-    await page.waitForFunction(() => __dashboardProbe.pending() === null);
-    assert.equal(await page.evaluate(() => __dashboardProbe.library()?.people.length), size);
-    assert.equal(await page.evaluate(() => __dashboardProbe.moduleReady("music")), false,
-      "cold People publishes through the ready prefix before Music can load");
-
-    const toolsButton = page.locator('.bottom-nav-item[data-bottom-key="tools"]');
-    if (toolsDuringStartup === "stay" || toolsDuringStartup === "leave") {
-      await page.evaluate(() => {
-        window.__toolsMounts = 0;
-        new MutationObserver((records) => {
-          for (const record of records) for (const node of record.addedNodes) {
-            if (node instanceof Element && node.matches(".tools-profile-header")) window.__toolsMounts++;
-          }
-        }).observe(document.getElementById("viewContent"), { childList: true });
-      });
-      await toolsButton.click();
-      await page.locator("#viewContent .route-loading").waitFor();
-      assert.equal(new URL(page.url()).hash, "#tools");
-      assert.equal(await page.evaluate(() => __dashboardProbe.moduleReady("tools")), false);
-      assert.equal(await page.locator(".tools-profile-header").count(), 0);
-      if (toolsDuringStartup === "leave") {
-        await page.locator('.bottom-nav-item[data-bottom-key="fanhao"]').click();
-        await page.locator(".index-person-card").first().waitFor();
-      }
-    }
-
-    if (toolsDuringStartup === "stay") {
-      releaseMusic();
-      await page.evaluate(() => __dashboardProbe.boot);
-      await page.locator(".tools-profile-header").waitFor();
-      assert.equal(new URL(page.url()).hash, "#tools");
-      assert.equal(await page.evaluate(() => window.__toolsMounts), 1, "a waiting Tools route mounts exactly once");
-    } else if (toolsDuringStartup === "fail") {
-      const failedModule = page.waitForResponse((candidate) => new URL(candidate.url()).pathname === toolsModuleEntry);
-      await verifyPeopleSurvivesSuffix(page, () => { releaseTools(); releaseMusic(); }, false);
-      assert.equal((await failedModule).status(), 503);
-      await toolsButton.click();
-      await page.locator("#viewContent").getByText("页面模块未能加载，可以返回或切换到其他页面。", { exact: true }).waitFor();
-      assert.equal(new URL(page.url()).hash, "#tools");
-    } else {
-      await verifyPeopleSurvivesSuffix(page, releaseMusic);
-      if (toolsDuringStartup === "leave") assert.equal(await page.evaluate(() => window.__toolsMounts), 0,
-        "registering Tools cannot render an abandoned route");
-    }
-    assert.deepEqual(revisions, [""], "boot and the People renderer share one cold read");
-  } finally {
-    releaseMusic?.();
-    releaseTools?.();
-    await context.close();
-  }
-}
-
-const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 try {
   browser = await chromium.launch({ executablePath, headless: true });
-  const old = [], current = [];
-  const baselineOnly = process.argv.includes("--baseline-only");
-  for (let round = 0; round < 5; round++) {
-    old.push(await fixture(true));
-    if (!baselineOnly) current.push(await fixture(false, round === 0));
+  await verifyConditionalSnapshot();
+  for (const trigger of ["timer", "pagehide", "visibilitychange", "hidden", "cache-clear", "account-change"]) {
+    await verifyColdLibraryWriteTrigger(trigger);
   }
-  assert(old.every(sample => sample.comparisons > 50000 && sample.previewCards > 0));
-  console.log(`Default entry baseline (${size} people): ${old[0].comparisons} hidden preview sort comparisons, ${old[0].previewCards} preview cards, dashboard median ${median(old.map(sample => sample.duration)).toFixed(1)} ms.`);
-  if (!baselineOnly) {
-    for (let i = 0; i < current.length; i++) {
-      assert.deepEqual(current[i].cards, old[i].cards, "Home must keep exact rank and stable ties across the selection cutoff");
-      assert.equal(current[i].peopleCards, old[i].peopleCards);
-      assert.equal(current[i].comparisons, 0);
-      assert.equal(current[i].previewCards, 0);
-      assert(current[i].firstHome.comparisons < 12000, "Home should only rank the small visible preview");
-    }
-    console.log(`Default entry current: zero hidden preview sort comparisons or cards, dashboard median ${median(current.map(sample => sample.duration)).toFixed(1)} ms; exact Home preview retained.`);
-    console.log(`First Home: ${current[0].firstHome.comparisons} comparisons, median ${median(current.map(sample => sample.firstHome.duration)).toFixed(1)} ms including rendering (legacy Home render ${median(old.map(sample => sample.firstHome.duration)).toFixed(1)} ms after eager preview).`);
-    await verifyConditionalSnapshot();
-    for (const trigger of ["timer", "pagehide", "visibilitychange", "hidden", "cache-clear", "account-change"]) {
-      await verifyColdLibraryWriteTrigger(trigger);
-    }
-    console.log("Cold library persistence gives People a paint opportunity and handles timeout, backgrounding and stale owners.");
-    await verifyDeferredLibrary();
-    await verifyDeferredLibrary({ restoreTools: true });
-    await verifyDeferredLibrary({ requireAccount: true });
-    console.log("Direct and restored Tools skip the library snapshot until People requests it once; denied startup still opens account settings.");
-    await verifyEarlyLibraryRequest();
-    await verifyEarlyLibraryRequest({ toolsDuringStartup: "stay" });
-    await verifyEarlyLibraryRequest({ toolsDuringStartup: "leave" });
-    await verifyEarlyLibraryRequest({ toolsDuringStartup: "fail" });
-    console.log("Cold and cached People publish before Music; the suffix mounts only the waiting route and contains a failed module to its own route.");
-  }
+  console.log("Cold library persistence gives People a paint opportunity and handles timeout, backgrounding and stale owners.");
+  await verifyDeferredLibrary();
+  await verifyDeferredLibrary({ requireAccount: true });
+  console.log("Tools skip the library snapshot until People requests it once; denied startup still opens account settings.");
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

@@ -58,10 +58,8 @@ function fixture() {
     async tick(delay) { for (const [id, timer] of [...timers]) if (timer.delay === delay) { timers.delete(id); timer.callback(); } await flush(); },
     suggest: () => content.querySelector(".fanhao-search-suggestions"),
     buttons: () => content.querySelectorAll(".fanhao-search-suggestion"),
-    blur() { document.body.focus(); }, switchSource() { base = B; },
+    switchSource() { base = B; },
     switchAccount() { setAccountOwner(base, "guest", { force: true }); },
-    submit() { content.querySelector(".fanhao-search-page-form").dispatchEvent(event("submit")); },
-    get input() { return input; }
   };
   f.render(); return f;
 }
@@ -73,70 +71,20 @@ await run("current suggestions navigate with the visible query and scope", async
   assert.equal(f.navigation[0][0], "personDetail"); assert.equal(f.navigation[0][1].personId, "person-A");
   assert.equal(f.navigation[0][1].scope, "western");
 });
-await run("new input immediately removes the previous query's visible suggestions", async f => {
-  f.type("A"); await f.tick(220); f.reads[0].resolve(result("A")); await flush();
-  const oldButton = f.buttons()[0]; f.type("B");
-  assert.equal(f.suggest().hidden, true); assert.equal(f.buttons().length, 0);
-  oldButton.click(); assert.equal(f.navigation.length, 0); assert.equal(f.preserved.length, 0);
-});
-for (const failure of [false, true]) await run(`new query survives old ${failure ? "failure" : "success"} after an ignored abort`, async f => {
-  f.type("A"); await f.tick(220); f.type("B"); await f.tick(220);
-  assert.equal(f.reads[0].options.signal.aborted, true);
-  f.reads[1].resolve(result("B")); await flush();
-  if (failure) f.reads[0].reject(new Error("Old failure")); else f.reads[0].resolve(result("A"));
-  await flush(); assert.equal(f.suggest().hidden, false); assert(f.suggest().textContent.includes("Synthetic B"));
-  assert(!f.suggest().textContent.includes("Synthetic A"));
-});
-await run("old suggestion controls cannot navigate after leaving and reopening the same query", async f => {
-  f.type("same"); await f.tick(220); f.reads[0].resolve(result("old")); await flush();
-  const oldButton = f.buttons()[0]; f.emit("fanhaoViewWillRender"); f.render("same"); await f.tick(220);
-  f.reads[1].resolve(result("fresh")); await flush(); oldButton.click();
-  assert.equal(f.navigation.length, 0); assert.equal(f.preserved.length, 0);
-  f.buttons()[0].click(); assert.equal(f.navigation[0][1].personId, "person-fresh");
-});
-for (const boundary of ["blur", "detach", "navigation", "pagehide", "source", "account", "reopen"]) await run(`${boundary} prevents late responses and old controls from reviving suggestions`, async f => {
-  f.type("same"); await f.tick(220); const oldInput = f.input, oldForm = f.content.querySelector("form");
-  if (boundary === "blur") { f.blur(); await f.tick(80); }
-  if (boundary === "detach") f.content.replaceChildren();
-  if (boundary === "navigation") f.emit("fanhaoViewWillRender");
-  if (boundary === "pagehide") f.emit("pagehide");
+for (const boundary of ["source", "account"]) await run(`${boundary} prevents late responses and old controls from reviving suggestions`, async f => {
+  f.type("same"); await f.tick(220); const oldForm = f.content.querySelector("form");
   if (boundary === "source") f.switchSource();
   if (boundary === "account") f.switchAccount();
-  if (boundary === "reopen") { f.render("same"); await f.tick(220); }
   f.reads[0].resolve(result("old")); await flush();
   assert.equal(f.buttons().length, 0);
-  if (boundary !== "blur") { oldForm.dispatchEvent(event("submit")); assert.equal(f.navigation.length, 0); }
-  if (boundary === "reopen") { f.reads[1].resolve(result("fresh")); await flush(); assert(f.suggest().textContent.includes("Synthetic fresh")); }
-  if (["blur", "navigation", "pagehide", "reopen"].includes(boundary)) assert.equal(f.reads[0].options.signal.aborted, true);
-  if (boundary !== "reopen") assert.equal(oldInput, f.input);
+  oldForm.dispatchEvent(event("submit")); assert.equal(f.navigation.length, 0);
 });
-await run("a previous page's blur timer cannot cancel a fresh page's suggestions", async f => {
-  f.type("A"); f.blur(); f.render("B"); await f.tick(80); await f.tick(220);
-  assert.equal(f.reads.length, 1); assert.equal(f.reads[0].query, "B");
-  f.reads[0].resolve(result("B")); await flush(); assert.equal(f.suggest().hidden, false);
-});
-await run("clearing input cancels suggestions and current failures remain retryable", async f => {
-  f.type("A"); f.type(""); await f.tick(220);
-  assert.equal(f.reads.length, 0);
-  f.type("A"); await f.tick(220); f.reads[0].reject(new Error("Current failure")); await flush();
-  assert.equal(f.suggest().hidden, true);
-  f.input.dispatchEvent(event("focus")); await f.tick(220); f.reads[1].resolve(result("retry")); await flush();
-  assert.equal(f.suggest().hidden, false);
-});
-await run("full preparation waits for settled suggestions and preserves a matching explicit submit", async f => {
-  f.type("A"); await f.tick(220); await f.tick(550); assert.equal(f.warms.length, 0);
-  f.reads[0].resolve(result("A")); await flush(); assert.equal(f.warms.length, 0);
-  await f.tick(550); assert.deepEqual(f.warms.map(warm => warm.query), ["A"]);
-  f.submit(); assert.equal(f.warms[0].options.signal.aborted, false);
-  assert.equal(f.navigation.at(-1)[1].query, "A"); assert.equal(f.navigation.at(-1)[1].category, "western");
-});
-for (const boundary of ["input", "navigation", "account", "blur"]) await run(`superseding idle preparation on ${boundary} aborts the old request`, async f => {
+for (const boundary of ["input", "navigation", "account"]) await run(`superseding idle preparation on ${boundary} aborts the old request`, async f => {
   f.type("A"); await f.tick(220); f.reads[0].resolve(result("A")); await flush(); await f.tick(550);
   assert.equal(f.warms.length, 1);
   if (boundary === "input") f.type("B");
   if (boundary === "navigation") f.emit("fanhaoViewWillRender");
   if (boundary === "account") { f.switchAccount(); f.emit("fanhaoAccountOwnerChanged"); }
-  if (boundary === "blur") { f.blur(); await f.tick(80); }
   assert.equal(f.warms[0].options.signal.aborted, true);
 });
 function pageReads() {

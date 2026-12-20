@@ -71,4 +71,4 @@ node tests/verify_disk_usage_browser.mjs
 node tests/verify_disk_usage_search_browser.mjs
 ```
 
-第一项使用临时目录、合成文件和隔离的数据库验证扫描、发布和存储。后两项在私有 Chromium 中用模拟接口检查目录切换、键盘焦点、部分失败、迟到回执和搜索恢复。受控时钟用于核对超时边界，不能据此推断实际磁盘的扫描时长。更多入口见[网页交互验证](../reference/web-verification.md)。
+第一项使用临时目录、合成文件和隔离数据库验证扫描、发布和存储。后两项在私有 Chromium 中用模拟接口检查目录翻页、返回原页、读取超时、扫描回执丢失和跨盘搜索重试。测试时钟用于核对超时边界，实际扫描耗时需单独测量。更多入口见[网页交互验证](../reference/web-verification.md)。

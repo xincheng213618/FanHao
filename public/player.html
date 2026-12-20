@@ -6,7 +6,7 @@
     <title>FanHao 播放</title>
     <link rel="stylesheet" href="/css/foundation.css?v=20260717-player-startup-01" />
     <link rel="stylesheet" href="/vendor/plyr/plyr.css" />
-    <link rel="modulepreload" href="/js/player-page.js?v=20261220-marker-receipts" />
+    <link rel="modulepreload" href="/js/player-page.js?v=20261220-move-dialog" />
     <style>
       html.app-module-loading body {
         visibility: hidden;
@@ -771,6 +771,7 @@
         display: grid;
         gap: 10px;
       }
+      .player-move-pane[hidden] { display: none; }
       .player-move-field span {
         color: rgba(238, 247, 242, 0.66);
         font-size: 12px;
@@ -1081,7 +1082,7 @@
     <script src="/vendor/plyr/plyr.min.js"></script>
     <script type="module">
       try {
-        await import("/js/player-page.js?v=20261220-marker-receipts");
+        await import("/js/player-page.js?v=20261220-move-dialog");
       } finally {
         document.documentElement.classList.remove("app-module-loading");
       }

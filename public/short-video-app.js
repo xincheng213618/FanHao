@@ -11,6 +11,7 @@ const api = createApiClient({ isAndroidClient: initialParams.get("client") === "
 const initialShortVideoRoute = routeFromUrl();
 
 function markShortVideoPerformance(name, details = {}) {
+  if (document.documentElement.dataset.shortVideoPerfCapture !== "1") return;
   const now = Date.now();
   const trace = window.__fanhaoShortVideoPerf && typeof window.__fanhaoShortVideoPerf === "object"
     ? window.__fanhaoShortVideoPerf
@@ -30,14 +31,12 @@ function markShortVideoPerformance(name, details = {}) {
   if (trace.events.length > 240) trace.events.splice(0, trace.events.length - 240);
   trace.latest = event;
   window.__fanhaoShortVideoPerf = trace;
-  if (document.documentElement.dataset.shortVideoPerfCapture === "1") {
-    document.documentElement.dataset.shortVideoPerfTrace = JSON.stringify({
-      version: trace.version,
-      startedAt: trace.startedAt,
-      latest: trace.latest,
-      events: trace.events.slice(-120)
-    });
-  }
+  document.documentElement.dataset.shortVideoPerfTrace = JSON.stringify({
+    version: trace.version,
+    startedAt: trace.startedAt,
+    latest: trace.latest,
+    events: trace.events.slice(-120)
+  });
   return event;
 }
 
@@ -59,15 +58,13 @@ markShortVideoPerformance("app-module-start", {
 // Media starts only after detail metadata supplies its canonical, versioned
 // source. A guessed smooth URL can fetch a second file and even queue a
 // transcode that the source-first player will never use.
-const shortVideoPlaybackPrimerPromise = initialShortVideoRoute.shortVideoId
-  || !allowShortVideoSpeculativePrewarm({ hidden: document.hidden, connection: navigator.connection })
-  ? Promise.resolve(false)
-  : scheduleShortVideoPlaybackDecoderPrimer();
 if (initialShortVideoRoute.shortVideoId) {
   markShortVideoPerformance("playback-decoder-primer-skipped", {
     reason: "direct-video-uses-canonical-stream",
     videoId: initialShortVideoRoute.shortVideoId
   });
+} else if (initialShortVideoRoute.shortVideoMode === "feed" && allowShortVideoSpeculativePrewarm()) {
+  scheduleShortVideoPlaybackDecoderPrimer();
 }
 
 function scheduleShortVideoPlaybackDecoderPrimer() {
@@ -112,7 +109,8 @@ function scheduleShortVideoPlaybackDecoderPrimer() {
       if (quietTimer != null) window.clearTimeout(quietTimer);
       quietTimer = null;
       removeActivityListeners();
-      if (!allowShortVideoSpeculativePrewarm({ hidden: document.hidden, connection: navigator.connection })) {
+      // The user may have opened a viewer or left the feed during the idle delay.
+      if (state.shortVideo.mode !== "feed" || shortVideoPage.hasViewer() || !allowShortVideoSpeculativePrewarm()) {
         resolve(false);
         return;
       }
@@ -242,8 +240,7 @@ const state = {
     loading: false,
     status: ""
   },
-  routeReady: false,
-  restoringRoute: false
+  routeReady: false
 };
 
 const els = {
@@ -349,6 +346,7 @@ const shortVideoPage = createShortVideoPage({
   formatBytes,
   formatNumber,
   hidePersonProfile,
+  markShortVideoPerformance,
   pushRoute,
   replaceRoute,
   resetProgressiveCoverLoading() {},
@@ -363,19 +361,14 @@ async function applyShortVideoRoute(route) {
     window.location.reload();
     return;
   }
-  state.restoringRoute = true;
-  try {
-    const previousScope = state.routeReady ? shortVideoPage.listScope() : "";
-    shortVideoPage.applyRouteState(next);
-    if (!next.shortVideoId && shortVideoPage.restoreFeedRoute(previousScope)) return;
-    shortVideoPage.enter({
-      skipRoute: true,
-      deferInitialLoad: true
-    });
-    await shortVideoPage.openRouteTarget(next);
-  } finally {
-    state.restoringRoute = false;
-  }
+  const previousScope = state.routeReady ? shortVideoPage.listScope() : "";
+  shortVideoPage.applyRouteState(next);
+  if (!next.shortVideoId && shortVideoPage.restoreFeedRoute(previousScope)) return;
+  shortVideoPage.enter({
+    skipRoute: true,
+    deferInitialLoad: true
+  });
+  await shortVideoPage.openRouteTarget(next);
 }
 
 window.addEventListener("popstate", (event) => {
@@ -393,9 +386,11 @@ async function bootShortVideoApp() {
   });
   await applyShortVideoRoute(initialRoute);
   state.routeReady = true;
-  replaceRoute(!state.shortVideo.current && initialRoute.shortVideoMode === "collection"
-    ? { shortVideoId: initialRoute.shortVideoId }
-    : {});
+  // A failed deep link still owns the viewer until the user leaves it.
+  const keepTarget = !state.shortVideo.current && initialRoute.shortVideoId
+    && (shortVideoPage.hasViewer() || state.shortVideo.mode === "collection")
+    && routeFromUrl().shortVideoId === initialRoute.shortVideoId;
+  replaceRoute(keepTarget ? { shortVideoId: initialRoute.shortVideoId } : {});
   markShortVideoPerformance("initial-route-ready", {
     videoId: state.shortVideo.current?.id || ""
   });

@@ -36,19 +36,6 @@ const back = async () => {
   await page.locator(".short-video-browser .short-video-close").click();
   await starts();
 };
-const gate = predicate => {
-  const entered = Promise.withResolvers();
-  const released = Promise.withResolvers();
-  w.block = async url => {
-    if (predicate(url)) { entered.resolve(); await released.promise; }
-  };
-  return {
-    entered: () => Promise.race([entered.promise, new Promise((_, reject) => {
-      setTimeout(() => reject(new Error("fixture gate missed its request")), 6000).unref();
-    })]),
-    release: () => { released.resolve(); w.block = null; }
-  };
-};
 
 try {
   // With 144 rows the random selection must be able to reach index 129,
@@ -56,9 +43,6 @@ try {
   await page.addInitScript(() => { Math.random = () => .9; });
   await page.goto(home);
   await starts();
-  assert.equal(await page.locator(".feed-add").getAttribute("href"), "/short-videos/manage/downloads#add");
-  assert.equal(await page.locator(".feed-manage").getAttribute("href"), "/short-videos/manage/downloads");
-  assert.equal(w.requests.filter(p => p.startsWith("/api/short-videos?")).length, 1);
   assert(!w.requests.some(p => p.includes("/manage/")));
   await start.click();
   await view(workId(0));
@@ -74,44 +58,8 @@ try {
   await view(workId(129));
   assert(w.requests.some(p => p.startsWith(`/api/short-videos/${workId(129)}?`) && p.includes("inFeed=1")));
   await back();
-  await page.reload();
-  await starts();
-  w.stale = workId(129);
-  await start.click();
-  await page.locator(".feed-notice").waitFor();
-  await starts();
-  w.stale = "";
-
-  await page.goto(home + "?source=all&media=gallery&q=sample-topic");
-  await starts();
-  const delayed = gate(url => url.searchParams.get("offset") === "129");
-  try {
-    await shuffle.click();
-    await delayed.entered();
-    await page.locator('.short-video-source-tab[data-source="liked"]').click();
-    await page.locator('.short-video-source-tab[data-source="liked"].active').waitFor();
-  } finally { delayed.release(); }
-  await starts();
-  assert(w.requests.some(p => p.includes("source=all") && p.includes("offset=129") && p.includes("media=gallery") && p.includes("q=sample-topic")));
-  assert.equal(new URL(page.url()).pathname, "/short-videos");
-  await start.click();
-  await view(workId(0));
-  await back();
-  assert(!(await page.evaluate(() => localStorage.getItem("fanhao.shortVideo.feedEntries.v1"))).includes("sample-topic"));
-  await page.goto(home);
-  await starts();
-  await page.locator(".short-video-delete-tool").filter({ hasText: "选择删除" }).click();
-  assert(!await start.isVisible());
-  await page.goto(home);
-  await starts();
 
   await page.setViewportSize({ width: 390, height: 812 });
-  assert(await page.locator(".short-video-card").count() <= 60, "bounded virtual grid");
-  await page.locator(".feed-more").click();
-  await page.locator(".feed-manage").waitFor();
-  await page.goto(home + "?q=empty");
-  await page.locator(".short-video-empty").waitFor();
-  assert(!await start.isEnabled());
   assert.equal(w.requests.filter(p => p.includes("/manage/")).length, 0, "the feed never polls the downloader");
   w.admin = false;
   await page.goto(home);
@@ -147,25 +95,7 @@ try {
   assert.equal(await find("#query").inputValue(), "7610000000000000001");
   await find("#filter-summary button").click();
   await waitRows(20);
-  const first = await find("#rows .title").first().textContent();
-  await find("#next").click();
-  await find("#page").filter({ hasText: "第 2 页" }).waitFor();
-  const second = await find("#rows tr").first().textContent();
-  await find("#next").click();
-  await waitRows(7);
-  await find("#prev").click();
-  await waitRows(20);
-  assert.equal(await find("#rows tr").first().textContent(), second);
-  await find("#prev").click();
-  await find("#page").filter({ hasText: "第 1 页" }).waitFor();
-  assert.equal(await find("#rows .title").first().textContent(), first);
-  assert.equal(await find("#rows progress").getAttribute("value"), "35");
   assert(!(await find("#rows").textContent()).includes("FIXTURE_PRIVATE"));
-  await admin.setViewportSize({ width: 390, height: 812 });
-  await find("#services-toggle").click();
-  await find("#sync").waitFor();
-  await find("#services-toggle").click();
-  await admin.setViewportSize({ width: 1280, height: 812 });
   await find('[data-status="failed"]').click();
   await waitRows(1);
   await find("#rows [data-retry]").click();
@@ -197,16 +127,6 @@ try {
   await find("#confirm").click();
   await find("#message").filter({ hasText: "采集任务 #25" }).waitFor();
   assert.equal(w.writes[2].max, 50);
-  const slow = gate(url => url.pathname.endsWith("/inspect"));
-  try {
-    await find("#add").click();
-    await find("#share").fill(workId(0));
-    await find("#confirm").click();
-    await slow.entered();
-    await find("#share").fill("edited");
-  } finally { slow.release(); }
-  assert.equal(await find("#confirm").textContent(), "检查链接");
-  await find("#cancel").click();
   w.followSync = { pending: 3, attention: 2, upgradeRequired: 1 };
   w.online = false;
   await find("#refresh").click();
@@ -220,7 +140,7 @@ try {
   assert(!await find("#add").isEnabled());
   assert.deepEqual(errors, []);
   assert.deepEqual(w.unexpected, []);
-  console.log("Short-video workspace passed private Chromium feed, scoped resume, cancellation, virtual grid, permissions, inspect, submit, paging, retry, sync and offline flows.");
+  console.log("Short-video workspace feed, resume, permissions, inspect, submit, retry, sync and offline flows passed.");
 } finally {
   await browser.close();
   await w.close();

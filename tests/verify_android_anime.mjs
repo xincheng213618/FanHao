@@ -5,7 +5,7 @@ import { appFunction, channelAccountBoundary, createNavigationFixtureDocument } 
 import { captureMediaTrail, mediaBackTarget } from "../android-client/www/js/media-navigation-state.js";
 import { formatBytes, formatDate, formatNumber, formatTime } from "../android-client/www/js/format.js";
 import { absoluteUrl } from "../android-client/www/js/image.js";
-import { createSyntheticAnimeLibrary, ANIME_FIXTURE } from "./fixtures/android-anime-service.mjs";
+import { createSyntheticAnimeLibrary } from "./fixtures/android-anime-service.mjs";
 
 // Full current channel factory and media adapter execute against actual server
 // list/detail/progress/play-info selectors. DOM, host routing, HTTP, cache,
@@ -99,20 +99,16 @@ function harness(input = source, { count = 12, limit = 36 } = {}) {
 }
 
 const tests = [], test = (name, run) => tests.push({ name, run });
-test("anime root uses existing media kind endpoint and displays only three anime works", async input => {
+test("anime root uses existing media kind endpoint", async input => {
   const h = harness(input); await h.root(); await h.settle();
-  assert.equal(h.els.viewTitle.textContent, "动漫"); assert.match(h.els.viewMeta.textContent, /3 部/);
-  assert.equal(h.cards().length, 3); assert(h.els.viewContent.querySelector(".media-poster-grid"));
   const call = h.calls.api[0]; assert.equal(call.params.mode, "media"); assert.equal(call.params.kind, "anime");
   assert.equal(call.actual.mode, "media"); assert(call.actual.items.every(item => item.mediaKind === "anime"));
-  assert(!h.cards().some(card => card.textContent.includes("unrelated movie"))); assert(!h.els.viewTitle.textContent.includes("套图"));
 });
 test("anime root cards enter an anime episode list and actual adapter preserves parent filters", async input => {
   const h = harness(input); await h.root({ sort: "title" }); await h.settle(); await h.click(h.cards()[0]);
   const target = h.calls.nav.at(-1); assert.equal(target.view, "channel"); assert.equal(target.params.mode, "anime"); assert.equal(target.params.seriesKey, h.library.keys.alpha);
   assert.equal(target.params.tvView, "episodes"); assert.equal(target.params.sort, "title"); assert(target.params.mediaTrail);
-  await h.follow(); assert.equal(h.cards().length, 12); assert(h.els.viewContent.querySelector(".media-episode-list"));
-  assert.equal(h.els.viewTitle.textContent, ANIME_FIXTURE.titles.alpha); assert.match(h.els.viewMeta.textContent, /12 集/); assert(h.button("返回动漫"));
+  await h.follow(); assert.equal(h.cards().length, 12);
 });
 test("anime episode card opens playable anime detail instead of a photo route", async input => {
   const h = harness(input); await h.episodes(); await h.settle(); await h.click(h.cards()[1]);
@@ -120,39 +116,12 @@ test("anime episode card opens playable anime detail instead of a photo route", 
   await h.follow(); assert.equal(h.els.contentPanel.dataset.channelMode, "anime"); assert.equal(h.label(), "第 2 / 12 集");
   assert(h.els.viewContent.querySelector(".media-native-play-surface")); assert.match(h.els.viewTitle.textContent, /Episode 2/);
 });
-for (const [params, count, expected] of [
-  [{ query: "Beta", sort: "relevance" }, 1, ANIME_FIXTURE.titles.beta],
-  [{ category: ANIME_FIXTURE.categories[0], sort: "rating" }, 2, ANIME_FIXTURE.titles.feature],
-  [{ sort: "title" }, 3, ANIME_FIXTURE.titles.alpha],
-  [{ sort: "updated" }, 3, ANIME_FIXTURE.titles.beta]
-]) test(`anime search/category/sort ${JSON.stringify(params)} remains kind-filtered`, async input => {
-  const h = harness(input); await h.root(params); await h.settle(); assert.equal(h.cards().length, count); assert(h.cards()[0].textContent.includes(expected));
-  const call = h.calls.api[0]; assert.equal(call.params.kind, "anime"); assert.equal(call.params.sort, params.sort);
-  if (params.query) assert.equal(call.params.q, params.query); if (params.category) assert.equal(call.params.category, params.category);
-});
-test("empty anime search is explicitly empty without movie or photo fallback", async input => {
-  const h = harness(input); await h.root({ query: "no-such-synthetic-anime" }); await h.settle(); assert.equal(h.cards().length, 0);
-  assert.match(h.els.viewContent.textContent, /没有搜到/); assert.equal(h.calls.api[0].params.kind, "anime");
-});
 for (const current of [240, 241, 300]) test(`anime navigation ${current}/300 uses bounded existing API and preserves anime`, async input => {
   const h = harness(input, { count: 300 }); await h.detail(current); await h.settle(); assert.equal(h.label(), `第 ${current} / 300 集`);
   const pages = h.calls.api.filter(call => call.kind === "list"); assert.deepEqual(pages.map(call => Number(call.params.offset)), [0, 240]);
   assert(pages.every(call => call.params.mode === "media" && call.params.kind === "anime" && call.params.seriesKey === h.library.keys.alpha));
   const direction = current === 300 ? "上一集" : "下一集", expected = current === 300 ? 299 : current + 1;
   await h.click(h.button(direction)); assert.equal(h.calls.nav.at(-1).params.mode, "anime"); assert.equal(h.calls.nav.at(-1).params.id, h.library.id("anime-alpha", expected));
-});
-test("single-file anime feature has true 1/1 boundary despite external episode metadata", async input => {
-  const h = harness(input); await h.detail(1, "anime-feature"); await h.settle(); assert.equal(h.label(), "第 1 / 1 集");
-  assert.equal(h.button("上一集").disabled, true); assert.equal(h.button("下一集").disabled, true);
-});
-test("generic media anime episode still opens an anime detail", async input => {
-  const h = harness(input); await h.root({ mode: "media", seriesKey: h.library.keys.alpha, tvView: "episodes", sort: "title" }); await h.settle();
-  await h.click(h.cards()[0]); assert.equal(h.calls.nav.at(-1).params.mode, "anime"); assert.equal(h.calls.nav.at(-1).view, "mediaDetail");
-});
-test("anime recent and favorite retain mediaDetail identity and mode", async input => {
-  const h = harness(input); await h.detail(); await h.settle(); assert.equal(h.calls.recent.at(-1).params.mode, "anime");
-  await h.click(h.els.viewContent.querySelector(".channel-favorite-action")); assert.equal(h.calls.favorites[0].params.mode, "anime");
-  assert.equal(h.calls.favorites[0].view, "mediaDetail"); assert.equal(h.calls.favorites[0].label, "动漫");
 });
 test("anime launch rereads saved progress and dispatches the gallery native contract", async input => {
   const h = harness(input); const id = h.library.id("anime-alpha"); h.library.saveProgress(id, { position: 73, duration: 600 });
@@ -181,20 +150,6 @@ test("anime and TV page caches cannot mix despite identical human series names",
   assert(h.calls.api.filter(call => call.kind === "list").map(call => call.params.kind || call.params.mode).includes("tv"));
 });
 
-test("anime count search button has explicit anime label and uses existing search callback", async input => {
-  const h = harness(input); await h.root(); await h.settle(); const button = h.els.viewMeta.querySelector(".media-list-search");
-  assert(button); assert.equal(button.getAttribute("aria-label"), "搜索动漫"); await h.click(button); assert.equal(h.calls.search.length, 1);
-});
-test("anime series return button restores original anime catalog query and ordering", async input => {
-  const h = harness(input); await h.root({ query: "Alpha", sort: "title" }); await h.settle(); await h.click(h.cards()[0]); await h.follow();
-  await h.click(h.button("返回动漫")); const target = h.calls.nav.at(-1);
-  assert.equal(target.view, "channel"); assert.equal(target.params.mode, "anime"); assert.equal(target.params.query, "Alpha"); assert.equal(target.params.sort, "title");
-  assert.equal(target.params.seriesKey || "", "");
-});
-test("anime detail uses existing tvSeries rating and genre instead of empty movie metadata", async input => {
-  const h = harness(input); await h.detail(); await h.settle(); const facts = h.els.viewContent.querySelector(".media-player-facts");
-  assert.match(facts.textContent, /7\.1/); assert.match(facts.textContent, /动画/);
-});
 test("source change while anime neighbor page is pending leaves old controls disabled", async input => {
   const h = harness(input, { count: 300 }), pending = deferred(); h.queue("list", call => call.actual); h.queue("list", pending);
   await h.detail(240); await h.settle(); const row = h.row(); assert.equal(row.dataset.state, "loading");

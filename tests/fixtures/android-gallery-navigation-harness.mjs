@@ -160,8 +160,6 @@ export function createGalleryHarness(sources, { storage = new Map(), fallback = 
     navigator: { vibrate: no }, window: Object.assign(new Events(), { setTimeout(fn, delay) { const id = ++clockId; clocks.set(id, { fn, delay }); return id; }, clearTimeout(id) { clocks.delete(id); },
       history: { state: { marker: "menu-fixture" }, length: 1, back: () => observations.back.push("history") } }),
     HISTORY_MARKER: "menu-fixture", mediaViewer: { close: () => false },
-    // Settings is closed in these menu/media fixtures; its real focus and
-    // history lifecycle is exercised by verify_android_settings_focus.mjs.
     settingsDialogFocus: { current: () => null, owns: () => false }, closingSettingsSession: null,
     hideSettingsSurface: no,
     els: { bottomNavBar: bar, bottomNav: [], viewContent: document.createElement("main"), settingsOverlay: { hidden: true },

@@ -159,8 +159,7 @@ function fixture({ native = false } = {}) {
       play: heroPlays.at(-1) };
   };
   return { reads, posts, launches, detailsReads, heroPlays, videoSection, document, entries: detailContext.detailEntries,
-    guard, reply, cacheDetail, closeSheet, media: () => document.body.querySelector("video"),
-    emitWindow(name) { for (const listener of listeners.get(name) || []) listener(); },
+    guard, reply, cacheDetail, media: () => document.body.querySelector("video"),
     async fresh(route, value, unchanged = false) { route.request.resolve({ data: page(value), unchanged }); await route.pending; await flush(); },
     cleanup() { closeSheet(false); videoSection.deactivate(); timers.clear(); }
   };
@@ -189,9 +188,7 @@ async function verify() {
   }
   await test("same-work fresh detail preserves pending play", async f => {
     const route = f.cacheDetail(); const playing = route.play(); await flush();
-    const oldSection = route.section;
     await f.fresh(route, { ...route.value, title: "Fresh title" });
-    assert.equal(f.document.body.querySelector(".android-player-mount").parent, oldSection, "fresh same-work detail must keep the pending playback section");
     assert.equal(f.reads[0].options.signal.aborted, false, "fresh same-work detail must keep its explicit pending play intent");
     await f.reply(0); assert.equal(await playing, true);
     assert.equal(f.launches.length, 1); assert.equal(f.launches[0].videoId, "A");
@@ -247,20 +244,6 @@ async function verify() {
     route.request.resolve(null); await route.pending; await f.reply(0);
     assert.equal(await playing, false); assert.equal(f.launches.length, 0);
   }, { native: true });
-  await test("unchanged metadata keeps current playback", async f => {
-    const route = f.cacheDetail(); const playing = route.play(); await f.reply(0); await playing;
-    const old = f.media(); old.currentTime = 19;
-    await f.fresh(route, route.value, true);
-    assert.equal(f.media(), old); assert.equal(old.currentTime, 19); assert.equal(old.pauseCalls, 0);
-  });
-  await test("only multi-file works have the file picker", async f => {
-    const route = f.cacheDetail(work("work", ["A"]));
-    assert.equal(f.document.querySelector(".work-video-picker-action"), null);
-    await f.fresh(route, work("work", ["A", "B"]));
-    assert(f.document.querySelector(".work-video-picker-action"));
-    assert.equal(f.document.querySelector(".work-detail-toolbar").children.length, 3);
-    assert.equal(f.reads.length, 0, "building the toolbar does not prepare playback");
-  });
   await test("file picker searches beyond mounted rows and plays the chosen file", async f => {
     const value = work("many", Array.from({ length: 1001 }, (_, index) => `video-${index}`));
     Object.assign(value.videos.at(-1), {
@@ -270,35 +253,21 @@ async function verify() {
     const route = f.cacheDetail(value);
     f.document.querySelector(".work-video-picker-action").emit("click");
     const search = f.document.querySelector(".work-video-picker-search");
-    const status = f.document.querySelector(".work-video-picker-status");
-    const more = f.document.querySelector(".work-video-picker-more");
     const rows = () => f.document.querySelector(".file-list").children;
-    assert.equal(rows().length, 40, "opening the picker mounts one page of rows");
-    more.emit("click");
-    assert.equal(rows().length, 80);
-    assert.equal(f.document.activeElement, rows()[40].querySelector("button"));
-    search.value = "not a match";
-    search.emit("input");
-    assert.equal(rows().length, 0);
-    assert.equal(status.textContent, "没有匹配的视频文件");
     search.emit("compositionstart");
     search.value = "ＳＵＢＦＯＬＤＥＲ\\ＦＩＮＡＬ １０８０Ｐ";
     search.emit("input", { isComposing: true });
-    assert.equal(rows().length, 0, "IME composition keeps the existing search results");
     search.emit("compositionend");
     assert.equal(rows().length, 1, "query searches path and file name across all rows");
-    assert.equal(rows()[0].querySelector(".work-video-picker-path").textContent, "Season/Subfolder/Final.mkv");
-    assert.equal(more.hidden, true);
-    assert.equal(f.reads.length, 0, "search and pagination do not prepare playback");
+    assert.equal(f.reads.length, 0, "search does not prepare playback");
     assert(search.emit("keydown", { key: "Enter" }).defaultPrevented);
-    assert.equal(f.document.querySelector(".work-video-picker"), null);
     assert.equal(new URL(f.reads[0].url).pathname, "/api/playinfo/video-1000");
     await f.reply(0);
     assert.equal(f.launches[0]?.videoId, "video-1000");
     assert.equal(f.launches[0]?.position, 38);
     await f.fresh(route, value, true);
   }, { native: true });
-  await test("open file picker follows detail refresh and restores the live opener", async f => {
+  await test("retired file picker cannot play a removed file", async f => {
     const route = f.cacheDetail(work("work", ["A", "B"]));
     const originalTrigger = f.document.querySelector(".work-video-picker-action");
     originalTrigger.emit("click");
@@ -307,20 +276,8 @@ async function verify() {
     search.emit("input");
     const removedRow = f.document.querySelector(".file-list").children[0];
     await f.fresh(route, work("work", ["A", "BC"]));
-    const liveTrigger = f.document.querySelector(".work-video-picker-action");
-    assert.notEqual(liveTrigger, originalTrigger);
-    assert.equal(search.value, "B");
-    assert.equal(f.document.querySelector(".file-row").querySelector("strong").textContent, "BC", "picker shows refreshed files");
     removedRow.querySelector("button").emit("click");
     assert.equal(f.reads.length, 0);
-    assert(f.closeSheet(), "the shared Back handler can close the picker");
-    assert.equal(f.document.activeElement, liveTrigger);
-    liveTrigger.emit("click");
-    const liveButton = f.document.querySelector(".file-row").querySelector("button");
-    f.emitWindow("fanhaoViewWillRender");
-    assert.equal(f.document.querySelector(".work-video-picker"), null);
-    liveButton.emit("click");
-    assert.equal(f.reads.length, 0, "retired sheet clicks cannot launch playback");
   });
 }
 

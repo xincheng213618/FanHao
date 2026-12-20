@@ -205,6 +205,7 @@ npm run verify:short-video-collections
 npm run verify:person-identity
 npm run verify:works-performance
 npm run verify:work-sorting
+npm run verify:fanhao-requests
 npm run verify:fanhao-favorite-browser
 npm run verify:work-cache-budget
 npm run verify:fanhao
@@ -221,7 +222,8 @@ npm run verify:access-analytics
 | `verify:short-video-collections` | 完整旧分页响应、固定读取次数、成员类型和空清单边界、并发快照；附带私有随机端口 HTTP、Worker 与锁等待验证。 |
 | `verify:short-video-quality` | 全文匹配、总数、排序、重复和失效索引项、旧视图回退，并核对宽泛搜索只加载当前页的完整资料。 |
 | `verify:work-sorting` | 发售时间排序、相同日期的并列顺序与重复读取次数。 |
-| `verify:fanhao-favorite-browser` | 收藏变更与迟到响应、连续翻页和服务端分页上限，使用合成数据和隔离浏览器。 |
+| `verify:fanhao-requests` | 使用受控请求核对收藏列表的分页上限、跨页去重、失败重试和移除后的续页偏移。 |
+| `verify:fanhao-favorite-browser` | 在隔离浏览器中使用合成作品，检查批量操作权限、删除目标、移除收藏和移夹回执。 |
 | `verify:person-identity` | 实际搜索函数的完整旧响应与按需读取门槛、空显示名、更新/合并/换连接及异常；串联人物目录操作与空人物清理，Python 只操作私有数据库。 |
 | `verify:works-performance` | 当前人物详情、历史、列表查询和呈现服务的完整旧响应；详情分页复用、动态 facets 与显示标志、成功后登记及筛选预算；回退遍历、早停、共享归属、更新和原冷路径 HTTP 响应预算。 |
 | `verify:work-cache-budget` | 原引用预算、人物筛选计费、淘汰、大页回退、账号失效和弱引用释放；番号前缀的记录、桶数与键长上限；收藏/历史整页引用预算、完整旧响应、路由、异常和重试、普通与空页 LRU、版本释放及旧机制负控；只使用合成内存目录、内存 SQLite 及 GC 子进程。 |

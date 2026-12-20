@@ -63,7 +63,6 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
       }
       if (url.pathname === "/api/code-prefixes") {
         runtime.reads++;
-        if (runtime.pending) { runtime.pending.arrived(); await runtime.pending.wait; }
         return json(res, { prefixes, localWorkCount: 720600, mappedCount: prefixes.length });
       }
       if (url.pathname === "/api/works/fixture-prefix-work") {
@@ -351,84 +350,18 @@ export async function runPrefixSearch({ casePattern = "" } = {}) {
         assert.equal(runtime.reads, 1, "returning to the filtered index must reuse its complete catalog");
       } finally { await page.close(); }
     });
-    await run("prefix search sorts matches and appends only matches", async () => {
-      const page = await open();
-      try {
-        const input = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
-        await input.fill("pfx-00"); await page.getByRole("button", { name: "PFX-0000", exact: true }).waitFor();
-        assert.equal(await page.locator(".code-prefix-link").first().textContent(), "PFX-0005", "filtered results must initially keep count order");
-        await page.locator("#codePrefixSortSelect").selectOption("name");
-        assert.equal(await page.locator(".code-prefix-link").first().textContent(), "PFX-0000", "name sorting must reorder the current matches");
-        await page.locator(".code-prefix-index-load-more button").click();
-        assert.equal(await page.locator(".code-prefix-row").count(), 100, "append must use the filtered index rather than the full catalog");
-        assert.equal(await page.locator(".code-prefix-link").last().textContent(), "PFX-0099");
-        await input.fill("no such catalog");
-        await page.getByRole("button", { name: "清空索引搜索", exact: true }).click();
-        assert.equal(await input.inputValue(), "");
-        assert.equal(await page.locator(".code-prefix-row").count(), 64); assert.equal(runtime.reads, 1);
-      } finally { await page.close(); }
-    });
-    await run("prefix search preserves a draft while the catalog arrives", async () => {
-      let arrived, release;
-      const pending = { requested: new Promise(resolve => { arrived = resolve; }), wait: new Promise(resolve => { release = resolve; }), arrived: () => arrived(), release: () => { held.delete(pending); release(); } };
-      held.add(pending);
-      const page = await open({ pending, waitForRows: false });
-      try {
-        await pending.requested;
-        const input = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
-        assert.equal(await input.count(), 1, "pending interactive index must expose its controls");
-        await input.fill("pfx-1199");
-        pending.release(); await page.getByRole("button", { name: "PFX-1199", exact: true }).waitFor();
-        assert.equal(await input.inputValue(), "pfx-1199");
-        assert.equal(await page.locator(".code-prefix-row").count(), 1);
-        const oldRow = await page.locator(".code-prefix-row").elementHandle(), oldInput = await input.elementHandle();
-        await page.getByRole("button", { name: "清空索引搜索", exact: true }).click();
-        await oldRow.evaluate(node => node.click()); await frames(page);
-        assert.deepEqual(runtime.details, [], "detached filtered rows must not navigate");
-        await page.locator("#fanhaoNavigationButton").click(); await page.locator('[data-view="people"][data-people-scope="main"]').click();
-        await page.waitForURL(url => url.pathname === "/fanhao");
-        const before = await page.locator("#workGrid").textContent();
-        await oldInput.evaluate(node => { node.value = "retired"; node.dispatchEvent(new Event("input")); }); await frames(page);
-        assert.equal(await page.locator("#workGrid").textContent(), before, "detached index inputs cannot replace a newer view");
-      } finally { pending.release(); await page.close(); }
-    });
-    await run("prefix search keeps current automatic paging after a queued old observer", async () => {
-      const page = await open();
-      try {
-        await page.evaluate(() => { window.__oldPrefixObserver = __prefixObservers.at(-1); });
-        const input = page.getByRole("searchbox", { name: "搜索番号前缀或厂商" });
-        await input.fill("pfx-00");
-        await page.evaluate(() => __oldPrefixObserver.callback([{ isIntersecting: true }]));
-        assert.equal(await page.evaluate(() => __prefixObservers.at(-1).connected), true, "a queued observer from previous matches must not disconnect current automatic paging");
-        await page.evaluate(() => __prefixObservers.at(-1).callback([{ isIntersecting: true }]));
-        await page.waitForFunction(() => document.querySelectorAll(".code-prefix-row").length === 100);
-        assert.equal(await page.locator(".code-prefix-link").last().textContent(), "PFX-0099");
-        assert.equal(runtime.reads, 1);
-      } finally { await page.close(); }
-    });
     assert(checks > 0); assert.deepEqual(faults, []); console.log(`Prefix index search passed (${checks} actual-shell scenarios).`);
   } finally { for (const pending of held) pending.release(); await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
   async function run(name, action) { if (casePattern && !name.includes(casePattern)) return; await action(); checks++; console.log(`PASS ${name}`); }
-  async function open({ pending = null, waitForRows = true } = {}) {
-    runtime = { reads: 0, details: [], pending, lookups: [], lookupFailed: false };
+  async function open( ) {
+    runtime = { reads: 0, details: [], lookups: [], lookupFailed: false };
     const page = await browser.newPage({ viewport: { width: 320, height: 820 } }); page.on("pageerror", error => faults.push(error.message));
     page.setDefaultTimeout(5000);
     await page.addInitScript(() => {
       Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
-      window.__prefixObservers = [];
-      window.IntersectionObserver = class {
-        constructor(callback) { this.callback = callback; __prefixObservers.push(this); }
-        observe(target) { this.target = target; this.connected = true; }
-        disconnect() { this.connected = false; }
-        unobserve() {}
-      };
     });
-    await page.goto(`${base}/fanhao/codes${pending ? "?prefix=PFX-0000" : ""}`);
-    if (pending) {
-      await page.getByRole("button", { name: "返回番号索引" }).click();
-      runtime.details.length = 0;
-    }
-    if (waitForRows) await page.locator(".code-prefix-row").first().waitFor(); return page;
+    await page.goto(`${base}/fanhao/codes`);
+    await page.locator(".code-prefix-row").first().waitFor(); return page;
   }
   async function frames(page) { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 }

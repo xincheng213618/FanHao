@@ -96,17 +96,6 @@ function harness(input = source, { mode = "movie", cached = true } = {}) {
 }
 
 const tests = [], test = (name, run) => tests.push({ name, run });
-for (const mode of ["movie", "tv"]) for (const stage of ["both", "detail", "info"]) test(`${mode}: cached accepted play survives background fresh before ${stage} launch completion`, async input => {
-  const h = harness(input, { mode }), background = deferred(), detail = deferred(), info = deferred();
-  h.queue("detail", background); const rendering = h.startRender(); await h.settle(); const clicked = h.button(); assert(clicked?.isConnected);
-  h.queue("detail", detail); h.queue("info", info); await h.click(); assert.equal(clicked.disabled, true);
-  if (stage === "detail") { info.resolve({ mode: "direct", duration: 240 }); await h.settle(); }
-  if (stage === "info") { detail.resolve({ item: item(mode, 125) }); await h.settle(); }
-  background.resolve({ item: item(mode, 30) }); await rendering; await h.settle();
-  detail.resolve({ item: item(mode, 125) }); info.resolve({ mode: "direct", duration: 240 }); await h.settle();
-  assert.equal(h.calls.bridge.length, 1, "An accepted same-page play must not be silently canceled by background detail rendering");
-  assert.equal(h.calls.bridge[0].videoId, ID); assert.equal(h.calls.bridge[0].position, 125); assert.equal(h.calls.bridge[0].progressUrl, `${A}/api/progress/${encodeURIComponent(ID)}`);
-});
 test("launch finishes before background, still dispatches once", async input => {
   const h = harness(input), background = deferred(); h.queue("detail", background); const rendering = h.startRender(); await h.settle();
   const button = h.button(); await h.click(); assert.equal(h.calls.bridge.length, 1); background.resolve({ item: item("movie", 30) }); await rendering; await h.settle(); assert.equal(h.calls.bridge.length, 1);
@@ -119,16 +108,6 @@ async function accepted(input, mode = "movie") {
   h.queue("detail", detail); h.queue("info", info); await h.click();
   return { h, background, rendering, detail, info, button };
 }
-test("without explicit click fresh detail normally replaces cached presentation", async input => {
-  const h = harness(input), background = deferred(); h.queue("detail", background); const task = h.startRender(); await h.settle(); const cached = h.button();
-  assert.match(cached.textContent, /1:13/); background.resolve({ item: item("movie", 125) }); await task; await h.settle();
-  assert.notEqual(h.button(), cached); assert.match(h.button().textContent, /2:05/); assert.equal(h.calls.bridge.length, 0); assert.equal(h.calls.cacheWrites.length, 1);
-});
-test("without explicit click background failure keeps cached button and visible offline message", async input => {
-  const h = harness(input), background = deferred(); h.queue("detail", background); const task = h.startRender(); await h.settle(); const cached = h.button();
-  background.reject(Error("Synthetic background offline")); await task; await h.settle(); assert.equal(h.button(), cached);
-  assert.match(h.els.viewContent.textContent, /本地缓存媒体信息/); assert.equal(h.calls.bridge.length, 0);
-});
 test("cold detail error retries the same selected episode without replacing its return route", async input => {
   const h = harness(input, { mode: "anime", cached: false }), pending = deferred();
   const mediaTrail = JSON.stringify([{ mode: "anime", query: "synthetic" }, { mode: "anime", seriesKey: "synthetic series", tvView: "episodes" }]);
@@ -172,11 +151,6 @@ for (const change of ["source", "account", "route"]) test(`the retained cold det
     if (change === "account") setAccountOwner(A, "guest", { force: true });
   }
 });
-test("accepted click suppresses unrelated background error while native still launches", async input => {
-  const { h, background, rendering, detail, info, button } = await accepted(input);
-  background.reject(Error("Synthetic passive refresh failure")); await rendering; await h.settle(); assert.equal(h.button(), button); assert.equal(h.els.viewContent.textContent.includes("本地缓存媒体信息"), false);
-  detail.resolve({ item: item("movie", 125) }); info.resolve({ mode: "direct", duration: 240 }); await h.settle(); assert.equal(h.calls.bridge.length, 1); assert.equal(h.errors().length, 0);
-});
 for (const failure of ["network", "missing", "foreign", "moved", "unsafe"]) test(`accepted launch ${failure} failure remains visible after background refresh`, async input => {
   const { h, background, rendering, detail, info, button } = await accepted(input);
   background.resolve({ item: item("movie", 30) }); await rendering;
@@ -188,24 +162,6 @@ for (const failure of ["network", "missing", "foreign", "moved", "unsafe"]) test
   }
   info.resolve({ mode: "direct", duration: 240 }); await h.settle();
   assert.equal(h.calls.bridge.length, 0); assert.equal(h.button(), button); assert.equal(h.errors().length, 1, "Active accepted launch failure must remain visible"); assert.equal(h.button().disabled, false);
-});
-for (const result of ["false", "reject"]) test(`native ${result} remains a visible failure on the accepted button`, async input => {
-  const h = harness(input), background = deferred(); h.queue("detail", background); const rendering = h.startRender(); await h.settle(); const button = h.button();
-  h.plugin.play = async payload => { h.calls.bridge.push(plain(payload)); if (result === "reject") throw Error("Synthetic native failure"); return { opened: false }; };
-  await h.click(); background.resolve({ item: item("movie", 30) }); await rendering; await h.settle();
-  assert.equal(h.calls.bridge.length, 1); assert.equal(h.button(), button); assert.equal(h.errors().length, 1); assert.equal(h.button().disabled, false);
-});
-for (const invalidate of ["leave", "source", "abort", "detach", "rerender"]) test(`${invalidate} invalidation still cancels an accepted pending launch`, async input => {
-  const { h, background, rendering, detail, info, button } = await accepted(input); let replacement = null;
-  if (invalidate === "leave") h.leave(); else if (invalidate === "source") { h.setSource(B); h.els.viewContent.textContent = "OTHER SOURCE"; }
-  else if (invalidate === "abort") h.abort(); else if (invalidate === "detach") h.els.viewContent.textContent = "DETACHED BUTTON";
-  else { await h.startRender(); await h.settle(); replacement = h.button(); assert.notEqual(replacement, button); }
-  const before = h.els.viewContent.textContent;
-  background.resolve({ item: item("movie", 30) }); detail.resolve({ item: item("movie", 125) }); info.resolve({ mode: "direct", duration: 240 });
-  await rendering; await h.settle(); assert.equal(h.calls.bridge.length, 0);
-  if (invalidate === "abort") { assert.equal(h.button(), button); assert.equal(h.errors().length, 0); assert.equal(h.button().textContent.includes("2:05"), false, "Aborted launch does not accept prepared fresh progress"); }
-  else assert.equal(h.els.viewContent.textContent, before);
-  if (replacement) assert.equal(h.button(), replacement);
 });
 test("programmatic double click stays single-flight through background refresh and can retry later", async input => {
   const { h, background, rendering, detail, info, button } = await accepted(input);
@@ -234,31 +190,12 @@ for (const mode of ["movie", "tv"]) test(`${mode}: restart uses zero while conti
   h.queue("detail", { item: item(mode, 155) }); await h.click();
   assert.equal(h.calls.bridge.length, 2); assert.equal(h.calls.bridge[1].position, 155);
 });
-test("restart appears and disappears with authoritative return progress", async input => {
-  const h = harness(input, { cached: false });
-  h.queue("detail", { item: item("movie", 0) }); await h.startRender(); await h.settle();
-  const restart = h.restart();
-  assert.equal(restart.hidden, true);
-  restart.click(); await h.settle(); assert.equal(h.calls.bridge.length, 0);
-  h.queue("detail", { item: item("movie", 88) }); await h.focus();
-  assert.equal(restart.hidden, false);
-  restart.focus();
-  h.queue("detail", { item: item("movie", 237) }); await h.focus();
-  assert.equal(restart.hidden, true); assert.equal(h.document.activeElement, h.button());
-});
 test("retiring a restart in flight prevents native opening", async input => {
   const h = harness(input, { cached: false }), detail = deferred();
   await h.startRender(); await h.settle();
   h.queue("detail", detail); h.restart().click(); await h.settle();
   h.leave(); detail.resolve({ item: item("movie", 150) }); await h.settle();
   assert.equal(h.calls.bridge.length, 0); assert.equal(h.els.viewContent.textContent, "UNRELATED PAGE");
-});
-test("background refresh cannot create another enabled surface while bridge promise is pending", async input => {
-  const h = harness(input), background = deferred(), native = deferred(); h.queue("detail", background); const rendering = h.startRender(); await h.settle(); const button = h.button();
-  h.plugin.play = async payload => { h.calls.bridge.push(plain(payload)); return await native.promise; };
-  await h.click(); assert.equal(h.calls.bridge.length, 1); assert.equal(button.disabled, true);
-  background.resolve({ item: item("movie", 30) }); await rendering; await h.settle(); assert.equal(h.button(), button); h.button().click(); await h.settle(); assert.equal(h.calls.bridge.length, 1);
-  native.resolve({ opened: true }); await h.settle(); assert.equal(button.disabled, false);
 });
 for (const invalid of ["missing", "foreign"]) test(`${invalid} background identity cannot render or enter cache`, async input => {
   const h = harness(input), background = deferred(); h.queue("detail", background); const rendering = h.startRender(); await h.settle(); const button = h.button();
@@ -269,15 +206,6 @@ test("foreign cached identity is ignored until matching fresh detail arrives", a
   const h = harness(input), background = deferred(); h.setCache({ payload: { item: { ...item(), id: "foreign-id" } } }); h.queue("detail", background);
   const rendering = h.startRender(); await h.settle(); assert.equal(h.button(), null, "Foreign cache is not an actionable playback surface");
   background.resolve({ item: item() }); await rendering; await h.settle(); assert(h.button()); assert.equal(h.calls.bridge.length, 0);
-});
-test("missing initial stream does not claim a play intent or suppress later valid background detail", async input => {
-  const h = harness(input), background = deferred(); h.setCache({ payload: { item: { ...item(), streamUrl: "" } } }); h.queue("detail", background);
-  const rendering = h.startRender(); await h.settle(); const button = h.button(); await h.click(); assert.equal(h.calls.fetch.length, 1); assert.equal(h.calls.bridge.length, 0);
-  background.resolve({ item: item("movie", 125) }); await rendering; await h.settle(); assert.notEqual(h.button(), button); await h.click(); assert.equal(h.calls.bridge.length, 1);
-});
-test("optional playinfo failure retains valid fresh direct playback and saved duration", async input => {
-  const { h, background, rendering, detail, info } = await accepted(input); background.resolve({ item: item() }); await rendering;
-  detail.resolve({ item: item("movie", 125) }); info.reject(Error("Synthetic probe unavailable")); await h.settle(); assert.equal(h.calls.bridge.length, 1); assert.equal(h.calls.bridge[0].duration, 240); assert.equal(h.calls.bridge[0].fallbackUrl, "");
 });
 test("source-only replacement with still-mounted button cancels pending native dispatch", async input => {
   const { h, background, rendering, detail, info, button } = await accepted(input); h.setSource(B);

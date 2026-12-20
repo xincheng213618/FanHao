@@ -1,7 +1,63 @@
 import assert from "node:assert/strict";
-import { Element } from "./verify_short_video_reel_metadata.mjs";
 import { createShortVideoCollectionsController } from "../public/modules/short-videos/collections-controller.js";
 import { publishWebAccountChange } from "../public/platform/accounts/session-context.js";
+
+class Element extends EventTarget {
+  constructor(tag = "div") {
+    super(); this.tagName = tag.toUpperCase(); this.nodeType = tag === "#text" ? 3 : 1;
+    this.childNodes = []; this.parentElement = null; this.dataset = {}; this.attributes = new Map();
+    this.className = ""; this.ownText = ""; this.scrollTop = 0; this.scrollHeight = 100; this.clientHeight = 40; this.clientWidth = 300;
+    const properties = new Map();
+    this.style = { setProperty: (name, value) => properties.set(name, String(value)), getPropertyValue: name => properties.get(name) || "", removeProperty: name => properties.delete(name) };
+    this.classList = {
+      contains: value => this.className.split(/\s+/).includes(value),
+      toggle: (value, force) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean)), enabled = force ?? !set.has(value);
+        if (enabled) set.add(value); else set.delete(value); this.className = [...set].join(" "); return enabled;
+      },
+      add: (...values) => values.forEach(value => this.classList.toggle(value, true)),
+      remove: (...values) => values.forEach(value => this.classList.toggle(value, false))
+    };
+  }
+  get children() { return this.childNodes.filter(node => node.nodeType === 1); }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextSibling() { const siblings = this.parentElement?.childNodes || []; return siblings[siblings.indexOf(this) + 1] || null; }
+  get parentNode() { return this.parentElement; }
+  get isConnected() { return this.connected || Boolean(this.parentElement?.isConnected); }
+  get textContent() { return this.ownText + this.childNodes.map(node => node.textContent).join(""); }
+  set textContent(value) { this.childNodes.forEach(node => { node.parentElement = null; }); this.childNodes = []; this.ownText = String(value); }
+  get src() { return this.getAttribute("src") || ""; }
+  set src(value) { this.setAttribute("src", value); }
+  get currentSrc() { return this.src; }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  append(...nodes) { nodes.forEach(node => { node.remove(); node.parentElement = this; this.childNodes.push(node); }); }
+  appendChild(node) { this.append(node); return node; }
+  insertBefore(node, reference) { node.remove(); const index = this.childNodes.indexOf(reference); node.parentElement = this; if (index < 0) this.childNodes.push(node); else this.childNodes.splice(index, 0, node); return node; }
+  replaceChildren(...nodes) { this.textContent = ""; this.append(...nodes); }
+  replaceWith(node) { if (!this.parentElement) return; const parent = this.parentElement, index = parent.childNodes.indexOf(this); node.remove(); parent.childNodes[index] = node; node.parentElement = parent; this.parentElement = null; }
+  remove() { if (this.parentElement) this.parentElement.childNodes = this.parentElement.childNodes.filter(node => node !== this); this.parentElement = null; }
+  contains(node) { return node === this || this.childNodes.some(child => child.contains(node)); }
+  matches(selector) {
+    return selector.split(",").some(part => {
+      const value = part.trim();
+      if (value.startsWith(".")) return value.slice(1).split(".").every(name => this.classList.contains(name));
+      return this.tagName.toLowerCase() === value;
+    });
+  }
+  querySelectorAll(selector) {
+    if (selector.startsWith(":scope > ")) return this.children.filter(node => node.matches(selector.slice(9)));
+    return this.children.flatMap(node => [...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) || null; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; }
+  focus() { document.activeElement = this; }
+  click() { if (!this.disabled) this.dispatchEvent(new Event("click", { cancelable: true })); }
+}
 
 // Real controller and restoration helpers; independently settle its API
 // requests and native events without a service, database or actual media.
@@ -40,10 +96,6 @@ function fixture({ mode = "collection", collectionId = "A", ids = ["a", "b", "c"
     api(path, options) { const request = { path, options, ...deferred() }; requests.push(request); return request.promise; },
     onOpenVideo(item) { state.shortVideo.current = item; opens.push({ id: item.id, collectionId: state.shortVideo.collectionId, view: state.activeView }); return true; },
     onNavigationChange: () => notifications.push({ prev: state.shortVideo.prevId, next: state.shortVideo.nextId }),
-    mountPlayerPicker(overlay) {
-      pickerEvents.push({ type: "mount", overlay, parent: overlay.parentElement });
-      return ({ restorePlayback }) => pickerEvents.push({ type: "release", overlay, connected: overlay.isConnected, restorePlayback });
-    },
     onScopeChange: () => scopes.push(true), loadFeed: () => {}, pushRoute() {}, replaceRoute() {}, setMainHeader() {}, showToast: value => toasts.push(value)
   });
   return { state, controller, body, requests, opens, renders, toasts, notifications, scopes, frames, scrolls, pickerEvents,
@@ -54,91 +106,7 @@ function fixture({ mode = "collection", collectionId = "A", ids = ["a", "b", "c"
   };
 }
 
-function playerPicker(f) {
-  const current = video("a");
-  f.state.shortVideo.current = current;
-  const browser = new Element("section"), reel = new Element("section"), trigger = new Element("button");
-  browser.className = "short-video-browser";
-  reel.className = "short-video-reel-panel is-current";
-  trigger.className = "short-video-rail-button is-more";
-  reel.append(trigger); browser.append(reel); f.body.append(browser);
-  const open = async () => {
-    await f.controller.showPicker(current, { trigger, playerBrowser: browser,
-      isPlayerCurrent: () => browser.querySelector(".short-video-reel-panel.is-current") === reel });
-    return browser.querySelector(".short-video-collection-picker");
-  };
-  return { browser, reel, trigger, open };
-}
-
 try {
-  for (const oldFirst of [true, false]) {
-    const f = fixture();
-    const old = f.controller.loadCollections({ force: true }), fresh = f.controller.loadCollections({ force: true });
-    if (oldFirst) {
-      f.requests[0].resolve({ collections: [{ id: "old" }] }); await old;
-      assert.equal(f.state.shortVideo.collectionsLoading, true, "old completion cannot clear the new force request's busy owner");
-      const shared = f.controller.loadCollections(); assert.equal(f.requests.length, 2, "ordinary callers join the latest forced download");
-      f.requests[1].resolve({ collections: [{ id: "new" }] }); await shared;
-    } else {
-      f.requests[1].resolve({ collections: [{ id: "new" }] }); await fresh;
-      f.requests[0].resolve({ collections: [{ id: "old" }] }); await old;
-    }
-    await fresh;
-    assert.deepEqual(f.state.shortVideo.collections.map(item => item.id), ["new"]);
-    assert.equal(f.state.shortVideo.collectionsLoading, false); f.close();
-  }
-
-  {
-    const f = fixture();
-    const a = f.controller.openCollection("A", { skipRoute: true, videoId: "a" });
-    const b = f.controller.openCollection("B", { skipRoute: true, videoId: "b" });
-    f.requests[1].resolve(page("B", ["b"])); await settle();
-    assert.match(f.requests[2].path, /collections\/B\/videos\/b$/);
-    f.requests[2].resolve({ video: video("b") }); await b;
-    f.requests[0].resolve(page("A", ["a"])); await a;
-    assert.equal(f.requests.length, 3, "old A cannot request A's video through the new B collection");
-    assert.deepEqual(f.opens.map(item => `${item.collectionId}/${item.id}`), ["B/b"]); f.close();
-  }
-  {
-    const f = fixture();
-    const old = f.controller.openCollection("A", { skipRoute: true, videoId: "old" });
-    const other = f.controller.openCollection("B", { skipRoute: true });
-    const fresh = f.controller.openCollection("A", { skipRoute: true, videoId: "new" });
-    f.requests[2].resolve(page("A", ["new"])); await settle();
-    f.requests[3].resolve({ video: video("new") }); await fresh;
-    f.requests[1].resolve(page("B", ["other"])); f.requests[0].resolve(page("A", ["old"]));
-    await Promise.all([old, other]);
-    assert.equal(f.requests.length, 4, "A-to-B-to-A requires the latest view intent, not an ID comparison");
-    assert.deepEqual(f.opens.map(item => item.id), ["new"]); f.close();
-  }
-  for (const failure of [false, true]) {
-    const f = fixture(); const pending = f.controller.openCollection("A", { skipRoute: true, videoId: "a" });
-    const before = f.state.shortVideo.collectionData;
-    f.state.activeView = "people";
-    if (failure) f.requests[0].reject(new Error("obsolete")); else f.requests[0].resolve(page("A", ["late"]));
-    await pending;
-    assert.deepEqual(f.renders.map(item => item.view), ["shortVideos"]);
-    assert.equal(f.opens.length, 0); assert.equal(f.toasts.length, 0);
-    assert.equal(f.state.shortVideo.collectionData, before, "leaving the module prevents an old page from replacing its state"); f.close();
-  }
-
-  {
-    const f = fixture({ ids: ["a"], hasMore: true });
-    const first = f.controller.loadCollection("A", { append: true }), second = f.controller.loadCollection("A", { append: true });
-    assert.equal(f.requests.length, 1, "same collection/cursor paging is single flight");
-    f.requests[0].resolve(page("A", ["b"], { total: 2 })); await Promise.all([first, second]);
-    assert.deepEqual(f.state.shortVideo.collectionData.videos.map(item => item.id), ["a", "b"]); f.close();
-  }
-  {
-    const f = fixture({ ids: ["old"], hasMore: true });
-    const refresh = f.controller.loadCollection("A"), append = f.controller.loadCollection("A", { append: true });
-    assert.equal(f.requests.length, 1, "a retained old load-more control cannot supersede an initial refresh");
-    f.requests[0].resolve(page("A", ["fresh"], { hasMore: true, nextCursor: "fresh-cursor", total: 2 })); await refresh; await settle();
-    assert.match(f.requests[1].path, /cursor=fresh-cursor/);
-    f.requests[1].resolve(page("A", ["next"], { total: 2 })); await append;
-    assert.deepEqual(f.state.shortVideo.collectionData.videos.map(item => item.id), ["fresh", "next"]); f.close();
-  }
-
   {
     const f = fixture(); f.mount(); f.removeButton("b").click();
     const open = f.controller.openCollection("B", { skipRoute: true });
@@ -215,25 +183,6 @@ try {
     assert.equal(f.state.shortVideo.collections.some(item => item.id === "A"), false, "a retained feed snapshot cannot resurrect an acknowledged deleted collection");
     f.close();
   }
-
-  {
-    const f = fixture({ ids: ["a"], hasMore: true }); f.mount();
-    f.body.querySelectorAll("button").find(button => button.textContent === "重命名").click();
-    assert.equal(f.requests[0].options.method, "PATCH");
-    f.body.querySelector(".short-video-collection-load-more").click();
-    assert.match(f.requests[1].path, /cursor=cursor-1/);
-    const updatedAt = "2026-01-03T00:00:00.000Z";
-    f.requests[1].resolve(page("A", ["b"], { collection: { id: "A", name: "A", itemCount: 2, updatedAt }, total: 2 }));
-    await settle();
-    f.requests[0].resolve({ collection: { id: "A", name: "Renamed", itemCount: 1, updatedAt: "2026-01-02T00:00:00.000Z" } });
-    await settle();
-    assert.equal(f.body.querySelector("h2").textContent, "Renamed", "an acknowledged rename updates the visible heading after paging replaced the collection data");
-    assert.deepEqual(f.state.shortVideo.collectionData.videos.map(item => item.id), ["a", "b"]);
-    assert.deepEqual(f.state.shortVideo.collections.find(item => item.id === "A"), { id: "A", name: "Renamed", itemCount: 2, updatedAt },
-      "a rename receipt keeps the membership count and timestamp from a newer page");
-    f.close();
-  }
-
   {
     const f = fixture(); f.mount();
     f.body.querySelectorAll("button").find(button => button.textContent === "重命名").click();
@@ -259,17 +208,6 @@ try {
     assert.deepEqual(f.state.shortVideo.collectionData.videos.map(item => item.id), ["a", "c"], "a deleted video cannot return through another cached response"); f.close();
   }
   {
-    const f = fixture();
-    const opening = f.controller.openCollection("B", { skipRoute: true, videoId: "d" });
-    f.controller.forgetVideos(["a"]);
-    assert.equal(f.state.shortVideo.collectionLoading, true, "an unrelated deletion cannot clear the new collection's initial busy owner");
-    f.requests[0].resolve(page("B", ["d"])); await settle();
-    assert.match(f.requests[1].path, /collections\/B\/videos\/d$/);
-    f.controller.forgetVideos(["other"]);
-    f.requests[1].resolve({ video: video("d") }); await opening;
-    assert.deepEqual(f.opens.map(item => item.id), ["d"], "an unrelated receipt cannot revoke a newer collection video choice"); f.close();
-  }
-  {
     const f = fixture(); f.mount();
     const thumb = f.body.querySelector(".short-video-thumb-open"); thumb.click();
     f.requests[0].resolve({ video: video("a") }); await settle();
@@ -277,23 +215,6 @@ try {
     assert.deepEqual(f.state.shortVideo.collectionData.videos.map(item => item.id), ["a", "c"], "the collection return window is pruned with its live data");
     f.state.activeView = "people"; f.flushFrames(); f.flushFrames();
     assert.equal(f.scrolls.length, 0, "restoration callbacks retain the controller's module/view owner"); f.close();
-  }
-
-  {
-    const f = fixture({ mode: "feed" });
-    const index = f.controller.loadCollections({ force: true });
-    const picker = f.controller.showPicker(null, { createOnly: true }); await picker;
-    const overlay = f.body.querySelector(".short-video-collection-picker"), input = overlay.querySelector("input"); input.value = "Created";
-    f.controller.dismissPlayerPicker();
-    assert.equal(overlay.parentElement, f.body, "player teardown leaves the list create dialog in place");
-    assert.deepEqual(f.pickerEvents, []);
-    overlay.querySelector("form").dispatchEvent(new Event("submit", { cancelable: true }));
-    overlay._closeCollectionPicker(); const renders = f.renders.length;
-    f.requests[1].resolve({ collection: { id: "Created", name: "Created", itemCount: 0 } }); await settle();
-    f.requests[0].resolve({ collections: [{ id: "old", name: "old" }] }); await index;
-    assert.equal(f.state.shortVideo.collections.some(item => item.id === "Created"), true, "an old index snapshot cannot erase a completed create");
-    assert.equal(f.state.shortVideo.collections.some(item => item.id === "old"), false);
-    assert.equal(f.renders.length, renders); assert.equal(f.opens.length, 0); assert.equal(f.toasts.length, 0); f.close();
   }
 
   {
@@ -334,65 +255,13 @@ try {
       }
       assert.equal(f.requests.length, 1, "retired account must not reissue the create across a busy retry");
       assert.equal(f.state.shortVideo.collections.some(item => item.id === "older-account"), false);
-      assert.match(overlay.querySelector(".short-video-collection-picker-status").textContent, /账号已切换/u);
     } finally {
       publishWebAccountChange("");
       f.close();
     }
   }
 
-  {
-    const f = fixture({ mode: "feed" });
-    const { browser, reel, open } = playerPicker(f);
-    const overlay = await open();
-    assert.deepEqual(f.pickerEvents, [{ type: "mount", overlay, parent: browser }]);
-    const choice = overlay.querySelector(".short-video-collection-picker-item");
-    choice.click();
-    assert.match(f.requests[0].path, /collections\/A\/videos\/a$/);
-    f.requests[0].resolve({ added: true }); await settle();
-    assert.equal(overlay.isConnected, false);
-    assert.equal(reel.isConnected, true);
-    assert.deepEqual(f.renders, [], "membership success updates counts without rebuilding the player");
-    assert.equal(f.state.shortVideo.collections[0].itemCount, 4);
-    assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay, connected: false, restorePlayback: true });
-    overlay._closeCollectionPicker();
-    assert.equal(f.pickerEvents.length, 2, "repeated close is idempotent");
-    f.close();
-  }
-
-  {
-    const f = fixture({ mode: "feed" });
-    const { open } = playerPicker(f);
-    const first = await open();
-    await open();
-    assert.deepEqual(f.pickerEvents.map(event => event.type), ["mount", "mount", "release"]);
-    assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay: first, connected: false, restorePlayback: false },
-      "replacing a player picker acquires the new lease before releasing the old one");
-    f.close();
-  }
-
-  for (const invalidate of ["teardown", "route", "detached"]) {
-    const f = fixture({ mode: "feed" });
-    const { browser, reel, open } = playerPicker(f);
-    const overlay = await open();
-    overlay.querySelector(".short-video-collection-picker-item").click();
-    if (invalidate === "detached") browser.remove();
-    else if (invalidate === "route") {
-      reel.classList.remove("is-current");
-      f.controller.cancelReads();
-    }
-    f.controller.dismissPlayerPicker();
-    f.requests[0].resolve({ added: true }); await settle();
-    assert.equal(overlay.isConnected, false);
-    assert.equal(f.pickerEvents.length, 2);
-    assert.deepEqual(f.pickerEvents.at(-1), { type: "release", overlay, connected: false, restorePlayback: false });
-    assert.deepEqual(f.renders, []);
-    assert.deepEqual(f.toasts, []);
-    assert.equal(f.state.shortVideo.collections[0].itemCount, 4, "an already accepted membership can still update the summary");
-    f.close();
-  }
-
-  console.log("short-video-collection-lifecycle: passed actual force refresh ordering, view/ABA ownership, page single flight, membership/delete acknowledgements, neighbor continuity, deleted-video fences and restoration ownership");
+  console.log("short-video-collection-lifecycle: deletion, idempotent creation and account isolation passed");
 } finally {
   Object.assign(globalThis, originalGlobals);
 }

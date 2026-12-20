@@ -9,13 +9,9 @@ sources:
   - tests/run_verification.mjs
   - tests/verify_native_short_video_actions.mjs
   - tests/verify_android_short_video_list_lifecycle.mjs
-  - tests/verify_android_short_video_back.mjs
-  - tests/verify_android_short_video_suggestions.mjs
-  - tests/verify_android_storage_metrics.mjs
-  - tests/verify_android_mobile_action_sheet.mjs
-  - android-client/www/js/mobile-action-sheet.js
-  - tests/verify_android_media_viewer.mjs
-  - android-client/www/js/media-viewer.js
+  - tests/verify_native_short_video_paging.mjs
+  - tests/verify_native_short_video_http.mjs
+  - tests/verify_short_video_client_structure.mjs
   - tests/verify_android_music_selection_overlap.mjs
   - tests/verify_android_novel_list_rendering.mjs
   - tests/verify_android_manga_resume_in_place.mjs
@@ -39,7 +35,7 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 | `npm run verify:android-startup-browser` | 私有 Chromium 和合成接口验证 Android 冷启动、离线恢复、切换服务器及冷重启缓存。可用 `-- --android-startup=surface` 等参数单独复查，缓存版本文件保持原样。 |
 | `npm run verify:short-video-client` | 短视频客户端检查入口；包含下述原生 JVM fixture，但不覆盖整个 Android 应用。 |
 | `npm run verify:android-release` | 发布所需的工作流、鉴权、写权限、安全、Gradle 配置和导入门禁；不包含所有 Android UI 回归。 |
-| `npm run verify:android-full` | 显式运行完整 Android 客户端、system control、作品移动、小说 UI、短视频原生、安全、鉴权和导入回归；runner 会把重复的缓存同步和叶子检查去重。 |
+| `npm run verify:android-full` | 组合执行 Android 客户端、启动恢复、系统控制、作品移动、短视频原生、安全、鉴权和导入检查。验证器会合并重复的缓存同步和子命令。 |
 
 `verify:android-security` 直接检查当前源码，并在临时工程中验证 Capacitor 配置。`verify:android-client` 和 `verify:short-video-client` 会先运行 `sync:cache`，改写需要更新的 Android Web 缓存版本引用。APK 构建会自动同步缓存引用和打包资源。
 
@@ -51,18 +47,13 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 
 - 准备包含 `javac` 与 `java` 的 JDK。可通过 `JAVA_HOME` 指定 JDK 21，Windows 下的短视频检查也会查找已安装的 Android OpenJDK 21。
 - 短视频 actions 验证需要本地 Android platform 的 `android.jar`，可通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 定位 SDK。
-- 短视频 actions验证需要 Gradle 缓存中的 `org.json:json` JAR；缓存根由 `GRADLE_USER_HOME` 或用户目录下的 `.gradle` 决定。这些 fixture 不自动下载缺失 JAR。
+- 短视频操作验证需要 Gradle 缓存中的 `org.json:json` JAR。缓存根由 `GRADLE_USER_HOME` 或用户目录下的 `.gradle` 决定。脚本不会自动下载缺失的 JAR。
 
 ## 短视频受控验证的覆盖边界
 
-短视频验证按下面的边界解读。
-
-- JavaScript 检查播放入口传给原生桥的查询、来源、起始作品、翻页偏移和首批作品。作者切换、离页和同一地址重新请求时，过期结果不能触发播放或覆盖缓存。
-- JVM 检查分页取消与重试、HTTP 响应读取、账号作用域、操作回执与删除恢复。
+- Android 列表离线时可以查看缓存作品，但缓存条目不能决定原生播放器的下一页。网络恢复后从首屏重试，失败保留原列表，切换服务器后丢弃原服务器的迟到结果。
+- 播放入口核对传给原生桥的作品、查询条件和分页位置。宿主 JVM 检查分页取消与重试、HTTP 响应读取、账号作用域、操作回执与删除恢复。
 - Activity 生命周期、滑动与图片采样、封面和视频预取、Media3 音频与解码、断点恢复、原生下载权限和系统回收后的行为需要在设备上核验。
-- Android 短视频列表验证执行实际页面工厂与控制器，检查离开模块后迟到的分页、刷新及失败回调不再更新页面，并保留重新进入和正常追加行为。
-- 排序弹层检查返回时优先关闭当前弹层，保留底层读取，并拒绝旧控件操作。系统返回键仍需真机验收。
-- 搜索建议验证执行实际页面与搜索控制器，在受控定时器和 API 下检查请求乱序、失焦、离页、来源切换以及旧建议按钮失效，保留正常搜索、历史和作者筛选。
 
 执行会创建并清理临时目录与编译产物，部分 fixture 会写入测试状态或使用本机 HTTP 服务。它们不构建 APK，也不替代 Android 真机验收。浏览器定位、临时服务和结果报告要求见[验证矩阵](verification.md)。
 
@@ -70,9 +61,6 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 
 | 命令 | 覆盖与边界 |
 | --- | --- |
-| `npm run verify:android-storage-metrics` | 在受控 DOM 和合成数据中区分已获取的零字节与缺失或异常的存储指标，核对非零值和计数。不读取真实存储。 |
-| `npm run verify:android-mobile-sheets` | 检查共享操作面板和设置面板的关闭顺序、确认框返回、历史导航以及过期回调失效。使用受控 DOM 和导航，不执行真实设置写入。 |
-| `npm run verify:android-media-viewer` | 在私有 Chromium 中操作当前预览器，检查图片加载、失败重试、切换、关闭后旧回调失效及头像预览。仅使用合成图片，读屏与真机体验需另测。 |
 | `npm run verify:android-music` | 打开合成曲库并选曲播放。私有 Chromium 使用内存生成的 WAV。 |
 | `npm run verify:android-novels` | 检查小说列表、阅读位置、本地导入和存储迁移。 |
 | `npm run verify:android-photos` | 查看照片合集与图片，重新进入漫画并续读。 |

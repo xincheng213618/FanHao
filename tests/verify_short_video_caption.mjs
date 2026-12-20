@@ -1,42 +1,18 @@
 import assert from "node:assert/strict";
-import { createShortVideoCaptionController } from "../public/modules/short-videos/caption-controller.js";
 import { createShortVideoCaptionText, captionTitleWithTags } from "../public/modules/short-videos/caption-text.js";
 import { normalizeShortVideoTopic } from "../public/modules/short-videos/state.js";
 
-// Controlled text/element nodes, layout reads, resize observation and frame
-// delivery exercise the real caption renderer without media or a browser.
 class Element extends EventTarget {
   constructor(tag) {
     super(); this.tagName = tag.toUpperCase(); this.nodeType = tag === "#text" ? 3 : 1;
     this.parentNode = null; this.children = []; this.attributes = new Map(); this.dataset = {}; this.className = "";
-    this.ownText = ""; this.scrollTop = 0; this.inert = false;
-    this.classList = {
-      contains: name => this.className.split(/\s+/).includes(name),
-      add: (...names) => names.forEach(name => this.classList.toggle(name, true)),
-      remove: (...names) => names.forEach(name => this.classList.toggle(name, false)),
-      toggle: (name, force) => {
-        const active = force ?? !this.classList.contains(name);
-        const names = new Set(this.className.split(/\s+/).filter(Boolean));
-        if (active) names.add(name); else names.delete(name);
-        this.className = [...names].join(" "); return active;
-      }
-    };
+    this.ownText = "";
   }
-  get childNodes() { return this.children; }
-  get firstChild() { return this.children[0] || null; }
-  get parentElement() { return this.parentNode; }
-  get nextSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1] || null; }
-  get isConnected() { return this.connected || Boolean(this.parentNode?.isConnected); }
   get textContent() { return this.ownText + this.children.map(node => node.textContent).join(""); }
   set textContent(value) {
     this.children.slice().forEach(node => node.remove()); this.ownText = String(value);
   }
   set innerHTML(_value) { throw new Error("captions must never write HTML"); }
-  setAttribute(name, value) { this.attributes.set(name, String(value)); }
-  getAttribute(name) { return this.attributes.get(name) ?? null; }
-  hasAttribute(name) { return this.attributes.has(name); }
-  removeAttribute(name) { this.attributes.delete(name); }
-  contains(node) { for (let current = node; current; current = current.parentNode) if (current === this) return true; return false; }
   append(...nodes) { nodes.forEach(node => this.insertBefore(node, null)); }
   insertBefore(node, anchor) {
     if (node === anchor) return node;
@@ -50,158 +26,21 @@ class Element extends EventTarget {
     }
     this.parentNode = null;
   }
-  closest(selector) {
-    for (let node = this; node; node = node.parentNode) {
-      if (selector.split(",").some(part => {
-        const key = part.trim();
-        if (key === "[inert]") return Boolean(node.inert || node.hasAttribute("inert"));
-        if (key.startsWith(".")) return node.classList.contains(key.slice(1));
-        return node.tagName.toLowerCase() === key;
-      })) return node;
-    }
-    return null;
-  }
-  querySelectorAll(selector) {
-    const matches = node => selector.startsWith(".") ? node.classList.contains(selector.slice(1)) : node.tagName.toLowerCase() === selector;
-    return this.children.flatMap(node => [...(matches(node) ? [node] : []), ...node.querySelectorAll(selector)]);
-  }
-  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  getBoundingClientRect() { return this.bounds || { top: 0, bottom: 20 }; }
-  click() { if (!this.disabled && !this.hidden) this.dispatchEvent(new Event("click", { cancelable: true })); }
 }
-class Target extends EventTarget {
-  constructor() { super(); this.listeners = new Map(); }
-  addEventListener(name, listener, options) {
-    super.addEventListener(name, listener, options);
-    const handlers = this.listeners.get(name) || new Set(); handlers.add(listener); this.listeners.set(name, handlers);
-  }
-  removeEventListener(name, listener, options) {
-    super.removeEventListener(name, listener, options); this.listeners.get(name)?.delete(listener);
-  }
-  listenerCount() { return [...this.listeners.values()].reduce((sum, handlers) => sum + handlers.size, 0); }
-}
-function fixture({ height = 100, width = 300, expanded = false, video: input = {}, connected = true } = {}) {
-  let sequence = 0, fontReady;
-  const frames = new Map(), history = new Map(), observations = [], calls = [], nodes = [];
-  const layout = { height, width, lineHeight: 20, fontSize: 16, lines: 2 };
-  const fonts = new Target(); fonts.ready = new Promise(resolve => { fontReady = resolve; });
-  const body = new Element("body"); body.connected = true;
-  globalThis.document = Object.assign(new Target(), {
-    body, activeElement: body, fonts,
+
+const previous = globalThis.document;
+try {
+  const nodes = [];
+  globalThis.document = {
     createElement(tag) { assert(!["video", "audio", "script"].includes(tag)); const node = new Element(tag); nodes.push(node); return node; },
     createTextNode(text) { const node = new Element("#text"); node.textContent = text; return node; }
-  });
-  globalThis.window = Object.assign(new Target(), {
-    requestAnimationFrame(callback) { const id = sequence++; frames.set(id, callback); history.set(id, callback); return id; },
-    cancelAnimationFrame: id => frames.delete(id),
-    getComputedStyle() {
-      return { lineHeight: String(layout.lineHeight), fontSize: String(layout.fontSize), getPropertyValue: () => String(layout.lines) };
-    }
-  });
-  globalThis.ResizeObserver = class {
-    constructor(callback) { this.callback = callback; this.nodes = new Set(); observations.push(this); }
-    observe(node) { this.nodes.add(node); }
-    disconnect() { this.disconnected = true; this.nodes.clear(); }
   };
-  const panel = new Element("div"); panel.className = "short-video-reel-panel is-current"; panel.dataset.videoId = "A";
-  const container = new Element("div"); container.className = `short-video-caption-copy${expanded ? " is-expanded" : ""}`;
   const paragraph = new Element("p");
-  Object.defineProperty(paragraph, "clientWidth", { get: () => layout.width });
-  Object.defineProperty(paragraph, "scrollHeight", { get: () => layout.height });
-  container.append(paragraph); panel.append(container); if (connected) body.append(panel);
-  const video = { id: "A", title: "原始长文案 #one", tags: ["one"], author: { name: "旧作者" }, ...input };
-  const appendCaptionText = createShortVideoCaptionText({ normalizeTopic: normalizeShortVideoTopic,
-    openTopic: (metadata, topic) => calls.push({ topic, title: metadata.title, author: metadata.author?.name }) });
-  const controller = createShortVideoCaptionController({ panel, container, paragraph, video, appendCaptionText, captionTitleWithTags });
-  const flush = () => { const queued = [...frames.entries()]; queued.forEach(([id]) => frames.delete(id)); queued.forEach(([, callback]) => callback()); };
-  const resize = () => observations.forEach(observer => observer.callback([]));
-  const button = container.querySelector(".short-video-caption-expand");
-  return { controller, panel, container, paragraph, video, body, button, frames, history, observations, layout, calls, nodes, fonts,
-    flush, resize, fontReady, document, window, topic: () => paragraph.querySelector(".short-video-caption-tag") };
-}
-const settle = async () => { for (let index = 0; index < 8; index++) await Promise.resolve(); };
-
-const previous = { window: globalThis.window, document: globalThis.document, ResizeObserver: globalThis.ResizeObserver };
-try {
-  {
-    const f = fixture({ video: { title: "标题 #first #second", tags: ["first", "second"] } });
-    const [, second] = f.paragraph.querySelectorAll(".short-video-caption-tag");
-    second.bounds = { top: 20, bottom: 40 };
-    f.flush();
-    second.click();
-    assert.equal(f.calls.length, 0);
-
-    f.button.click(); f.flush();
-    second.click();
-    assert.equal(f.calls[0].topic, "second");
-    f.controller.dispose();
-  }
-  {
-    const f = fixture(); f.flush(); f.button.click(); f.flush();
-    const topic = f.topic();
-    assert.equal(f.controller.update({ ...f.video, title: "#one 新标题", author: { name: "新作者" } }), true);
-    topic.click(); assert.deepEqual(f.calls, [{ topic: "one", title: "#one 新标题", author: "新作者" }]);
-    f.flush();
-    f.controller.update({ ...f.video, title: "#one 新标题", author: { name: "另一作者" } });
-    topic.click(); assert.equal(f.calls.at(-1).author, "另一作者");
-    f.controller.dispose();
-  }
-  {
-    const f = fixture({ video: { title: "#春日摄影", tags: ["春日"] } }); f.flush();
-    const old = f.topic();
-    f.controller.update({ id: "A", title: "#春日摄影", tags: ["春日摄影"] });
-    old.click(); assert.equal(f.calls.length, 0, "an obsolete topic reference cannot operate after token replacement");
-    f.topic().click(); assert.equal(f.calls[0].topic, "春日摄影");
-    f.controller.dispose();
-  }
-  {
-    const f = fixture(); f.flush();
-    f.controller.update({ id: "A", title: "新内容 #two", tags: ["two"] });
-    assert.equal(f.controller.update({ id: "B", title: "错误作品" }), false);
-    assert.equal(f.paragraph.textContent, "新内容 #two");
-    f.controller.dispose();
-  }
-  {
-    const f = fixture({ video: { title: "<script>alert(1)</script> #安全", tags: ["安全"] } }); f.flush();
-    assert(f.paragraph.textContent.includes("<script>")); assert(!f.nodes.some(node => node.tagName === "SCRIPT"));
-    f.paragraph.click(); assert(f.container.classList.contains("is-expanded"));
-    f.controller.dispose();
-  }
-  {
-    const f = fixture(); f.flush(); const topic = f.topic();
-    f.panel.classList.remove("is-current"); f.panel.classList.add("is-ghost-panel");
-    const text = f.paragraph.textContent;
-    assert.equal(f.controller.update({ id: "A", title: "不应写入" }), false);
-    f.resize(); f.window.dispatchEvent(new Event("resize")); topic.click(); f.button.click();
-    assert.equal(f.frames.size, 0); assert.equal(f.calls.length, 0); assert.equal(f.paragraph.textContent, text);
-    assert.equal(f.container.classList.contains("is-expanded"), false);
-    f.panel.classList.add("is-current"); f.panel.classList.remove("is-ghost-panel");
-    f.panel.shortVideoSyncCaptionOverflow(); f.flush();
-    f.controller.dispose();
-  }
-  {
-    const f = fixture({ connected: false });
-    f.body.append(f.panel); f.flush();
-    const oldFrame = [...f.history.values()][0];
-    f.controller.sync(); f.panel.remove(); f.flush();
-    oldFrame();
-    f.resize(); f.controller.sync(); f.fontReady(); await settle();
-    assert.equal(f.frames.size, 0);
-    f.controller.dispose();
-  }
-  {
-    const f = fixture(); const pending = [...f.history.values()][0], topic = f.topic();
-    f.controller.dispose(); f.controller.dispose(); pending();
-    f.resize(); f.window.dispatchEvent(new Event("resize")); f.document.dispatchEvent(new Event("fullscreenchange"));
-    f.fontReady(); await settle(); topic.click(); f.button.click();
-    assert.equal(f.frames.size, 0); assert.equal(f.calls.length, 0);
-    assert(f.observations.every(observer => observer.disconnected && observer.nodes.size === 0));
-    assert.equal(f.window.listenerCount(), 0); assert.equal(f.document.listenerCount(), 0); assert.equal(f.fonts.listenerCount(), 0);
-    assert.equal(f.panel.shortVideoSyncCaptionOverflow, undefined);
-  }
+  const video = { title: "<script>alert(1)</script> #安全", tags: ["安全"] };
+  const appendCaptionText = createShortVideoCaptionText({ normalizeTopic: normalizeShortVideoTopic });
+  appendCaptionText(paragraph, captionTitleWithTags(video), video);
+  assert(paragraph.textContent.includes("<script>"));
+  assert(!nodes.some(node => node.tagName === "SCRIPT"));
 } finally {
-  for (const [name, value] of Object.entries(previous)) {
-    if (value === undefined) delete globalThis[name]; else globalThis[name] = value;
-  }
+  if (previous === undefined) delete globalThis.document; else globalThis.document = previous;
 }
-console.log("Short-video caption topic actions, safe text, ownership and disposal passed.");

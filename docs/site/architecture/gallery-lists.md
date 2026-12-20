@@ -38,7 +38,6 @@ sources:
   - tests/verify_image_gallery_db.mjs
   - tests/verify_photo_library_store.mjs
   - tests/verify_photo_shelf_collections.mjs
-  - tests/verify_android_media_header.mjs
   - tests/verify_android_channel_rendering.mjs
   - tests/verify_android_image_cache.mjs
   - tests/verify_android_cache_stats.mjs

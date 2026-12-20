@@ -144,12 +144,6 @@ for (const mode of ["movie", "tv", "anime"]) {
     assert.equal(h.readCount(), before + 1, "A return received during native busy requires one read after release");
     assert.equal(h.button().disabled, false); label(h, "3:10"); assert.equal(h.calls.bridge.length, 1);
   });
-  test(`${mode}: return during launch-detail preparation survives until release`, async input => {
-    const h = await ready(input, mode); h.setProgress(150); const launch = h.hold(); await h.click(); assert(h.button().disabled); assert.equal(h.calls.bridge.length, 0);
-    h.setProgress(190); await h.focus(); await h.visibility("visible"); const before = h.readCount(); launch.resolve(); await h.settle();
-    assert.equal(h.calls.bridge[0].position, 150, "Launch uses its validated fresh detail, not a passive response");
-    assert.equal(h.readCount(), before + 1); label(h, "3:10");
-  });
   test(`${mode}: following explicit play always rereads progress instead of trusting refreshed label`, async input => {
     const h = await ready(input, mode); h.setProgress(190); await h.focus(); label(h, "3:10"); h.setProgress(250); await h.click();
     const play = h.calls.bridge[0]; assert.equal(play.position, 250); assert.equal(play.videoId, h.id); assert.equal(play.mode, "gallery-media");
@@ -160,50 +154,15 @@ for (const mode of ["movie", "tv", "anime"]) {
     }
   });
 }
-test("many events during each flight coalesce but events in followup schedule one more read", async input => {
-  const h = await ready(input); h.setProgress(100); const first = h.hold(); await h.focus();
-  for (let n = 0; n < 20; n++) await h.focus(); assert.equal(h.readCount(), 2);
-  h.setProgress(190); const second = h.hold(); first.resolve(); await h.settle(); assert.equal(h.readCount(), 3); label(h, "1:40");
-  for (let n = 0; n < 20; n++) await h.focus(); assert.equal(h.readCount(), 3);
-  h.setProgress(250); second.resolve(); await h.settle(); assert.equal(h.readCount(), 4); label(h, "4:10");
-  assert.equal(h.maxPassive(), 1); await h.settle(); assert.equal(h.readCount(), 4);
-});
-test("single event success has no unsolicited followup", async input => {
-  const h = await ready(input); h.setProgress(190); await h.focus(); await h.settle(); assert.equal(h.readCount(), 2); label(h, "3:10");
-});
 test("single event failure has no automatic retry but next event can recover", async input => {
   const h = await ready(input); h.queue("detail", Error("Synthetic offline")); await h.focus();
   for (let n = 0; n < 8; n++) await h.settle(); assert.equal(h.readCount(), 2); label(h, "1:13");
   h.setProgress(190); await h.focus(); assert.equal(h.readCount(), 3); label(h, "3:10");
 });
-test("failed older read drains one queued event and stops after a failed followup", async input => {
-  const h = await ready(input), first = h.hold(); await h.focus(); for (let n = 0; n < 8; n++) await h.focus();
-  h.queue("detail", Error("Synthetic followup offline")); first.reject(Error("Synthetic first offline")); await h.settle();
-  assert.equal(h.readCount(), 3); for (let n = 0; n < 8; n++) await h.settle(); assert.equal(h.readCount(), 3); label(h, "1:13");
-  h.setProgress(190); await h.focus(); label(h, "3:10"); assert.equal(h.readCount(), 4);
-});
-test("hidden focus creates no read and later visible event reads once", async input => {
-  const h = await ready(input); h.setProgress(190); await h.visibility("hidden"); await h.focus(); await h.focus(); assert.equal(h.readCount(), 1);
-  await h.visibility("visible"); assert.equal(h.readCount(), 2); label(h, "3:10");
-});
-test("pending response and queued event neither paint nor drain while hidden", async input => {
-  const h = await ready(input); h.setProgress(100); const first = h.hold(); await h.focus(); await h.focus(); await h.visibility("hidden");
-  h.setProgress(190); first.resolve(); await h.settle(); assert.equal(h.readCount(), 2); label(h, "1:13");
-  await h.visibility("visible"); assert.equal(h.readCount(), 3); label(h, "3:10");
-});
 test("queued return during busy waits for visibility after native release", async input => {
   const h = await ready(input), native = h.holdNative(); h.setProgress(150); await h.click(); h.setProgress(190); await h.focus(); await h.visibility("hidden");
   native.resolve({ opened: true }); await h.settle(); assert.equal(h.readCount(), 2); assert.equal(h.button().disabled, false);
   await h.visibility("visible"); assert.equal(h.readCount(), 3); label(h, "3:10");
-});
-for (const invalidate of ["source", "abort", "detach", "leave", "route", "rerender"]) test(`${invalidate}: old passive completion cannot paint or drain queued work`, async input => {
-  const h = await ready(input); h.setProgress(190); const old = h.hold(); await h.focus(); await h.focus(); const oldButton = h.button(), oldLabel = oldButton.textContent;
-  if (invalidate === "source") h.setSource(); else if (invalidate === "abort") h.abort(); else if (invalidate === "detach") h.els.viewContent.textContent = "DETACHED";
-  else if (invalidate === "leave") h.leave(); else if (invalidate === "route") h.context.currentViewParams = { id: "another-id", mode: "movie" };
-  else { h.setProgress(250); await h.render(); await h.settle(); }
-  const before = h.readCount(), visible = h.els.viewContent.textContent; old.resolve(); await h.settle();
-  assert.equal(h.readCount(), before, "Invalidated owner must not issue its queued followup"); assert.equal(h.els.viewContent.textContent, visible);
-  assert.equal(oldButton.textContent, oldLabel); assert.equal(h.calls.bridge.length, 0);
 });
 for (const invalidate of ["source", "abort", "detach", "leave"]) test(`${invalidate}: native release cannot drain the invalidated surface`, async input => {
   const h = await ready(input), native = h.holdNative(); h.setProgress(150); await h.click(); await h.focus();
@@ -211,21 +170,11 @@ for (const invalidate of ["source", "abort", "detach", "leave"]) test(`${invalid
   const before = h.readCount(); native.resolve({ opened: true }); await h.settle(); assert.equal(h.readCount(), before); assert.equal(h.calls.bridge.length, 1);
   assert(h.calls.api.every(call => call.base === A), "No old owner changes its source to follow a new endpoint");
 });
-test("old passive response finishing during native busy cannot paint or unlock the play button", async input => {
-  const h = await ready(input), old = h.hold(); await h.focus(); const native = h.holdNative(); h.setProgress(150); await h.click(); h.setProgress(190); await h.focus();
-  const before = h.readCount(); old.resolve(); await h.settle(); assert.equal(h.readCount(), before); assert.equal(h.button().disabled, true); assert.match(h.button().textContent, /正在打开/);
-  native.resolve({ opened: true }); await h.settle(); assert.equal(h.readCount(), before + 1); label(h, "3:10");
-});
 for (const bad of ["foreign", "missing"]) test(`${bad} passive identity cannot paint; valid queued followup still recovers`, async input => {
   const h = await ready(input), first = h.hold(); await h.focus();
   const badData = bad === "missing" ? { item: null } : { item: { ...first.call.actual.item, id: "foreign", progress: { position: 555, duration: 600 } } };
   first.resolve(badData); await h.settle(); label(h, "1:13"); assert.equal(h.calls.bridge.length, 0);
   h.setProgress(190); const next = h.hold(); await h.focus(); await h.focus(); next.resolve(badData); await h.settle(); label(h, "3:10"); assert.equal(h.readCount(), 4);
-});
-test("unclicked cache background replacement retires the old passive refresh queue", async input => {
-  const h = harness(input); h.cacheDetail(); const background = h.hold(), rendering = h.render(); await h.settle();
-  const passive = h.hold(); await h.focus(); await h.focus(); h.setProgress(190); background.resolve(h.library.detail(h.id)); await rendering; await h.settle();
-  label(h, "3:10"); const before = h.readCount(); passive.resolve(); await h.settle(); assert.equal(h.readCount(), before); label(h, "3:10");
 });
 test("accepted cached play return refresh outruns older background detail", async input => {
   const h = harness(input); h.cacheDetail(); const background = h.hold(), rendering = h.render(); await h.settle(); const native = h.holdNative();

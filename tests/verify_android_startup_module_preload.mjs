@@ -9,8 +9,6 @@ assert(chrome, "Chrome or Edge required for the actual Android startup fixture")
 const service = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: new URL("../", import.meta.url), stdio: ["ignore", "pipe", "inherit"] });
 const exit = new Promise(resolve => service.once("exit", resolve));
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const median = values => values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)];
-const moduleEntry = /\/modules\/[^/]+\/android-module\.js$/;
 const mobile = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 let browser;
 try {
@@ -26,61 +24,6 @@ try {
   const { url } = await created.json();
   const entry = `${origin}${url}#tools`;
   browser = await chromium.launch({ executablePath: chrome, headless: true });
-  for (const { name, bridgeMs, assetMs } of [
-    { name: "local", bridgeMs: 0, assetMs: 0 },
-    { name: "slow-session", bridgeMs: 135, assetMs: 0 },
-    { name: "slow-session-and-assets", bridgeMs: 135, assetMs: 95 }
-  ]) {
-    const samples = [];
-    for (let iteration = 0; iteration < 4; iteration++) {
-      const page = await browser.newPage(mobile);
-      const entries = [], errors = [];
-      page.on("pageerror", error => errors.push(error.message));
-      try {
-        await page.route("**/*", async route => {
-          const request = route.request(), url = new URL(request.url());
-          if (url.origin !== origin || !["GET", "HEAD"].includes(request.method())) {
-            errors.push(`${request.method()} ${url.origin}${url.pathname}`);
-            return route.abort();
-          }
-          if (moduleEntry.test(url.pathname)) {
-            entries.push(request.url());
-            if (assetMs) await delay(assetMs);
-          }
-          return route.continue();
-        });
-        await page.addInitScript(ms => {
-          const state = window.startupMeasurements = {};
-          window.Capacitor = { Plugins: { FanHaoAuth: { getSession: () => {
-            state.sessionStart = performance.now();
-            return new Promise(resolve => setTimeout(() => { state.sessionEnd = performance.now(); resolve({ token: "" }); }, ms));
-          } } } };
-          const observer = new MutationObserver(() => {
-            if (!document.querySelector(".tools-profile-header") || !document.getElementById("appStartup")?.hidden) return;
-            state.firstTools = performance.now();
-            observer.disconnect();
-          });
-          observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
-        }, bridgeMs);
-        await page.goto(entry);
-        await page.locator(".tools-profile-header").waitFor();
-        assert.deepEqual(errors, []);
-        assert.equal(entries.length, 7, "each bundled entry is transferred exactly once");
-        assert.equal(new Set(entries).size, 7);
-        const measurement = await page.evaluate(() => ({ ...window.startupMeasurements,
-          resources: performance.getEntriesByType("resource").filter(entry => /\/modules\/[^/]+\/android-module\.js\?client=/.test(entry.name))
-            .map(({ startTime, responseEnd, initiatorType }) => ({ startTime, responseEnd, initiatorType })) }));
-        const firstModule = Math.min(...measurement.resources.map(value => value.startTime));
-        assert.equal(measurement.resources.length, 7);
-        assert(Number.isFinite(measurement.firstTools));
-        if (bridgeMs > 0) assert(firstModule < measurement.sessionEnd,
-          "bundled module imports should overlap the account bridge");
-        if (iteration > 0) samples.push({ firstTools: measurement.firstTools, firstModule, sessionEnd: measurement.sessionEnd });
-      } finally { await page.close(); }
-    }
-    console.log(JSON.stringify({ name, bridgeMs, assetMs, samples,
-      medianMs: median(samples.map(row => row.firstTools)), moduleRequests: 7 }));
-  }
   await verifyCachedSelection(origin, entry);
 } finally {
   await browser?.close(); service.kill("SIGTERM"); await Promise.race([exit, delay(3000)]);

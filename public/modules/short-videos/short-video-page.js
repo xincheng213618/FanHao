@@ -90,6 +90,7 @@ export function createShortVideoPage(deps) {
     formatBytes,
     formatNumber,
     hidePersonProfile,
+    markShortVideoPerformance,
     pushRoute,
     replaceRoute,
     resetProgressiveCoverLoading,
@@ -487,37 +488,6 @@ export function createShortVideoPage(deps) {
       ? collectionsController.loadCollectionVideoDetail(videoId, options)
       : fetchShortVideoDetail(videoId, shortVideoFeedParams(), options);
   }
-  function markShortVideoPerformance(name, details = {}) {
-    const now = Date.now();
-    const trace = window.__fanhaoShortVideoPerf && typeof window.__fanhaoShortVideoPerf === "object"
-      ? window.__fanhaoShortVideoPerf
-      : {
-          version: 1,
-          startedAt: Math.floor(Number(globalThis.performance?.timeOrigin || now)),
-          events: []
-        };
-    const event = {
-      name: String(name || "event"),
-      at: now,
-      elapsedMs: Math.max(0, now - Number(trace.startedAt || now)),
-      ...details
-    };
-    trace.events = Array.isArray(trace.events) ? trace.events : [];
-    trace.events.push(event);
-    if (trace.events.length > 240) trace.events.splice(0, trace.events.length - 240);
-    trace.latest = event;
-    window.__fanhaoShortVideoPerf = trace;
-    if (document.documentElement.dataset.shortVideoPerfCapture === "1") {
-      document.documentElement.dataset.shortVideoPerfTrace = JSON.stringify({
-        version: trace.version,
-        startedAt: trace.startedAt,
-        latest: trace.latest,
-        events: trace.events.slice(-120)
-      });
-    }
-    return event;
-  }
-
   function rememberLoadedCoverId(videoId) {
     const id = String(videoId || "").trim();
     if (!id) return;
@@ -2608,7 +2578,9 @@ export function createShortVideoPage(deps) {
       const retry = document.createElement("button");
       retry.type = "button";
       retry.textContent = "重新加载";
-      retry.addEventListener("click", () => openVideo(shortVideoOpeningId).catch(showError));
+      retry.addEventListener("click", () => openVideo(shortVideoOpeningId, {
+        skipRoute: window.history.state?.fanhaoRoute?.shortVideoId === shortVideoOpeningId
+      }).catch(showError));
       const back = document.createElement("button");
       back.type = "button";
       back.textContent = "返回列表";
@@ -8633,6 +8605,7 @@ export function createShortVideoPage(deps) {
   return {
     applyRouteState,
     enter,
+    hasViewer: shortVideoListHasViewer,
     loadVideos,
     openRouteTarget,
     openVideo,

@@ -2352,11 +2352,6 @@ async function libraryRootsForMove() {
   };
 }
 
-function closeMoveDialog(overlay, result, resolve) {
-  overlay.remove();
-  resolve(result || null);
-}
-
 async function openMovePersonDialog() {
   const [{ roots, defaultRoot }, movePeople] = await Promise.all([
     libraryRootsForMove(),
@@ -2369,6 +2364,12 @@ async function openMovePersonDialog() {
     const overlay = document.createElement("div");
     overlay.className = "player-move-backdrop";
     overlay.setAttribute("role", "presentation");
+    const lifetime = new AbortController();
+    const closeDialog = (target = null) => {
+      lifetime.abort();
+      overlay.remove();
+      resolve(target);
+    };
 
     const dialog = document.createElement("section");
     dialog.className = "player-move-dialog";
@@ -2465,6 +2466,12 @@ async function openMovePersonDialog() {
     let mode = "existing";
     let selectedExistingPerson = null;
     let visibleExistingPeople = [];
+    let selectionVersion = 0;
+    const beginSelection = () => {
+      // Editing back to the same person must not revive an earlier submit.
+      const version = ++selectionVersion;
+      return () => !lifetime.signal.aborted && mode === "existing" && version === selectionVersion;
+    };
     const movePersonDetails = new Map();
     const movePersonDetailRequests = new Map();
     const exactExistingMatches = () => {
@@ -2473,14 +2480,14 @@ async function openMovePersonDialog() {
       return movePeople.filter((person) => movePersonSearchValues(person).includes(query));
     };
     const resolvedMovePerson = (person) => movePersonDetails.get(String(person?.id || "")) || person;
-    const loadMovePersonDetail = async (person) => {
-      const id = String(person?.id || "");
-      if (!id) return person;
+    const loadMovePersonDetail = async (personId) => {
+      const id = String(personId);
       if (movePersonDetails.has(id)) return movePersonDetails.get(id);
       if (movePersonDetailRequests.has(id)) return movePersonDetailRequests.get(id);
-      const request = api(`/api/people/${encodeURIComponent(id)}?limit=1`)
+      const request = api(`/api/people/${encodeURIComponent(id)}?limit=1`, { signal: lifetime.signal })
         .then((data) => {
-          const detail = data.person || person;
+          const detail = data.person;
+          if (String(detail?.id || "") !== id) throw new Error("目标人物信息不匹配，请重新选择");
           movePersonDetails.set(id, detail);
           return detail;
         })
@@ -2495,37 +2502,30 @@ async function openMovePersonDialog() {
       roots,
       defaultRoot: selectedRoot
     });
-    const selectExistingPerson = async (person) => {
+    const selectExistingPerson = (person) => {
       selectedExistingPerson = person || null;
       if (selectedExistingPerson) existingInput.value = selectedExistingPerson.name || selectedExistingPerson.actorProfile?.displayName || selectedExistingPerson.id;
       renderExistingPeople();
-      if (!selectedExistingPerson || !vrMove) return;
-      try {
-        const detail = await loadMovePersonDetail(selectedExistingPerson);
-        if (String(selectedExistingPerson?.id || "") !== String(detail?.id || "")) return;
-        selectedExistingPerson = detail;
-        renderExistingPeople();
-      } catch (error) {
-        status.textContent = error.message || "读取人物目录失败";
-      }
     };
     const renderExistingPeople = () => {
+      const isCurrent = beginSelection();
       const query = existingInput.value.trim();
       visibleExistingPeople = searchMovePeople(movePeople, query);
       const exactMatches = exactExistingMatches();
       if (exactMatches.length === 1) {
         selectedExistingPerson = resolvedMovePerson(exactMatches[0]);
-        if (vrMove && !movePersonDetails.has(String(selectedExistingPerson.id)) && !movePersonDetailRequests.has(String(selectedExistingPerson.id))) {
-          void loadMovePersonDetail(selectedExistingPerson).then((detail) => {
-            if (String(selectedExistingPerson?.id || "") !== String(detail?.id || "")) return;
-            selectedExistingPerson = detail;
-            renderExistingPeople();
-          }).catch((error) => {
-            status.textContent = error.message || "读取人物目录失败";
-          });
-        }
+      } else if (selectedExistingPerson && !visibleExistingPeople.some((person) => person.id === selectedExistingPerson.id)) {
+        selectedExistingPerson = null;
       }
-      else if (selectedExistingPerson && !visibleExistingPeople.some((person) => person.id === selectedExistingPerson.id)) selectedExistingPerson = null;
+      if (vrMove && selectedExistingPerson && !movePersonDetails.has(String(selectedExistingPerson.id))) {
+        void loadMovePersonDetail(selectedExistingPerson.id).then((detail) => {
+          if (!isCurrent()) return;
+          selectedExistingPerson = detail;
+          renderExistingPeople();
+        }).catch((error) => {
+          if (isCurrent()) status.textContent = error.message || "读取人物目录失败";
+        });
+      }
 
       existingResults.innerHTML = "";
       const renderedTargetKeys = new Set();
@@ -2554,7 +2554,7 @@ async function openMovePersonDialog() {
           ? ["复用已有 VR 目录", targetPath].filter(Boolean).join(" · ")
           : [targetPath, `${workCount} 部作品`].filter(Boolean).join(" · ");
         option.append(name, meta);
-        option.addEventListener("click", () => void selectExistingPerson(person));
+        option.addEventListener("click", () => selectExistingPerson(person));
         existingResults.append(option);
       }
 
@@ -2596,18 +2596,14 @@ async function openMovePersonDialog() {
       renderMode();
     });
 
-    close.addEventListener("click", () => closeMoveDialog(overlay, null, resolve));
-    cancel.addEventListener("click", () => closeMoveDialog(overlay, null, resolve));
+    close.addEventListener("click", () => closeDialog());
+    cancel.addEventListener("click", () => closeDialog());
     overlay.addEventListener("click", (event) => {
-      if (event.target === overlay) closeMoveDialog(overlay, null, resolve);
+      if (event.target === overlay) closeDialog();
     });
-    document.addEventListener("keydown", function onKey(event) {
-      if (!overlay.isConnected) {
-        document.removeEventListener("keydown", onKey);
-        return;
-      }
-      if (event.key === "Escape") closeMoveDialog(overlay, null, resolve);
-    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeDialog();
+    }, { signal: lifetime.signal });
 
     submit.addEventListener("click", async () => {
       status.textContent = "";
@@ -2618,24 +2614,23 @@ async function openMovePersonDialog() {
           status.textContent = existingInput.value.trim() ? "请从候选人物中选择" : "请输入人物姓名";
           return;
         }
+        const isCurrent = beginSelection();
         submit.disabled = true;
         try {
           if (!targetPerson) {
             targetPerson = movePeople.find((person) => String(person.id) === String(personId)) || null;
           }
-          if (!targetPerson) {
-            const data = await api(`/api/people/${encodeURIComponent(personId)}?limit=1`);
-            targetPerson = data.person || null;
-          }
-          if (targetPerson && vrMove) targetPerson = await loadMovePersonDetail(targetPerson);
+          if (!targetPerson || vrMove) targetPerson = await loadMovePersonDetail(personId);
+          if (!isCurrent()) return;
           const plannedTarget = plannedExistingTarget(targetPerson);
           if (!plannedTarget || plannedTarget.unavailableReason) {
             status.textContent = plannedTarget?.unavailableReason || "无法确定目标保存位置";
             submit.disabled = false;
             return;
           }
-          closeMoveDialog(overlay, plannedTarget, resolve);
+          closeDialog(plannedTarget);
         } catch (error) {
+          if (!isCurrent()) return;
           status.textContent = error.message || "读取目标人物失败";
           submit.disabled = false;
         }
@@ -2658,24 +2653,20 @@ async function openMovePersonDialog() {
         status.textContent = "文件夹名无效";
         return;
       }
-      closeMoveDialog(
-        overlay,
-        {
-          mode,
-          createPerson: {
-            name,
-            displayName: name,
-            javdbUrl: javdbInput.value.trim(),
-            rootPath: rootSelect.value,
-            folderName
-          },
-          person: {
-            name,
-            relativePath: `${rootSelect.value.replace(/[\\/]+$/, "")}/${folderName}`
-          }
+      closeDialog({
+        mode,
+        createPerson: {
+          name,
+          displayName: name,
+          javdbUrl: javdbInput.value.trim(),
+          rootPath: rootSelect.value,
+          folderName
         },
-        resolve
-      );
+        person: {
+          name,
+          relativePath: `${rootSelect.value.replace(/[\\/]+$/, "")}/${folderName}`
+        }
+      });
     });
 
     body.append(tabs, existingPane, createPane);

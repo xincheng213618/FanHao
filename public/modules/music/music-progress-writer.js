@@ -350,18 +350,7 @@ export function createMusicProgressWriter({
     drain();
   }
 
-  function diagnostics() {
-    return {
-      active: activeCount, pendingKeys: tracks.size, playedTokens: playedTokens.size,
-      pendingProgress: [...tracks.values()].filter(state => state.pendingProgressVersion > 0).length,
-      timers: [...tracks.values()].filter(state => state.timer !== null).length,
-      ready: ready.length, rememberedPlayed: attemptedPlayed.size, paused,
-      emergencyPending: Boolean(emergency?.pendingProgressVersion), emergencyKey: emergency?.key || "",
-      keepaliveActive: keepaliveCount, keepaliveBytes
-    };
-  }
-
-  return { reportPlayed, save, flushKeepalive, resume, diagnostics };
+  return { reportPlayed, save, flushKeepalive, resume };
 }
 
 function recordKeyParts(record) {

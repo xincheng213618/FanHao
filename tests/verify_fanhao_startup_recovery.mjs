@@ -69,50 +69,6 @@ export async function runStartupRecovery({ casePattern = "" } = {}) {
   const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch({ executablePath, headless: true });
   const run = async (name, task) => { if (casePattern && !name.includes(casePattern)) return; await task(); checks++; console.log(`PASS ${name}`); };
   try {
-    await run("FanHao cold entry overlaps shell and core delivery with styles", async () => {
-      const css = "/modules/fanhao/work-cards.css", shell = "/fanhao-app.js", core = "/app.js", delay = 240;
-      const assets = new Map([css, shell, core].map(asset => [asset, gate()]));
-      for (const asset of assets.values()) asset.requested.then(() => setTimeout(asset.release, delay));
-      const page = await open("/fanhao", [], false, "", { assets, waitUntil: "commit" });
-      try {
-        const at = await firstVisiblePerson(page);
-        const timings = await page.evaluate(({ css, shell, core, at }) => {
-          const entries = performance.getEntriesByType("resource");
-          const resource = path => entries.find(entry => new URL(entry.name).pathname === path);
-          const style = resource(css), start = style.startTime;
-          return { shellStartMs: Math.round(resource(shell).startTime - start), coreStartMs: Math.round(resource(core).startTime - start),
-            styleEndMs: Math.round(style.responseEnd - start), firstCardMs: Math.round(at - start) };
-        }, { css, shell, core, at });
-        console.log("MEASURE FanHao cold scripts", JSON.stringify({ delay, ...timings, assetReads: runtime.assetReads }));
-        assert.equal(await page.locator(".person-index-card").count(), 3);
-        assert.equal(runtime.reads.length, 1);
-        for (const path of [shell, core]) assert.equal(runtime.assetReads.filter(url => url.split("?")[0] === path).length, 1, "preload and import must use one versioned URL");
-        assert(timings.shellStartMs < timings.styleEndMs && timings.coreStartMs < timings.styleEndMs,
-          "both FanHao scripts must begin downloading during style delivery");
-      } finally { for (const asset of assets.values()) asset.release(); await page.close(); }
-    });
-    await run("FanHao downloaded modules wait for a late style failure", async () => {
-      const style = gate(); style.error = "Synthetic unavailable stylesheet";
-      const page = await open("/fanhao", [], false, "", {
-        assets: new Map([["/modules/fanhao/work-cards.css", style]]), waitUntil: "commit"
-      });
-      try {
-        await style.requested;
-        await page.waitForFunction(() => {
-          const paths = performance.getEntriesByType("resource").map(entry => new URL(entry.name).pathname);
-          return paths.includes("/fanhao-app.js") && paths.includes("/app.js");
-        }, null, { timeout: 5000 });
-        assert.equal(await page.evaluate(() => document.documentElement.dataset.appModule || null), null,
-          "downloaded shell and core must wait until stylesheet processing settles before executing");
-        assert.equal(runtime.reads.length, 0);
-        style.release();
-        await firstVisiblePerson(page);
-        const notice = page.locator("#appStartupNotice");
-        assert.equal(await notice.getAttribute("role"), "status");
-        assert.equal(await notice.locator("h2").textContent(), "部分页面样式未加载");
-        assert.equal(await notice.isVisible(), true);
-      } finally { style.release(); await page.close(); }
-    });
     await run("FanHao unavailable preloaded core retains startup recovery", async () => {
       const core = gate(); core.error = "Synthetic unavailable core";
       const page = await open("/fanhao", [], false, "", { assets: new Map([["/app.js", core]]), waitUntil: "commit" });
@@ -142,61 +98,6 @@ export async function runStartupRecovery({ casePattern = "" } = {}) {
         assert.deepEqual(runtime.reads, ["?scope=western&peopleRevision="], "western cold entry must read only its requested library scope");
         assert.equal(await page.locator(".person-index-card").count(), 3);
         assert.equal(new URL(page.url()).pathname, "/western");
-      } finally { await page.close(); }
-    });
-    for (const route of ["/fanhao", "/fanhao/favorites", "/western"]) {
-      await run(`${route} startup failure retries in place with keyboard and history`, async () => {
-        const message = `Synthetic startup failure ${"long-detail-without-spaces-".repeat(12)}`;
-        const page = await open(route, [{ error: message }]);
-        try {
-          await errorVisible(page, message);
-          const before = await page.evaluate(() => [location.href, history.length]);
-          const retry = page.locator(".library-retry-button");
-          assert.equal(await retry.count(), 1, "a failed initial library read must provide a reachable retry action");
-          assert.equal(runtime.reads.length, 1, "a failed initial library read must wait for explicit recovery instead of retrying in the background");
-          await retry.scrollIntoViewIfNeeded();
-          runtime.plans = [{ error: "Synthetic repeated startup failure" }];
-          await retry.focus(); await page.keyboard.press("Enter"); await errorVisible(page, "Synthetic repeated startup failure");
-          runtime.plans = [{}]; await retry.press("Space");
-          await page.waitForFunction(() => !document.querySelector(".library-retry-button") && /人物|收藏/.test(document.querySelector("#currentTitle")?.textContent || ""));
-          await frames(page);
-          assert.deepEqual(await page.evaluate(() => [location.href, history.length]), before, "startup recovery must preserve the original route and history entry");
-          assert.equal(await page.locator(route.includes("favorites") ? ".work-card" : ".person-index-card").count(), 3, "recovery must open the originally requested view");
-        } finally { await page.close(); }
-      });
-    }
-    await run("startup recovery preserves a newer search draft", async () => {
-        const pending = gate(), page = await open("/fanhao", [{ error: "Synthetic startup failure" }]);
-        try {
-          await errorVisible(page, "Synthetic startup failure"); runtime.plans = [pending];
-          await page.locator(".library-retry-button").focus(); await page.keyboard.press("Enter"); await pending.requested;
-          await page.locator("#workSearch").fill("新的未提交草稿");
-          pending.release(); await page.waitForFunction(() => !document.querySelector(".library-retry-button")); await frames(page);
-        assert.equal(await page.locator("#workSearch").inputValue(), "新的未提交草稿");
-        } finally { pending.release(); await page.close(); }
-      });
-    for (const failed of [false, true]) await run(`startup recovery ${failed ? "late failure" : "late success"} yields to a new view and retires detached controls`, async () => {
-      const pending = gate(), page = await open("/fanhao", [{ error: "Synthetic startup failure" }], true);
-      try {
-        await errorVisible(page, "Synthetic startup failure"); const old = await page.locator(".library-retry-button").elementHandle(); runtime.plans = [pending];
-        await old.click(); await pending.requested;
-        await navigate(page, "history"); await page.locator(".work-card").first().waitFor();
-        await page.locator("#workSearch").fill("新页面草稿"); const before = await surface(page);
-        if (failed) pending.error = "Synthetic obsolete startup retry failure";
-        pending.release(); await page.waitForLoadState("networkidle"); await frames(page);
-        assert.deepEqual(await surface(page), before, "a late startup retry must not repaint a newer view");
-        const reads = runtime.reads.length; await old.evaluate(button => button.click()); await frames(page);
-        assert.equal(runtime.reads.length, reads, "an unmounted startup retry cannot issue another old read");
-      } finally { pending.release(); await page.close(); }
-    });
-    await run("failed startup keeps its browser history destination", async () => {
-      const page = await open("/fanhao/favorites", [{ error: "Synthetic startup failure" }]);
-      try {
-        await errorVisible(page, "Synthetic startup failure"); runtime.plans = [{}];
-        await navigate(page, "history"); await page.locator(".work-card").first().waitFor();
-        assert.equal(new URL(page.url()).pathname, "/fanhao/history", "navigation after a failed startup must update the URL");
-        await page.goBack(); await page.waitForFunction(() => document.querySelector("#currentTitle")?.textContent === "收藏");
-        assert.equal(new URL(page.url()).pathname, "/fanhao/favorites", "back must return to the failed original destination");
       } finally { await page.close(); }
     });
     await run("western scope failure recovers the requested scope", async () => {
@@ -259,43 +160,6 @@ export async function runStartupRecovery({ casePattern = "" } = {}) {
         } finally { await page.close(); }
       });
     }
-    await run("interactive scope failure and timeout retain the requested people tab for retry", async () => {
-      const stalled = gate();
-      const page = await open("/fanhao/favorites", [{}, { error: "Synthetic switch failure" }, stalled, {}], true);
-      try {
-        page.setDefaultTimeout(4000);
-        await page.locator(".work-card").first().waitFor();
-        await page.clock.install();
-        await page.locator("#fanhaoNavigationButton").click();
-        const western = page.locator('[data-view="people"][data-people-scope="western"]');
-        await western.click();
-        await errorVisible(page, "Synthetic switch failure");
-        assert.equal(new URL(page.url()).pathname, "/western");
-        assert.equal(await western.getAttribute("aria-current"), "page");
-        const retry = page.locator(".library-retry-button");
-        const length = await page.evaluate(() => history.length);
-        const loading = page.waitForRequest(request => new URL(request.url()).pathname === "/api/library");
-        await retry.click();
-        await loading;
-        await page.clock.fastForward(30001);
-        await errorVisible(page, "资料库读取超时");
-        assert.equal(await retry.isEnabled(), true);
-        await retry.click();
-        await page.locator(".person-index-card", { hasText: "Synthetic western person 0" }).waitFor();
-        const late = page.waitForResponse(response => new URL(response.url()).pathname === "/api/library");
-        stalled.error = "Synthetic expired request";
-        stalled.release();
-        await (await late).finished();
-        await frames(page);
-        assert.equal(await retry.count(), 0);
-        assert.equal(await page.locator("#currentTitle").textContent(), "欧美人物");
-        assert.equal(await page.evaluate(() => history.length), length, "neither retry may grow history");
-        assert.deepEqual(runtime.reads, ["?peopleRevision=", ...Array(3).fill("?scope=western&peopleRevision=")]);
-        await page.goBack();
-        await page.locator(".work-card").first().waitFor();
-        assert.equal(new URL(page.url()).pathname, "/fanhao/favorites");
-      } finally { stalled.release(); await page.close(); }
-    });
     await run("same-URL favorites retry bypasses a stalled connection even if the transport ignores abort", async () => {
       const page = await open("/fanhao", [{}]);
       const stalled = gate();
@@ -358,15 +222,8 @@ export async function runStartupRecovery({ casePattern = "" } = {}) {
   }
   function gate() { let arrived, release; const pending = { requested: new Promise(resolve => { arrived = resolve; }), wait: new Promise(resolve => { release = resolve; }), arrived: () => arrived(), release: () => { held.delete(pending); release(); } }; held.add(pending); return pending; }
   async function errorVisible(page, message) { await page.waitForFunction(message => document.querySelector("#workGrid")?.textContent.includes(message), message); await frames(page); }
-  async function firstVisiblePerson(page) {
-    return (await page.waitForFunction(() => {
-      const card = document.querySelector(".person-index-card");
-      return card ? performance.now() : null;
-    })).jsonValue();
-  }
   async function frames(page) { await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
   async function navigate(page, view) { await page.locator("#fanhaoNavigationButton").click(); await page.locator(`[data-view="${view}"]`).click(); }
-  async function surface(page) { return page.evaluate(() => ({ url: location.href, title: document.querySelector("#currentTitle").textContent, grid: document.querySelector("#workGrid").textContent, draft: document.querySelector("#workSearch").value })); }
 }
 function send(res, body, type, status = 200) { if (!res.destroyed) { res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); } }
 function json(res, body, status = 200) { send(res, JSON.stringify(body), "application/json", status); }

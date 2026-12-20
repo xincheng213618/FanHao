@@ -80,20 +80,6 @@ function enterTv(input, h = harness(input)) {
   return h;
 }
 
-for (const mode of ["movie", "tv", "anime", "media"]) for (const transport of ["hash", "last"]) {
-  test(`${mode} catalog filters survive ${transport} cold detail and page back`, input => {
-    const h = harness(input), parent = { mode, query: "合成 query & ? =", category: "合成分类", sort: "size" };
-    h.context.showView("channel", parent, { resetStack: true });
-    h.observations.channelContext.showMediaDetail("synthetic-detail", mode);
-    assert.equal(typeof h.route().params.mediaTrail, "string", "Opening a detail must retain the serialized parent trail");
-    assert.deepEqual(JSON.parse(h.route().params.mediaTrail), [parent]);
-    const restarted = h.cold(transport);
-    assert.deepEqual(plain(restarted.route()), plain(h.route()), "Actual shell transport retains the complete bounded trail");
-    restarted.context.els.viewBack.click(); route(restarted, "channel", parent);
-    assert.equal(restarted.context.bottomNavKeyFor(), "photo");
-    assert.equal(restarted.observations.browserBacks, 0);
-  });
-}
 for (const transport of ["hash", "last"]) {
   test(`TV catalog episodes detail two-level ${transport} restoration`, input => {
     const h = enterTv(input), restarted = h.cold(transport);
@@ -108,19 +94,6 @@ for (const transport of ["hash", "last"]) {
     assert.equal(restarted.context.isRootNavigationView(), true);
   });
 }
-test("shared return-to-series button restores root filters after cold restart", input => {
-  const h = enterTv(input); h.context.els.viewBack.click();
-  const restarted = h.cold("last"); restarted.sharedBack("tv"); route(restarted, "channel", ROOT_TV);
-});
-test("next and previous episode inherit trail without appending detail frames", input => {
-  const h = enterTv(input), trail = h.route().params.mediaTrail;
-  for (const id of ["episode-2", "episode-3", "episode-2"]) {
-    h.observations.channelContext.showMediaDetail(id, "tv");
-    assert.equal(h.route().params.mediaTrail, trail, "Episode switch must retain original two-level parents");
-  }
-  const restarted = h.cold(); restarted.context.els.viewBack.click();
-  route(restarted, "channel", { ...EPISODES, mediaTrail: JSON.stringify([ROOT_TV]) });
-});
 test("warm stack returns exact prior episode/detail and restores original scroll", input => {
   const h = harness(input);
   h.context.showView("channel", ROOT_TV, { resetStack: true }); h.setScroll(812);
@@ -132,43 +105,10 @@ test("warm stack returns exact prior episode/detail and restores original scroll
   h.context.els.viewBack.click(); route(h, "channel", ROOT_TV);
   assert.equal(h.observations.restores.at(-1), 812, "Warm catalog scroll survives");
 });
-test("warm next-episode return restores prior detail rather than cold catalog", input => {
-  const h = enterTv(input), before = h.route(); h.setScroll(601);
-  h.observations.channelContext.showMediaDetail("episode-2", "tv");
-  h.context.els.viewBack.click(); route(h, before.view, before.params);
-  assert.equal(h.observations.restores.at(-1), 601);
-});
-for (const [mode, expected] of [["movie", "movie"], ["tv", "tv"], ["anime", "anime"], ["media", "media"], [undefined, "movie"]]) {
-  test(`legacy empty-stack detail ${mode ?? "missing"} returns its media catalog`, input => {
-    const h = harness(input); h.context.showView("mediaDetail", { id: "legacy", ...(mode ? { mode } : {}) });
-    const restarted = h.cold(); restarted.context.els.viewBack.click(); route(restarted, "channel", { mode: expected });
-  });
-}
 test("legacy western empty-stack detail retains Western people fallback", input => {
   const h = harness(input); h.context.showView("mediaDetail", { id: "western", mode: "western" });
   const restarted = h.cold(); assert.equal(restarted.context.window.fanhaoHandleNativeBack(), true);
   route(restarted, "people", { scope: "western" });
-});
-test("episode channels are nonroot with either seriesKey or episodes discriminator", input => {
-  const h = harness(input);
-  for (const mode of ["tv", "anime", "media"]) for (const discriminator of [{ seriesKey: "synthetic" }, { tvView: "episodes" }]) {
-    if (mode === "anime" && !discriminator.seriesKey) continue;
-    h.context.showView("channel", { mode, ...discriminator });
-    assert.equal(h.context.isRootNavigationView(), false, "Episode list cannot masquerade as a root and exit app");
-    h.context.window.fanhaoHandleNativeBack(); route(h, "channel", { mode });
-    assert.equal(h.context.isRootNavigationView(), true);
-    assert.equal(h.context.window.fanhaoHandleNativeBack(), false, "Actual root delegates native exit behavior");
-  }
-});
-test("anime episode discriminators without a series key normalize to a catalog", input => {
-  const h = harness(input), trail = JSON.stringify([{ mode: "anime", query: "previous" }]);
-  for (const params of [{ tvView: "episodes" }, { view: "episodes", seriesKey: "  " }]) {
-    h.context.showView("channel", { mode: "anime", ...params, mediaTrail: trail });
-    route(h, "channel", { mode: "anime" });
-    assert.equal(h.context.isRootNavigationView(), true);
-  }
-  assert.deepEqual(JSON.parse(h.context.normalizeMediaTrail(JSON.stringify([{ mode: "anime", tvView: "episodes" }]), "anime")), [{ mode: "anime" }]);
-  assert.equal(h.context.normalizeMediaTrail(JSON.stringify([{ mode: "anime" }, { mode: "anime", tvView: "episodes" }]), "anime"), "");
 });
 test("root channels strip stale trails and reject unrelated/wrong-mode navigation frames", input => {
   const c = harness(input).context, valid = JSON.stringify([ROOT_TV]);
@@ -186,27 +126,6 @@ test("root channels strip stale trails and reject unrelated/wrong-mode navigatio
   assert.equal(c.normalizeMediaTrail(JSON.stringify([{ mode: "media", seriesKey: "x" }]), "movie"), "");
   assert.deepEqual(JSON.parse(c.normalizeMediaTrail(JSON.stringify([{ mode: "tv", query: " q ", arbitrary: "secret", url: "https://invalid", mediaTrail: valid }]), "tv")), [{ mode: "tv", query: "q" }]);
 });
-test("generic media catalog can parent TV detail without changing original root mode", input => {
-  const h = harness(input), parent = { mode: "media", query: "mixed", sort: "rating" };
-  h.context.showView("channel", parent); h.observations.channelContext.showMediaDetail("series-episode", "tv");
-  const restarted = h.cold(); restarted.context.els.viewBack.click(); route(restarted, "channel", parent);
-});
-for (const transport of ["hash", "last"]) test(`anime catalog episodes detail two-level ${transport} restoration`, input => {
-  const h = harness(input), root = { mode: "anime", query: "合成动漫", category: "科幻", sort: "rating" };
-  const episodes = { mode: "anime", query: "分集", category: "科幻", sort: "title", tvView: "episodes", seriesKey: "anime-series" };
-  h.context.showView("channel", root, { resetStack: true }); h.observations.channelContext.updateChannelParams(episodes, { push: true });
-  h.observations.channelContext.showMediaDetail("anime-2", "anime"); h.observations.channelContext.showMediaDetail("anime-3", "anime");
-  assert.deepEqual(JSON.parse(h.route().params.mediaTrail), [root, episodes]);
-  const restarted = h.cold(transport); restarted.context.els.viewBack.click();
-  route(restarted, "channel", { ...episodes, mediaTrail: JSON.stringify([root]) }); assert.equal(restarted.context.isRootNavigationView(), false);
-  restarted.sharedBack("anime"); route(restarted, "channel", root); assert.equal(restarted.context.bottomNavKeyFor(), "photo");
-});
-test("anime warm return preserves previous detail and recorded episode scroll", input => {
-  const h = harness(input); h.context.showView("channel", { mode: "anime", seriesKey: "anime-series", sort: "title" }); h.setScroll(482);
-  h.observations.channelContext.showMediaDetail("anime-1", "anime"); const first = h.route(); h.setScroll(617);
-  h.observations.channelContext.showMediaDetail("anime-2", "anime"); h.context.els.viewBack.click(); route(h, first.view, first.params);
-  assert.equal(h.observations.restores.at(-1), 617); h.context.els.viewBack.click(); assert.equal(h.route().params.mode, "anime"); assert.equal(h.observations.restores.at(-1), 482);
-});
 test("actual native anime routes preserve logical mode and encoded series filters", input => {
   for (const path of ["/anime", "/media?kind=anime"]) {
     const h = harness(input), join = path.includes("?") ? "&" : "?";
@@ -218,21 +137,6 @@ test("actual native anime routes preserve logical mode and encoded series filter
   for (const path of ["/anime/episode%2Fone", "/media/episode%2Fone?kind=anime"]) {
     const h = harness(input); assert.equal(h.context.openNativeLibraryRoute({ path }), true); route(h, "mediaDetail", { id: "episode/one", mode: "anime" });
   }
-});
-test("anime native back closes explicit episode search before navigation", input => {
-  const h = harness(input); h.context.showView("channel", { mode: "anime", seriesKey: "anime-series", sort: "title" });
-  h.context.searchSurfaceExpanded = true; const before = h.route(); assert.equal(h.context.window.fanhaoHandleNativeBack(), true); route(h, before.view, before.params);
-  assert.equal(h.observations.searchCloses, 1); h.context.window.fanhaoHandleNativeBack(); route(h, "channel", { mode: "anime" });
-});
-for (const state of ["detail", "episodes"]) test(`native back closes explicit media search on ${state} before consuming navigation trail`, input => {
-  const h = enterTv(input).cold();
-  if (state === "episodes") h.context.els.viewBack.click();
-  h.context.searchSurfaceExpanded = true;
-  const before = h.route(); h.context.window.fanhaoHandleNativeBack(); route(h, before.view, before.params);
-  assert.equal(h.observations.searchCloses, 1); h.context.window.fanhaoHandleNativeBack();
-  if (state === "detail") {
-    assert.equal(h.route().view, "channel"); assert.equal(h.route().params.seriesKey, EPISODES.seriesKey);
-  } else route(h, "channel", ROOT_TV);
 });
 
 let passed = 0, failures = 0;

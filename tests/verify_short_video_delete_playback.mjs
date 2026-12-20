@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { fixture as navigationFixture } from "./verify_short_video_navigation.mjs";
+import { createShortVideoInteractionState } from "../public/modules/short-videos/interaction-state.js";
+import { runShortVideoRead } from "../public/modules/short-videos/read-request.js";
 import { createShortVideoMediaCache } from "../public/modules/short-videos/media-cache.js";
 import { createShortVideoWatchWriteController } from "../public/modules/short-videos/watch-write-controller.js";
 
@@ -15,6 +16,133 @@ function take(name) {
 }
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 async function flush() { for (let turn = 0; turn < 50; turn++) await Promise.resolve(); }
+
+const ownerStart = source.indexOf("  function shortVideoNavigationScope(");
+const ownerEnd = source.indexOf("  function adjacentPlayer(", ownerStart);
+assert(ownerStart >= 0 && ownerEnd > ownerStart);
+const implementation = [source.slice(ownerStart, ownerEnd), ...[
+  "promoteAdjacentMedia", "hydratePromotedShortVideo", "loadAdjacentVideos",
+  "hasShortVideoBrowseOverlay", "isShortVideoAuthorPanelConcealed",
+  "syncCurrentNavigationDom", "renderBrowserNav", "showHome", "resetShortVideoViewerForHome"
+].map(take)].join("\n");
+
+function navigationFixture() {
+  const videos = new Map(["a", "b", "c", "d"].map((id) => [id, { id, title: `${id} cached` }]));
+  const details = [], adjacent = [], animations = [], collections = [], calls = [], notices = [], errors = [];
+  const drawerCloses = [], openings = [], renders = [];
+  const controlsRevealed = [];
+  const cachedNavigation = new Map(), collectionNavigation = new Map();
+  let pendingCollection = false, modal = "", clearScreen = false;
+  const playback = { paused: false, playCalls: 0 };
+  const state = { activeView: "shortVideos", shortVideo: {
+    mode: "feed", collectionId: "", query: "", source: "liked", deleted: "all", authorAccountStatus: "all",
+    current: videos.get("a"), prevId: "", prevVideo: null, nextId: "b", nextVideo: videos.get("b"),
+    playbackRate: 1, muted: false, data: {}, collectionData: null
+  } };
+  const buttons = [{ disabled: false, setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; } },
+    { disabled: false, setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; } }];
+  const drawer = {
+    isConnected: false, getAttribute: name => name === "aria-modal" ? "false" : null,
+    parentElement: { matches: selector => selector === ".short-video-browser.is-clear-screen" && clearScreen }
+  };
+  const panel = (video) => video ? {
+    isConnected: true, dataset: { videoId: video.id }, querySelector: () => null
+  } : null;
+  const stack = { current: panel(state.shortVideo.current), prev: null, next: panel(state.shortVideo.nextVideo),
+    querySelector(selector) { return selector.includes("is-prev") ? this.prev : selector.includes("is-next") ? this.next : this.current; } };
+  const refresh = () => {
+    stack.current = panel(state.shortVideo.current);
+    stack.prev = panel(state.shortVideo.prevVideo);
+    stack.next = panel(state.shortVideo.nextVideo);
+    calls.push("refresh-panels");
+  };
+  const context = vm.createContext({
+    state, Date, Promise, URLSearchParams, AbortController, runShortVideoRead,
+    shortVideoInteractionState: createShortVideoInteractionState(),
+    console: { warn: (error) => errors.push(error) },
+    shortVideoNavigationState: null, shortVideoOpenRequestId: 0, shortVideoAdjacentRequestId: 0, shortVideoOpenReadController: null,
+    shortVideoOpeningId: "", shortVideoOpenError: "", authorPanelReturnFeed: null,
+    shortVideoVideoPrefetches: new Map(), shortVideoAdjacentWarmDirection: 1,
+    shortVideoLastNavigationAt: 0, shortVideoAdjacentWarmScheduleId: 0,
+    wheelLocked: false, wheelDeltaY: 0, wheelIgnoreUntil: 0, wheelResetTimer: 0, queuedAdjacentDirection: 0,
+    shortVideoWheelController: null, cancelShortVideoAutoNext() {}, flushShortVideoAutoNext() {}, cancelShortVideoPanelLoading() {},
+    syncShortVideoNativePlaybackModes() {},
+    rememberFeedEntry() {},
+    SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS: 1200,
+    window: { clearTimeout() {}, setTimeout: () => 1, requestAnimationFrame: (callback) => callback() },
+    document: { createElement: () => ({ children: [], append(...children) { this.children.push(...children); } }) },
+    els: { workGrid: {
+      querySelector(selector) {
+        if (selector === ".short-video-browser") return { shortVideoRevealControls: () => controlsRevealed.push(state.shortVideo.current.id) };
+        if (modal && selector.split(",").some(part => part.trim() === modal)) return modal === ".short-video-author-panel" ? drawer : {};
+        return null;
+      },
+      querySelectorAll: () => buttons
+    } },
+    activeReelStack: () => stack, adjacentPlayer: () => null, activeGalleryPlayer: () => null,
+    activePlayer: () => playback,
+    cancelShortVideoBrowseGestures() {},
+    shortVideoFeedParams: () => new URLSearchParams({ q: state.shortVideo.query || "", source: state.shortVideo.source }).toString(),
+    cachedShortVideo: (id) => videos.get(String(id)),
+    isDeletedShortVideo: () => false,
+    cachedShortVideoNavigation: (id) => cachedNavigation.get(String(id)) || null,
+    contextualShortVideoDetail: (id) => {
+      const request = { ...deferred(), id, query: state.shortVideo.query, mode: state.shortVideo.mode, collectionId: state.shortVideo.collectionId };
+      details.push(request); return request.promise;
+    },
+    api: (url) => { const request = { ...deferred(), url }; adjacent.push(request); return request.promise; },
+    collectionsController: {
+      collectionNavigation: (id) => state.shortVideo.mode === "collection" ? collectionNavigation.get(String(id)) || null : null,
+      prepareCollectionNavigation: (id) => {
+        if (!pendingCollection) return Promise.resolve(collectionNavigation.get(String(id)) || null);
+        const request = { ...deferred(), id }; collections.push(request); return request.promise;
+      },
+      returnFromCollectionVideo: () => false
+    },
+    rememberShortVideo: (video) => { if (video?.id) { videos.set(video.id, video); calls.push(`remember:${video.id}`); } },
+    cacheAuthorPanelVideo: (video) => { if (video?.id) calls.push(`author-cache:${video.id}`); },
+    isGalleryPost: (video) => Boolean(video?.gallery), normalizePlaybackRate: (rate) => rate, currentShortVideoVolume: () => 0.5,
+    clearPendingPlayerClick() {}, closeTransientPlayerControls() {},
+    flushActiveShortVideoWatch: () => calls.push("flush-watch"),
+    markShortVideoPerformance() {}, markShortVideoCacheState() {},
+    pulseBoundaryStack: (direction) => calls.push(`boundary:${direction}`),
+    snapStackBack: () => calls.push("snap-back"),
+    animateActiveStack: (direction) => { const pending = { ...deferred(), direction }; animations.push(pending); return pending.promise; },
+    warmAdjacentVideoPlayer: async () => false,
+    closeAuthorPanel: (panel, options) => {
+      assert.equal(panel, drawer);
+      drawerCloses.push({ ...options });
+      calls.push("close-drawer");
+      panel.isConnected = false;
+      modal = "";
+    },
+    promoteAdjacentPanelDom: (direction, video) => { calls.push(`promote:${video.id}`); return Promise.resolve(); },
+    openVideo: async (id, options) => {
+      openings.push({ id, ...options });
+      calls.push(`open:${id}`); state.shortVideo.current = videos.get(id) || { id };
+      return true;
+    },
+    replaceRoute: (route) => calls.push(`route:${route.shortVideoId}`),
+    pushRoute: (route) => calls.push(`push-route:${route.shortVideoId}`),
+    syncActiveControlBar() {}, renderStats() {}, renderView: options => { renders.push({ ...options }); refresh(); },
+    stopShortVideoSoundPreview() {},
+    syncShortVideoModalPlayback() {},
+    refreshAdjacentPanelsDom: refresh, resumeActiveSound: () => {
+      calls.push("resume-sound"); playback.paused = false; playback.playCalls += 1;
+    },
+    syncAuthorPanelCurrentTile: () => calls.push("sync-author"), scheduleAdjacentNavigationPrefetch() {},
+    scheduleWheelGestureRelease() {}, showBrowserToast: (notice) => notices.push(notice), showError: (error) => errors.push(error),
+    railNav: (label, callback, disabled) => ({ label, callback, disabled,
+      setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; } }),
+    setBodyClass() {}, loadVideos: async () => {}, applyShortVideoFeedSnapshot() {}
+  });
+  vm.runInContext(`${implementation}\nglobalThis.navigationApi = { beginShortVideoNavigation, cancelShortVideoNavigation, isCurrentShortVideoNavigation, shortVideoNavigationUnknown, hydratePromotedShortVideo, promoteAdjacentMedia, loadAdjacentVideos, openAdjacent, flushQueuedAdjacent, syncCurrentNavigationDom, renderBrowserNav, showHome };`, context);
+  return {
+    context, state, videos, details, adjacent, animations, collections, calls, notices, errors, playback,
+    api: context.navigationApi
+  };
+}
+
 function fixture() {
   const f = navigationFixture(), deleted = new Set(), requests = [], deletions = [], authorCache = new Map();
   const server = [...f.videos.values()];

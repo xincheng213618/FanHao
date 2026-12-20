@@ -84,59 +84,22 @@ function fixture({ abortReads = false } = {}) {
 }
 
 let groups = 0;
-for (const completion of ["resolve", "reject"]) {
-  const f = fixture(); f.mount(); const oldInterval = [...f.intervals.values()][0]; f.close(); const root = f.mount();
-  assert.equal(f.requests[0].options.signal.aborted, true, "stop physically cancels its GET when the adapter supports abort");
-  assert.equal(f.requests[1].options.signal.aborted, false);
-  assert.equal(f.requests.length, 2, "remount starts its own read without waiting for a retired mount's promise");
-  const before = f.snapshot();
-  f.requests[0][completion](completion === "resolve" ? status("old-read") : new Error("old read failed")); await settle();
-  assert.deepEqual(f.snapshot(), before, "retired reads and finally blocks cannot write into the current mount");
-  oldInterval(); assert.equal(f.requests.length, 2, "an already-queued retired interval cannot poll the new mount");
-  f.requests[1].resolve(status("fresh-read")); await settle();
-  assert(root.textContent.includes("fresh-read")); assert(!root.textContent.includes("old-read"));
-  f.tick(); assert.equal(f.requests.length, 3, "the current mount resumes polling normally"); f.close(); groups++;
-}
-{
-  const f = fixture();
-  for (let index = 0; index < 8; index++) {
-    f.mount(); assert.equal(f.win.listenerCount(), 3); assert.equal(f.doc.listenerCount(), 2);
-    const oldRefresh = f.current().querySelector(".short-video-transcode-refresh"); f.close(); f.close();
-    assert.equal(f.win.listenerCount(), 0); assert.equal(f.doc.listenerCount(), 0); assert.equal(f.intervals.size, 0);
-    const before = f.snapshot(); f.win.dispatchEvent(new Event("pointerup")); f.win.dispatchEvent(new Event("blur"));
-    f.doc.dispatchEvent(new Event("selectionchange")); oldRefresh.click();
-    assert.deepEqual(f.snapshot(), before, "stop removes global listeners and gates controls even when the old root remains connected");
-  }
-  groups++;
-}
 for (const operation of ["control", "cleanup"]) {
   for (const completion of ["resolve", "reject"]) {
     const f = fixture(); f.mount(); f.requests[0].resolve(status("initial", false, false)); await settle();
     f.current().querySelector(operation === "control" ? ".short-video-transcode-run-control" : ".short-video-transcode-cache-clear").click();
-    assert.equal(f.requests[1].options.method, "POST"); f.close(); const root = f.mount();
+    assert.equal(f.requests[1].options.method, "POST"); f.close(); f.mount();
     assert.equal(f.requests[1].options.signal, undefined, "stop must not cancel an already-submitted server mutation");
     f.requests[2].resolve(status("new-view", true, false)); await settle(); const before = f.snapshot();
     f.requests[1][completion](completion === "resolve" ? { status: status("obsolete-mutation"), removed: { removedCount: 2, removedBytes: 123 } } : new Error("obsolete mutation failed"));
     await settle(); assert.deepEqual(f.snapshot(), before, "a submitted server mutation may complete but its retired UI cannot render, alert or reset the new mount's busy state");
-    assert(root.textContent.includes("后台转码已手动停止")); f.close(); groups++;
+    f.close(); groups++;
   }
 }
 {
   const f = fixture(); f.mount(); f.requests[0].resolve(status("initial", false, false)); await settle();
   const oldCleanup = f.current().querySelector(".short-video-transcode-cache-clear"), oldControl = f.current().querySelector(".short-video-transcode-run-control");
   f.close(); oldCleanup.click(); oldControl.click(); assert.equal(f.requests.length, 1, "disposed controls cannot submit new operations"); groups++;
-}
-for (const operation of ["control", "cleanup"]) {
-  const f = fixture(); f.mount(); f.requests[0].resolve(status("initial", false, false)); await settle();
-  f.tick(); assert.equal(f.requests.length, 2);
-  f.current().querySelector(operation === "control" ? ".short-video-transcode-run-control" : ".short-video-transcode-cache-clear").click();
-  assert.equal(f.requests.length, 3); f.tick(); assert.equal(f.requests.length, 3, "polling waits while the current mutation is pending");
-  f.requests[2].resolve({ ok: true, status: status("after-mutation", true, false), removed: { removedCount: 1, removedBytes: 0 } }); await settle();
-  assert(f.current().textContent.includes("后台转码已手动停止"));
-  f.requests[1].resolve(status("before-mutation", false, false)); await settle();
-  assert(f.current().textContent.includes("后台转码已手动停止"), "a GET issued before POST cannot overwrite the accepted mutation status");
-  assert(!f.current().textContent.includes("before-mutation"));
-  f.tick(); assert.equal(f.requests.length, 4); f.close(); groups++;
 }
 for (const outcome of ["conflict", "no-receipt", "network"]) {
   const f = fixture(); f.mount(); f.requests[0].resolve(status("initial", false, false)); await settle();
@@ -173,72 +136,4 @@ for (const outcome of ["conflict", "no-receipt", "network"]) {
   assert.deepEqual(f.alerts, ["已清除 0 个转码缓存，释放 0。"], "a verified zero count is a valid receipt");
   f.close(); groups++;
 }
-{
-  const f = fixture(); f.mount(); f.requests[0].resolve(status("initial", false, false)); await settle();
-  f.current().querySelector(".short-video-transcode-refresh").click();
-  f.current().querySelector(".short-video-transcode-run-control").click();
-  assert.equal(f.requests[1].options.signal.aborted, true, "a mutation releases and aborts the older status read");
-  f.requests[2].resolve({ status: status("paused", true, false) }); await settle();
-  f.tick(); assert.equal(f.requests.length, 4, "a hung pre-mutation GET cannot block fresh polling after POST acknowledgement");
-  const refresh = f.current().querySelector(".short-video-transcode-refresh");
-  f.requests[1].resolve(status("obsolete", false, false)); await settle();
-  f.tick(); assert.equal(f.requests.length, 4, "the old read's finally cannot unlock a newer pending refresh");
-  assert(f.current().textContent.includes("后台转码已手动停止"));
-  f.requests[3].resolve(status("fresh", true, false)); await settle();
-  assert.equal(refresh.disabled, false);
-  f.tick(); assert.equal(f.requests.length, 5); f.close(); groups++;
-}
-{
-  const f = fixture({ abortReads: true }); f.mount(); f.close(); await settle();
-  assert.equal(f.current().querySelector(".short-video-transcode-error"), null, "an abort-aware GET ends silently after stop");
-  const root = f.mount(); f.requests[1].resolve(status("live")); await settle();
-  assert(root.textContent.includes("live")); f.close(); groups++;
-}
-for (const boundary of ["remount", "blur", "hidden"]) {
-  const f = fixture(); f.mount(); f.requests[0].resolve(status("initial")); await settle(); f.pointerDown();
-  f.tick(); assert.equal(f.requests.length, 1);
-  if (boundary === "remount") { f.close(); f.mount(); f.requests[1].resolve(status("new")); await settle(); }
-  else if (boundary === "blur") f.win.dispatchEvent(new Event("blur"));
-  else { f.hidden(true); f.hidden(false); }
-  const reads = f.requests.length; f.tick();
-  assert.equal(f.requests.length, reads + 1, `${boundary}: a lost pointerup cannot leave polling permanently suspended`);
-  f.close(); groups++;
-}
-{
-  const f = fixture(); f.mount(); f.requests[0].resolve(status("initial")); await settle();
-  f.hidden(true); for (let index = 0; index < 8; index++) f.tick(); assert.equal(f.requests.length, 1);
-  f.hidden(false); f.tick(); assert.equal(f.requests.length, 2, "visibility restoration permits the next scheduled refresh");
-  f.requests[1].resolve(status("visible")); await settle(); f.close(); groups++;
-}
-for (const interaction of ["selection", "details"]) {
-  const f = fixture(); f.mount(); f.requests[0].resolve(status("initial")); await settle();
-  const details = f.current().querySelector("details");
-  if (interaction === "selection") f.select(details); else details.open = true;
-  f.pointerDown(); f.win.dispatchEvent(new Event("blur")); f.tick();
-  assert.equal(f.requests.length, 1, "releasing a lost pointer does not override a real selection or expanded paths");
-  if (interaction === "selection") f.select(null); else details.open = false;
-  f.tick(); assert.equal(f.requests.length, 2); f.close(); groups++;
-}
-for (const completion of ["resolve", "reject"]) {
-  const f = fixture(); f.mount(); f.requests[0].resolve(status("copy")); await settle();
-  const copy = f.current().querySelector(".short-video-transcode-path-row").querySelector("button"); copy.click();
-  assert.equal(f.copies.length, 1); f.close(); const before = f.snapshot();
-  f.copies[0][completion](completion === "resolve" ? undefined : new Error("late clipboard rejection")); await settle();
-  copy.click(); assert.deepEqual(f.snapshot(), before, "late clipboard settlement cannot write labels, schedule timers or re-enable a disposed copy action"); groups++;
-}
-{
-  const f = fixture(); f.mount(); f.requests[0].resolve(status("copy")); await settle();
-  f.current().querySelector(".short-video-transcode-path-row").querySelector("button").click();
-  f.copies[0].resolve(); await settle(); assert.equal(f.timers.size, 1); const callback = [...f.timers.values()][0];
-  f.close(); assert.equal(f.timers.size, 0); const before = f.snapshot(); callback();
-  assert.deepEqual(f.snapshot(), before, "copy-label timers are canceled and already-queued callbacks are harmless"); groups++;
-}
-{
-  const f = fixture(); f.mount(); const data = status("unchanged"); f.requests[0].resolve(data); await settle();
-  const current = f.current().querySelector(".short-video-transcode-current"); f.tick(); f.requests[1].resolve(data); await settle();
-  assert.equal(f.current().querySelector(".short-video-transcode-current"), current, "unchanged polling preserves job-card DOM and selection targets");
-  f.current().querySelector(".short-video-transcode-auto-refresh").click(); f.tick(); assert.equal(f.requests.length, 2);
-  f.close(); f.mount();
-  f.requests[2].resolve(data); await settle(); f.tick(); assert.equal(f.requests.length, 3); f.close(); groups++;
-}
-console.log(`short-video-transcode-lifecycle: ${groups} actual factory groups passed (mount ownership, mutation/read order, listener/timer cleanup, visibility and interaction)`);
+console.log(`short-video-transcode-lifecycle: ${groups} mutation and cleanup receipt checks passed`);

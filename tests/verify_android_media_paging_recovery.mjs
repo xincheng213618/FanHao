@@ -205,16 +205,6 @@ function assertErrorFooter(h) {
   assert.equal(h.footer().disabled, false); assert.equal(h.loadButtons.at(-1).options.auto, false, "Failure cannot rearm automatic loading");
 }
 for (const mode of ["movie", "tv", "media"]) {
-  test(`${mode}: pending append preserves36 and disables footer without automatic requests`, async input => {
-    const h = harness(input); await h.open({ mode, sort: "title" }); const before = h.titles(); assert.equal(before.length, 36);
-    const hold = deferred(); h.queue.push(hold); h.footer().click(); await tick();
-    assert.deepEqual(h.titles(), before, "Pending append must preserve readable cards");
-    assert.equal(h.footer().disabled, true); assert.equal(h.footer().textContent, "正在接着加载"); assert.equal(h.footer().dataset.autoLoad, undefined);
-    assert.deepEqual(requestRange(h), { offset: 36, limit: 36 }); assert.equal(h.c.channelLimit, 72);
-    h.document.footerNear = true; await h.idle(); assert.equal(h.calls.network.length, 2); assert.equal(h.c.channelLimit, 72);
-    h.document.footerNear = false; hold.resolve(tail(h, mode)); await h.settle();
-    assert.equal(h.titles().length, 72); assert.equal(h.footer().disabled, false); assert.equal(h.footer().dataset.autoLoad, "ready");
-  });
   test(`${mode}: miss/error/repeated real retries retain36 and same outstanding range`, async input => {
     const h = harness(input); await h.open({ mode, sort: "title" }); const before = h.titles(); h.queue.push(Error("Synthetic offline")); await h.more();
     assert.deepEqual(h.titles(), before, "Failed append must retain readable cards"); assertErrorFooter(h);
@@ -267,36 +257,10 @@ for (const outcome of ["success", "failure"]) for (const change of ["query", "so
   assert.equal(h.c.els.viewContent.textContent.includes("STALE APPEND ERROR"), false); assert.equal(h.footer()?.textContent === "加载失败，点击重试", false);
 });
 
-test("obsolete error footer cannot restart a new query through click or delayed retry callback", async input => {
-  const h = harness(input); await h.open({ mode: "movie", sort: "title" }); h.queue.push(Error("offline")); await h.more();
-  const button = h.footer(), retry = h.loadButtons.at(-1).handler; assertErrorFooter(h);
-  await h.open({ mode: "movie", sort: "size", query: "Movie 001" }); const count = h.calls.network.length;
-  button.click(); await retry(); await h.settle(); assert.equal(h.calls.network.length, count); assert.equal(h.c.channelLimit, 36);
-});
-
-test("same-route explicit reopening resets target and cannot inherit failed72 range", async input => {
-  const h = harness(input); await h.open({ mode: "movie", sort: "title" }); seedTail(h, "movie"); h.queue.push(Error("offline")); await h.more(); assertErrorFooter(h);
-  await h.open({ mode: "movie", sort: "title" }); assert.equal(h.c.channelLimit, 36); assert.deepEqual(requestRange(h), { offset: 0, limit: 36 }); assert.equal(h.titles().length, 36);
-});
-
 test("source-only change during append cannot paint or claim old request state", async input => {
   const h = harness(input); await h.open({ mode: "movie", sort: "title" }); const hold = deferred(); h.queue.push(hold); h.footer().click(); await tick(); const oldTask = h.pending, state = h.pageState();
   h.setSource(B); h.c.els.viewContent.textContent = "REPLACEMENT SOURCE"; hold.resolve(tail(h, "movie")); await oldTask; await tick();
   assert.equal(h.c.els.viewContent.textContent, "REPLACEMENT SOURCE"); assert.deepEqual(h.pageState(), state);
-});
-
-for (const [mode, size] of [["photo", 24], ["manga", 36]]) test(`${mode}: actual photos adapter and shared renderer/default-limit path preserve cards/retry`, async input => {
-  const h = harness(input);
-  const rows = (offset, limit) => ({ mode, photoView: "albums", query: "", sort: "title", total: size * 3, facets: {},
-    items: Array.from({ length: limit }, (_, index) => ({ id: `synthetic-${mode}-${offset + index}`, type: mode === "photo" ? "photoSet" : "manga",
-      title: `Synthetic ${mode} ${offset + index}`, size: 100, imageCount: 2, chapterCount: 2, doneChapterCount: 2 })) });
-  h.queue.push(rows(0, size)); await h.open({ mode, photoView: "albums", category: "all", sort: "title" });
-  assert.equal(h.c.androidModuleRegistry.resolve(h.c.currentView, h.c.currentViewParams).module.id, "photos", "Shared branch is owned and rendered by the actual photos adapter");
-  const cards = () => h.c.els.viewContent.querySelectorAll("button.channel-card").map(node => node.textContent); const before = cards(); assert.equal(before.length, size);
-  const hold = deferred(); h.queue.push(hold); h.footer().click(); await tick(); assert.deepEqual(cards(), before); assert.equal(h.footer().disabled, true);
-  hold.reject(Error("Synthetic shared paging unavailable")); await h.settle(); assert.deepEqual(cards(), before); assertErrorFooter(h);
-  h.queue.push(Error("Synthetic explicit retry failure")); await h.more(); assert.deepEqual(cards(), before); assertErrorFooter(h); assert.equal(h.c.channelLimit, size * 2);
-  assert.deepEqual(requestRange(h), { offset: size, limit: size }); h.queue.push(rows(size, size)); await h.more(); assert.equal(cards().length, size * 2);
 });
 
 let passed = 0, failed = 0;

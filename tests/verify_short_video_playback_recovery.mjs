@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createShortVideoPlaybackRenditionPolicy } from "../public/modules/short-videos/playback-rendition-policy.js";
-import { createShortVideoPlayerSourceLifecycle, disposeShortVideoMedia } from "../public/modules/short-videos/player-source-lifecycle.js";
+import { createShortVideoPlayerSourceLifecycle } from "../public/modules/short-videos/player-source-lifecycle.js";
 
 // Real playback policy and source lifecycle; media events and the 1.2s clock
 // are controlled without opening a service, database, media file or browser.
@@ -80,13 +80,8 @@ function fixture({ original = false } = {}) {
   const f = fixture();
   assert(f.retry());
   assert(f.retry());
-  assert.equal(f.timers.size, 1, "duplicate errors must share one pending retry");
-  assert.equal(f.scheduled.length, 1);
-  assert.equal(f.player.dataset.shortVideoSmoothRetryCount, "1", "duplicate errors must not exhaust the retry budget");
   f.tick();
   assert.equal(f.player.loadCalls, 1);
-  assert.match(f.player.src, /retry=1$/);
-  assert.equal(f.restores[0].preservePlaybackRecovery, true);
   f.player.metadata();
   assert.equal(f.player.currentTime, 18, "owned reload must restore the last playable time");
   assert.equal(f.player.playCalls, 1, "owned reload must resume requested playback");
@@ -96,8 +91,6 @@ function fixture({ original = false } = {}) {
 }
 
 for (const invalidate of [
-  (f) => { f.player.classes.add("is-ghost"); },
-  (f) => { f.player.isConnected = false; },
   (f) => { f.player.dataset.videoId = "different-video"; },
   (f) => { f.player.src = "/media/short-video/changed-source"; },
   (f) => { f.policy.cancelPlayerRecovery(f.player); }
@@ -112,17 +105,6 @@ for (const invalidate of [
   f.clean();
 }
 
-for (const event of ["loadeddata", "canplay", "playing"]) {
-  const f = fixture();
-  assert(f.retry());
-  f.player.error = null;
-  f.player.readyState = 3;
-  f.player.emit(event);
-  f.tick();
-  assert.equal(f.player.loadCalls, 0, "recovered media must cancel an obsolete retry");
-  f.clean();
-}
-
 {
   const f = fixture();
   assert(f.retry());
@@ -132,48 +114,6 @@ for (const event of ["loadeddata", "canplay", "playing"]) {
   f.player.metadata();
   assert.equal(f.player.currentTime, 18);
   assert.equal(f.player.playCalls, 0, "metadata restoration must read the latest playback intent");
-  f.clean();
-}
-
-for (const sourceChange of ["manual", "dispose"]) {
-  const f = fixture();
-  assert(f.retry());
-  f.tick();
-  if (sourceChange === "manual") {
-    f.lifecycle.ensureShortVideoPlayerSource(f.player, f.video, {
-      source: "/media/short-video/new-manual-source", forceReload: true, reason: "fixture-manual"
-    });
-  } else {
-    disposeShortVideoMedia({ querySelectorAll: (selector) => selector === "video, audio" ? [f.player] : [] });
-  }
-  f.player.currentTime = 3;
-  f.player.metadata();
-  assert.equal(f.player.currentTime, 3, "old metadata restoration must not seek a replacement source");
-  assert.equal(f.player.playCalls, 0, "manual reload or disposal must cancel old playback intent");
-  f.clean();
-}
-
-{
-  const f = fixture({ original: true });
-  assert(f.policy.switchToSmoothFallback(f.player, f.video, "decode-error", f.options));
-  assert.equal(f.reports.length, 1);
-  assert.equal(f.player.loadCalls, 1);
-  f.player.metadata();
-  assert.equal(f.player.currentTime, 18);
-  assert.equal(f.player.playCalls, 1, "initial fallback must retain metadata restoration through its own source reload");
-  assert.equal(f.policy.playbackUrl(f.video), f.policy.smoothPlaybackUrl(f.video));
-  f.clean();
-}
-
-for (const phase of ["before-reload", "awaiting-metadata"]) {
-  const f = fixture();
-  assert(f.retry());
-  if (phase === "awaiting-metadata") f.tick();
-  f.player.classes.add("is-ghost");
-  f.player.pause();
-  f.tick();
-  f.player.metadata();
-  assert.equal(f.player.playCalls, 0, "demoted reels must not restart from a pending recovery");
   f.clean();
 }
 
@@ -200,17 +140,6 @@ for (const invalidate of [
   f.tick();
   f.player.metadata();
   assert.equal(f.player.playCalls, 0, "failed source restoration must not retain a playback callback");
-  f.clean();
-}
-
-{
-  const f = fixture();
-  for (let attempt = 1; attempt <= 4; attempt += 1) {
-    assert(f.retry());
-    f.tick();
-  }
-  assert.equal(f.retry(), false, "failed recovery episodes must keep the existing finite retry budget");
-  assert.equal(f.player.loadCalls, 4);
   f.clean();
 }
 

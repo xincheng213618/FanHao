@@ -662,24 +662,20 @@ export function createIntakeLibrarySearch({ section, form, status, results, sele
   async function subtitleChanged(workId, saved) {
     if (!catalog || !workId) return;
     const id = String(workId);
+    const wasReviewed = saved && reviewed.has(id);
     subtitleReads.get(id)?.abort();
-    subtitleReads.delete(id);
-    if (saved) {
-      subtitleChanges.set(id, { hasSidecar: true, hasChineseSidecar: true });
-      if (reviewed.has(id)) {
-        try { setReviewed(id, false); return; }
-        catch { /* The successful subtitle save still updates the catalog. */ }
-      }
-      updateCatalogWork(id);
-      return;
-    }
     const controller = new AbortController();
     subtitleReads.set(id, controller);
     try {
       const { work } = await readCatalog(`/api/works/${encodeURIComponent(id)}`, controller.signal);
-      if (subtitleReads.get(id) !== controller || !work?.traits?.flags) return;
+      if (subtitleReads.get(id) !== controller || String(work?.id) !== id || !work?.traits?.flags) return;
       const { hasSidecar, hasChineseSidecar } = work.traits.flags;
+      if (typeof hasSidecar !== "boolean" || typeof hasChineseSidecar !== "boolean") return;
       subtitleChanges.set(id, { hasSidecar, hasChineseSidecar });
+      if (wasReviewed && hasChineseSidecar && reviewed.has(id)) {
+        try { setReviewed(id, false); return; }
+        catch { /* The verified subtitle flags still apply if storage is unavailable. */ }
+      }
       updateCatalogWork(id);
     } catch { /* Keep the last verified catalog state if the updated work cannot be read. */ }
     finally { if (subtitleReads.get(id) === controller) subtitleReads.delete(id); }

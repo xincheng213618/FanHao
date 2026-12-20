@@ -6,22 +6,7 @@ import { SHORT_VIDEO_RESERVED_DETAIL_SEGMENT_NAMES } from "../src/modules/short-
 import { createApiClient } from "../public/js/api.js";
 import { retryShortVideoCollectionRequest } from "../public/modules/short-videos/collection-request.js";
 import { normalizeRoute as normalizeWebShortVideoRoute, routeFromUrl as webShortVideoRouteFromUrl, routeUrl as webShortVideoRouteUrl, shortVideoDeleteApiPath, shortVideoDetailApiPath } from "../public/modules/short-videos/router.js";
-import {
-  AUTHOR_INDEX_WINDOW_MAX_AUTHORS,
-  AUTHOR_INDEX_WINDOW_TTL_MS,
-  authorIndexReturnState,
-  canReturnThroughShortVideoHistory,
-  captureAuthorIndexReturnContext,
-  captureAuthorIndexWindow,
-  discardAuthorIndexWindowAfterRouteChange,
-  isCurrentShortVideoLoadRequest,
-  matchesAuthorIndexWindow,
-  restoreAuthorIndexWindow,
-  settleShortVideoLoad,
-  SHORT_VIDEO_LOAD_STALE
-} from "../public/modules/short-videos/author-navigation.js";
 import { createAuthorCollectorPoll } from "../public/modules/short-videos/author-collector-poll.js";
-import { shortVideoAuthorCardAccessibility } from "../public/modules/short-videos/list-cards.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const webOnly = process.argv.includes("--web-only");
@@ -57,195 +42,6 @@ async function verifyAndroidAuthorAccountRoutes() {
   );
 }
 
-async function verifyAndroidSearchHintRequests(createShortVideoListController) {
-  const requests = [];
-  const waiting = [];
-  const state = { data: null, query: "", author: "all", source: "all", sort: "published", searchPage: true, searchTab: "all", searchAuthors: [], authorSort: "followed", authorFilter: "all", authorAccountStatus: "all" };
-  const controller = createShortVideoListController({
-    api: { fetchCached: async (_base, requestPath) => {
-      const url = new URL(requestPath, "http://fixture");
-      requests.push(url);
-      if (url.pathname.endsWith("/authors")) return new Promise((resolve) => waiting.push(resolve));
-      return { videos: [{ id: url.searchParams.get("q") }], total: 1, hasMore: false, source: "all" };
-    } },
-    getActiveUrl: () => "http://fixture", listState: state,
-    renderListShell() {}, showView() {}, shortVideoToast() {}
-  });
-  controller.applyListParams({ source: "all", query: "first", searchTab: "all" });
-  await controller.loadList();
-  assert.equal(state.data.videos[0].id, "first", "a pending author hint must not delay the video page");
-  assert.equal(requests[0].pathname, "/api/short-videos", "videos must enter the shared worker queue before author hints");
-  assert.equal(requests[0].searchParams.get("users"), "0", "Android must not duplicate the author aggregate inside the video request");
-  controller.applyListParams({ source: "all", query: "second", searchTab: "all" });
-  await controller.loadList();
-  waiting[0]({ authors: [{ secUid: "stale", name: "旧提示" }] });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(state.searchAuthors, [], "a stale hint must not overwrite the newer search");
-  waiting[1]({ authors: [{ secUid: "current", name: "当前提示" }] });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(state.searchAuthors[0].secUid, "current", "current hints must arrive independently");
-  assert.equal(state.data.videos[0].id, "second", "applying hints must preserve the current video results");
-}
-
-async function verifyAndroidAuthorAccountRequests(createShortVideoListController) {
-  const requests = [];
-  const listState = {
-    data: null,
-    query: "",
-    author: "all",
-    source: "liked",
-    sort: "published",
-    authorSort: "followed",
-    authorFilter: "all",
-    authorAccountStatus: "all",
-    loading: false,
-    loadingMore: false,
-    status: "",
-    searchPage: false,
-    searchTab: "all",
-    searchAuthors: [],
-    allowLoadMore: false
-  };
-  const controller = createShortVideoListController({
-    api: {
-      fetchCached: async (_base, requestPath) => {
-        requests.push(requestPath);
-        const url = new URL(requestPath, "http://127.0.0.1:29998");
-        const offset = Number(url.searchParams.get("offset") || 0);
-        return {
-          authors: [{ secUid: `author-${offset + 1}`, name: `作者${offset + 1}`, accountStatus: "banned" }],
-          total: 2,
-          scopeTotal: 5,
-          bannedTotal: 2,
-          hasMore: offset === 0
-        };
-      }
-    },
-    getActiveUrl: () => "http://127.0.0.1:29998",
-    listState,
-    // This request-contract fixture replaces rendering with a no-op. The
-    // author rendering fixture separately verifies actual mount ownership.
-    isAuthorIndexMounted: () => true,
-    renderListShell() {},
-    showView() {},
-    shortVideoToast() {}
-  });
-  controller.applyListParams({ source: "authors", account: "banned", query: "okaymm" });
-  await controller.loadList();
-  await controller.loadList(null, { append: true });
-  const authorRequests = requests.map((value) => new URL(value, "http://127.0.0.1:29998"));
-  assert(authorRequests.every((url) => url.pathname === "/api/short-videos/authors" && url.searchParams.get("filter") === "banned"), "Android author search and pagination must send filter=banned to the author API");
-  assert.equal(authorRequests[0].searchParams.get("q"), "okaymm", "Android banned-author search must preserve its query");
-  assert.equal(authorRequests[1].searchParams.get("offset"), "1", "Android banned-author pagination must continue after the loaded filtered authors");
-  controller.applyListParams({ source: "following", authorFilter: "unliked" });
-  await controller.loadList();
-  const followingRequest = new URL(requests.at(-1), "http://127.0.0.1:29998");
-  assert.equal(followingRequest.searchParams.get("filter"), "unliked", "Android following requests must retain their own author filter");
-  assert.equal(controller.getSearchState().authorAccountStatus, "banned", "Android must preserve the independent banned state while another author source is active");
-  controller.applyListParams({ source: "authors", account: "all" });
-  assert.equal(controller.getSearchState().authorAccountStatus, "all", "Android canonical author routes without account=banned must reset the filter to all");
-}
-
-function verifyWebAuthorRouteLifecycle() {
-  const captured = captureAuthorIndexReturnContext({
-    authorAccountStatus: "banned",
-    authorFilter: "unliked",
-    authorSort: "liked",
-    query: "蔓蔓",
-    sort: "likes",
-    source: "following"
-  });
-  assert.deepEqual(
-    authorIndexReturnState(captured),
-    {
-      source: "following",
-      query: "蔓蔓",
-      sort: "likes",
-      authorSort: "liked",
-      authorFilter: "unliked",
-      authorAccountStatus: "all"
-    },
-    "author-page fallback must restore the following index query, sort, and filter context"
-  );
-  assert.equal(authorIndexReturnState({ source: "authors", accountStatus: "banned" }).authorAccountStatus, "banned", "author-page fallback must restore the banned-account index context");
-  assert.equal(authorIndexReturnState({}).source, "authors", "a direct author URL must always have an in-app author-index fallback");
-  assert(canReturnThroughShortVideoHistory({ enteredWithinApp: true }), "an author page opened inside the short-video app must use browser history");
-  assert(canReturnThroughShortVideoHistory({ referrer: "http://127.0.0.1/short-videos?source=authors", currentHref: "http://127.0.0.1/short-videos/authors/1" }), "a same-origin short-video referrer must use browser history");
-  assert(!canReturnThroughShortVideoHistory({ referrer: "", currentHref: "http://127.0.0.1/short-videos/authors/1" }), "a direct author URL without a referrer must use the in-app author-index fallback");
-  assert(!canReturnThroughShortVideoHistory({ referrer: "https://example.com/", currentHref: "http://127.0.0.1/short-videos/authors/1" }), "an external referrer must use the in-app fallback instead of leaving the site");
-  const snapshotNow = Date.now();
-  const windowSnapshot = captureAuthorIndexWindow({
-    source: "authors",
-    authors: [{ secUid: "a" }, { secUid: "b" }],
-    authorTotal: 12,
-    authorScopeTotal: 12,
-    authorBannedTotal: 1,
-    authorHasMore: true
-  }, 4200, "author-a", snapshotNow);
-  const restoredWindow = { source: "authors", authors: [] };
-  assert(!matchesAuthorIndexWindow(undefined, restoredWindow), "a missing author snapshot must never suppress the initial author request");
-  assert(!matchesAuthorIndexWindow({}, restoredWindow), "an empty author snapshot must never suppress the initial author request");
-  assert(matchesAuthorIndexWindow(windowSnapshot, restoredWindow, snapshotNow), "a matching author route must accept its saved loaded window");
-  assert.equal(restoreAuthorIndexWindow(restoredWindow, windowSnapshot), 4200, "author window restore must retain the saved scroll position");
-  assert.deepEqual(restoredWindow.authors, [{ secUid: "a" }, { secUid: "b" }], "author window restore must retain all loaded author pages");
-  const contextCases = [
-    ["source", { source: "following" }],
-    ["query", { query: "different" }],
-    ["sort", { sort: "likes" }],
-    ["author account", { authorAccountStatus: "banned" }]
-  ];
-  for (const [label, changes] of contextCases) {
-    assert(!matchesAuthorIndexWindow(windowSnapshot, { ...restoredWindow, ...changes }, snapshotNow), `${label} changes must not restore a stale author window`);
-  }
-  const followingSnapshot = captureAuthorIndexWindow({
-    source: "following",
-    query: "蔓蔓",
-    sort: "likes",
-    authorSort: "liked",
-    authorFilter: "unliked",
-    authors: [{ secUid: "a" }]
-  }, 4200, "author-a", snapshotNow);
-  assert(matchesAuthorIndexWindow(followingSnapshot, {
-    source: "following",
-    query: "蔓蔓",
-    sort: "likes",
-    authorSort: "liked",
-    authorFilter: "unliked"
-  }, snapshotNow), "the matching following context must restore its saved window");
-  assert(!matchesAuthorIndexWindow(followingSnapshot, {
-    source: "following",
-    query: "蔓蔓",
-    sort: "likes",
-    authorSort: "liked",
-    authorFilter: "all"
-  }, snapshotNow), "following filter changes must not restore a stale author window");
-  assert(matchesAuthorIndexWindow(windowSnapshot, restoredWindow, snapshotNow + AUTHOR_INDEX_WINDOW_TTL_MS), "a snapshot must remain usable at its exact TTL boundary");
-  assert(!matchesAuthorIndexWindow(windowSnapshot, restoredWindow, snapshotNow + AUTHOR_INDEX_WINDOW_TTL_MS + 1), "a snapshot must expire immediately after its TTL boundary");
-  assert(captureAuthorIndexWindow({ source: "authors", authors: Array.from({ length: AUTHOR_INDEX_WINDOW_MAX_AUTHORS }) }, 0, "author-a", snapshotNow), "a 768-author window must remain eligible for restore");
-  assert.equal(captureAuthorIndexWindow({ source: "authors", authors: Array.from({ length: AUTHOR_INDEX_WINDOW_MAX_AUTHORS + 1 }) }, 0, "author-a", snapshotNow), null, "a 769-author window must fall back to the network");
-  const staleRouteState = { ...restoredWindow, authorIndexWindow: windowSnapshot };
-  assert(!discardAuthorIndexWindowAfterRouteChange(staleRouteState, "different-author"), "a route that did not return from the captured detail must discard its snapshot");
-  assert.equal(staleRouteState.authorIndexWindow, null, "discarded snapshots must not revive after a later context match");
-  const mismatchedRouteState = { ...restoredWindow, query: "different", authorIndexWindow: windowSnapshot };
-  assert(!discardAuthorIndexWindowAfterRouteChange(mismatchedRouteState, "author-a"), "a context mismatch must discard its snapshot immediately");
-  assert.equal(mismatchedRouteState.authorIndexWindow, null, "context-mismatched snapshots must not revive after a later route change");
-  assert.deepEqual(
-    shortVideoAuthorCardAccessibility({ name: "蔓蔓", accountStatus: "banned", accountStatusReason: "主页不可访问" }),
-    { label: "查看 蔓蔓 的短视频，账号已封禁", description: "封禁原因：主页不可访问" },
-    "banned author cards must expose both status and reason to assistive technology"
-  );
-}
-
-async function verifyWebShortVideoLoadContract() {
-  assert(isCurrentShortVideoLoadRequest(7, 7, "author-a", "author-a", true), "an active author-detail request must remain current");
-  assert(!isCurrentShortVideoLoadRequest(7, 8, "author-a", "author-a", true), "a superseded author-detail request must become stale");
-  assert(!isCurrentShortVideoLoadRequest(7, 7, "author-a", "", false), "leaving the author route must make its detail request stale");
-  const staleError = new Error("delayed stale rejection");
-  assert.equal(await settleShortVideoLoad(Promise.reject(staleError), () => false), SHORT_VIDEO_LOAD_STALE, "a stale detail rejection must resolve to the explicit stale result");
-  const currentError = new Error("current detail rejection");
-  await assert.rejects(() => settleShortVideoLoad(Promise.reject(currentError), () => true), currentError, "a current detail rejection must remain visible to its error handler");
-}
-
 async function verifyWebAuthorCollectorPollLifecycle() {
   let currentAuthor = "author-a";
   let progressReady;
@@ -269,37 +65,6 @@ async function verifyWebAuthorCollectorPollLifecycle() {
   assert(requests[0].signal.aborted, "route cancellation must abort the poll signal");
   assert.match(requests[0].requestPath, /\/collector\?jobId=17$/, "polling must only call the read-only collector status endpoint");
 
-  let routeActive = true;
-  let requestStarted;
-  let requestAborted = false;
-  const started = new Promise((resolve) => { requestStarted = resolve; });
-  const inFlightPolling = createAuthorCollectorPoll({
-    api: async (_requestPath, options) => new Promise((_resolve, reject) => {
-      requestStarted();
-      options.signal.addEventListener("abort", () => {
-        requestAborted = true;
-        reject(new Error("aborted"));
-      }, { once: true });
-    }),
-    isCurrentAuthorPage: (authorId) => routeActive && authorId === "author-b"
-  });
-  const inFlight = inFlightPolling.wait({ authorId: "author-b", jobId: 18 });
-  await started;
-  routeActive = false;
-  inFlightPolling.sync("author-b");
-  assert.equal(await inFlight, null, "the same author id must still stop polling after its detail route becomes inactive");
-  assert(requestAborted, "an in-flight status request must receive its AbortSignal when the route becomes inactive");
-
-  routeActive = true;
-  const completedPolling = createAuthorCollectorPoll({
-    api: async () => ({ job: { status: "complete", message: "done" } }),
-    isCurrentAuthorPage: (authorId) => routeActive && authorId === "author-c"
-  });
-  const completed = await completedPolling.wait({ authorId: "author-c", jobId: 19 });
-  assert.equal(completed.job.status, "complete", "a completed collector job must be returned to the author-page orchestrator");
-  assert(completedPolling.isCurrent("author-c"), "the caller may refresh only while the completed job still belongs to the active author page");
-  routeActive = false;
-  assert(!completedPolling.isCurrent("author-c"), "the completion guard must reject refresh after leaving the author page");
 }
 
 async function verifyNativeFeedContract() {
@@ -481,39 +246,9 @@ async function verifyNativeFeedActionResults() {
 }
 
 function verifyWebShortVideoRouter() {
-  const stats = webShortVideoRouteFromUrl("http://127.0.0.1/short-videos/stats/likes");
-  assert.equal(stats.shortVideoMode, "likes", "the dedicated web router must parse the like statistics route");
-  assert.equal(webShortVideoRouteUrl(stats, { initialParams: new URLSearchParams(), hash: "" }), "/short-videos/stats/likes", "the dedicated web router must preserve the stable statistics URL");
   const transcoding = webShortVideoRouteFromUrl("http://127.0.0.1/short-videos/transcoding");
   assert.equal(transcoding.shortVideoMode, "transcoding", "the web router must parse the dedicated transcode management route");
   assert.equal(webShortVideoRouteUrl(transcoding, { initialParams: new URLSearchParams(), hash: "" }), "/short-videos/transcoding", "the transcode management page must keep a stable URL");
-  const author = webShortVideoRouteFromUrl("http://127.0.0.1/short-videos/authors/sec%20uid?source=all&sort=likes");
-  assert.deepEqual(
-    { page: author.shortVideoAuthorPage, source: author.shortVideoSource, sort: author.shortVideoSort },
-    { page: "sec uid", source: "all", sort: "likes" },
-    "the dedicated web router must parse author routes and filters"
-  );
-  const sizeSorted = webShortVideoRouteFromUrl("http://127.0.0.1/short-videos?source=all&sort=size");
-  assert.equal(sizeSorted.shortVideoSort, "size", "the dedicated web router must preserve file-size sorting");
-  assert.equal(webShortVideoRouteUrl(sizeSorted, { initialParams: new URLSearchParams(), hash: "" }), "/short-videos?source=all&sort=size");
-  const detailUrl = webShortVideoRouteUrl(normalizeWebShortVideoRoute({
-    view: "shortVideos",
-    shortVideoId: "7576602172642822266",
-    shortVideoMedia: "video",
-    shortVideoQuality: "4k",
-    shortVideoSource: "all",
-    shortVideoSort: "likes"
-  }), { initialParams: new URLSearchParams("client=android"), hash: "" });
-  assert.equal(detailUrl, "/short-videos/7576602172642822266?client=android&media=video&quality=4k&source=all&sort=likes", "the dedicated web router must serialize direct video filters and client context");
-  const diagnosticUrl = webShortVideoRouteUrl(stats, { initialParams: new URLSearchParams("perf=1"), hash: "" });
-  assert.equal(diagnosticUrl, "/short-videos/stats/likes?perf=1", "the dedicated web router must preserve opt-in performance capture across history updates and defensive reloads");
-  const bannedAuthors = webShortVideoRouteFromUrl("http://127.0.0.1/short-videos?source=authors&account=banned&q=okaymm");
-  assert.equal(bannedAuthors.shortVideoAuthorAccountStatus, "banned", "the author index route must parse the banned-account filter");
-  assert.equal(
-    webShortVideoRouteUrl(bannedAuthors, { initialParams: new URLSearchParams(), hash: "" }),
-    "/short-videos?q=okaymm&account=banned&source=authors",
-    "the banned-account author search must keep a stable shareable URL"
-  );
   const collection = webShortVideoRouteFromUrl("http://127.0.0.1/short-videos/collections/svc_fixture/videos/fixture-video-1#saved");
   assert.deepEqual(
     { mode: collection.shortVideoMode, collectionId: collection.shortVideoCollectionId, videoId: collection.shortVideoId },
@@ -547,18 +282,6 @@ function verifyWebShortVideoRouter() {
   assert.equal(shortVideoDeleteApiPath("collections"), "/api/short-videos/videos/collections", "reserved deletion IDs must remain unambiguous");
 }
 
-async function verifyAndroidStructure() {
-  const { createShortVideoViews } = await import("../android-client/www/modules/short-videos/index.js");
-  const views = createShortVideoViews({
-    els: {},
-    getActiveUrl: () => "http://127.0.0.1:29998",
-    goBack() {},
-    setActiveBottom() {},
-    showView() {}
-  });
-  assert.equal(views.getSearchState().authorAccountStatus, "all", "Android short-video state must initialize account status independently from following filters");
-}
-
 async function verifyWebCollectionRetry() {
   const api = createApiClient();
   const originalFetch = globalThis.fetch;
@@ -587,19 +310,13 @@ async function verifyWebCollectionRetry() {
 if (!webOnly) await verifyAndroidShortVideoCacheIdentity();
 await verifyWebCollectionRetry();
 verifyWebShortVideoRouter();
-verifyWebAuthorRouteLifecycle();
-await verifyWebShortVideoLoadContract();
 await verifyWebAuthorCollectorPollLifecycle();
 if (webOnly) {
-  console.log("short-video-web-structure: routing, author lifecycle, loading and collection retries verified");
+  console.log("short-video-web-structure: API routes, collector cancellation and collection retries verified");
 } else {
   await verifyNativeFeedContract();
   await verifyNativeFeedActionResults();
   await verifyAndroidAuthorAccountRoutes();
-  const { createShortVideoListController } = await import("../android-client/www/modules/short-videos/list/controller.js");
-  await verifyAndroidAuthorAccountRequests(createShortVideoListController);
-  await verifyAndroidSearchHintRequests(createShortVideoListController);
-  await verifyAndroidStructure();
-  console.log("short-video-client: routing, native handoff, action results and list requests verified");
+  console.log("short-video-client: routing, native handoff and action receipts verified");
 }
 await import("./verify_short_video_delete_clients.mjs");

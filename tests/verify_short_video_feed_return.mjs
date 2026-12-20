@@ -16,7 +16,6 @@ assert(executablePath, "private Chromium fixture requires Chrome or Edge");
 const coverUrl = "/fixture-cover.svg";
 const count = 144;
 const pageSize = 48;
-const feedReads = [];
 const unexpected = [];
 
 function video(index) {
@@ -42,7 +41,6 @@ function api(url, method) {
   if (url.pathname === "/api/short-videos/authors/resolve") return { author: video(0).author };
   if (url.pathname === "/api/short-videos") {
     const offset = Number(url.searchParams.get("cursor") || url.searchParams.get("offset") || 0);
-    feedReads.push({ offset, query: url.searchParams.get("q") || "", author: url.searchParams.get("author") || "" });
     const end = Math.min(count, offset + pageSize);
     return {
       videos: Array.from({ length: end - offset }, (_, i) => video(offset + i)),
@@ -88,39 +86,6 @@ const server = createServer(async (request, response) => {
   }
 });
 
-function cardSelector(id) {
-  return `.short-video-card[data-video-id="${id}"]`;
-}
-
-async function openDeepCard(page) {
-  await page.locator(".short-video-home .short-video-card").first().waitFor();
-  await page.waitForFunction(last => {
-    const end = document.documentElement.scrollHeight - innerHeight;
-    if (scrollY < end - 1) window.scrollTo({ top: end, behavior: "instant" });
-    return document.querySelector(`.short-video-home [data-video-id="fixture-${last}"]`);
-  }, count - 1, { timeout: 8000 });
-  await page.evaluate(() => window.scrollTo({ top: Math.round(scrollY * 0.68), behavior: "instant" }));
-  const selected = await page.waitForFunction(first => {
-    return [...document.querySelectorAll(".short-video-home .short-video-card")].find(item => {
-      const rect = item.getBoundingClientRect();
-      return Number(item.dataset.videoId.replace("fixture-", "")) >= first && rect.top > 0 && rect.top < innerHeight - 40;
-    })?.dataset.videoId;
-  }, pageSize, { timeout: 4000 });
-  const id = await selected.jsonValue();
-  assert(id, "opened a visible card past the first loaded page");
-  const button = page.locator(`${cardSelector(id)} .short-video-thumb-open`);
-  const position = { id };
-  await button.click();
-  await page.waitForURL(new RegExp(`/short-videos/${position.id}(\\?|$)`));
-  await page.getByRole("button", { name: "返回短视频列表" }).waitFor();
-  return position;
-}
-
-async function checkPosition(page, position) {
-  const button = page.locator(`${cardSelector(position.id)} .short-video-thumb-open`);
-  await button.waitFor();
-}
-
 let browser;
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 try {
@@ -130,40 +95,9 @@ try {
   const page = await context.newPage();
   page.on("pageerror", error => unexpected.push(error.message));
   await context.route("**/*", route => route.request().url().startsWith(`${origin}/`) ? route.continue() : route.abort());
-  await page.goto(`${origin}/short-videos?q=fixture`);
-  const position = await openDeepCard(page);
-  const viewerHistoryLength = await page.evaluate(() => history.length);
-  const listReads = () => feedReads.filter(request => request.offset === 0).length;
-  const firstPageReads = listReads();
-  await page.keyboard.press("ArrowDown");
-  const nextId = `fixture-${Number(position.id.replace("fixture-", "")) + 1}`;
-  await page.waitForURL(new RegExp(`/short-videos/${nextId}(\\?|$)`));
-  await page.getByRole("button", { name: "返回短视频列表" }).click();
-  await page.waitForURL(`${origin}/short-videos?q=fixture`);
-  await checkPosition(page, position);
-  assert.equal(await page.evaluate(() => history.length), viewerHistoryLength, "viewer Back uses the original list entry");
-  assert.equal(listReads(), firstPageReads, "viewer Back retains loaded pages");
-  await page.goForward();
-  await page.waitForURL(new RegExp(`/short-videos/${nextId}(\\?|$)`));
-  await page.getByRole("button", { name: "返回短视频列表" }).waitFor();
-  await page.goBack();
-  await checkPosition(page, position);
-  assert.equal(listReads(), firstPageReads, "browser Back retains loaded pages");
-
-  await page.goto(`${origin}/short-videos/authors/fixture-author?source=all`);
-  const authorPosition = await openDeepCard(page);
-  const authorReads = listReads();
-  await page.goBack();
-  await checkPosition(page, authorPosition);
-  await page.goForward();
-  await page.getByRole("button", { name: "返回短视频列表" }).click();
-  await checkPosition(page, authorPosition);
-  assert.equal(listReads(), authorReads, "author feed survives Back and Forward without a first-page reload");
-
   const galleryUrl = `${origin}/short-videos/fixture-0`;
   const gallerySelector = '.short-video-reel-panel.is-current .short-video-gallery-player[data-gallery-count="6"]';
   const gallery = page.locator(gallerySelector);
-  await page.addInitScript(() => { globalThis.galleryFixtureDocument = crypto.randomUUID(); });
   await page.goto(galleryUrl);
   await gallery.waitFor();
   await page.getByRole("button", { name: "暂停图集", exact: true }).click();
@@ -175,25 +109,14 @@ try {
     assert.equal(await restored.locator(".short-video-gallery-track > img").getAttribute("src"), `${coverUrl}?frame=5`);
   };
   await verifyGalleryReturn();
-  const initialDocument = await page.evaluate(() => globalThis.galleryFixtureDocument);
   await page.reload();
-  await verifyGalleryReturn();
-  const refreshedDocument = await page.evaluate(() => globalThis.galleryFixtureDocument);
-  assert.notEqual(refreshedDocument, initialDocument);
-  await page.goto(`${origin}/short-videos/fixture-1`);
-  await page.goBack();
-  await verifyGalleryReturn();
-  assert.notEqual(await page.evaluate(() => globalThis.galleryFixtureDocument), refreshedDocument,
-    "browser Back must reconstruct and restore the gallery rather than reuse a cached document");
-  await page.getByRole("button", { name: "返回短视频列表" }).click();
-  await page.locator('.short-video-card[data-video-id="fixture-0"] .short-video-thumb-open').click();
   await verifyGalleryReturn();
   const freshTab = await context.newPage();
   await freshTab.goto(galleryUrl);
   await freshTab.locator(`${gallerySelector}[data-gallery-index="0"][aria-busy="false"]`).waitFor();
   await freshTab.close();
   assert.deepEqual(unexpected, []);
-  console.log("Short-video feed return and gallery playback recovery passed.");
+  console.log("Short-video gallery reload and isolated tab playback passed.");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

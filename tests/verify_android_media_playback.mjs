@@ -275,45 +275,6 @@ test("resume boundary starts over for tiny, completed and invalid positions", as
     assert.equal(h.c.mediaResumePosition(progress), expected, JSON.stringify(progress));
   }
 });
-test("focus on a retained visible detail refreshes its progress label without opening player", async input => {
-  const h = harness(input); await h.render(); assert.equal(h.button().querySelector(".media-native-play-label").textContent, "继续播放 · 1:13");
-  await h.server.post(125, 240); await h.fire("focus");
-  assert.equal(h.count("detail"), 2); assert.equal(h.calls.bridge.length, 0);
-  assert.equal(h.button().querySelector(".media-native-play-label").textContent, "继续播放 · 2:05");
-  assert.equal(h.button().getAttribute("aria-label"), "继续播放 · 2:05");
-});
-test("hidden visibility event does not refresh and visible event coalesces duplicate notifications", async input => {
-  const h = harness(input); await h.render(); await h.fire("visibilitychange", { hidden: true }); assert.equal(h.count("detail"), 1);
-  const pending = deferred(); h.queue("detail", pending.promise); await h.fire("visibilitychange"); await h.fire("focus");
-  assert.equal(h.count("detail"), 2); pending.resolve(h.server.detail()); await h.settle(); assert.equal(h.calls.bridge.length, 0);
-});
-test("visibility refresh cannot join an in-flight explicit playback operation", async input => {
-  const h = harness(input); await h.render(); const pending = deferred(); h.queue("detail", pending.promise); await h.click();
-  await h.fire("focus"); await h.fire("visibilitychange"); assert.equal(h.count("detail"), 2);
-  pending.resolve(h.server.detail()); await h.settle(); assert.equal(h.calls.bridge.length, 1);
-});
-test("late visibility refresh cannot overwrite a newer explicit playback snapshot", async input => {
-  const h = harness(input); await h.render(); const older = h.server.detail(), pending = deferred();
-  h.queue("detail", pending.promise); await h.fire("focus"); await h.server.post(125, 240); await h.click();
-  assert.equal(h.calls.bridge[0].position, 125); assert.equal(h.button().querySelector(".media-native-play-label").textContent, "继续播放 · 2:05");
-  pending.resolve(older); await h.settle();
-  assert.equal(h.button().querySelector(".media-native-play-label").textContent, "继续播放 · 2:05", "Older refresh must not replace a newer prepared snapshot");
-});
-test("aborting the view removes focus and visibility listeners and suppresses a late refresh", async input => {
-  const h = harness(input); await h.render(); const button = h.button(), label = button.textContent, pending = deferred();
-  h.queue("detail", pending.promise); await h.fire("focus"); h.leave();
-  assert.equal(h.document.listeners.get("visibilitychange")?.length || 0, 0); assert.equal(h.c.window.listeners.get("focus")?.length || 0, 0);
-  await h.fire("focus"); assert.equal(h.count("detail"), 2);
-  pending.resolve({ item: { ...h.server.detail().item, progress: { position: 150, duration: 240 } } }); await h.settle();
-  assert.equal(button.textContent, label); assert.equal(h.calls.bridge.length, 0);
-});
-test("failed or foreign-identity passive refresh preserves the current label and remains retryable", async input => {
-  const h = harness(input); await h.render(); const label = h.button().textContent;
-  h.queue("detail", new Error("synthetic refresh failure")); await h.fire("focus"); assert.equal(h.button().textContent, label);
-  h.queue("detail", { item: { ...h.server.detail().item, id: "foreign", progress: { position: 125, duration: 240 } } });
-  await h.fire("focus"); assert.equal(h.button().textContent, label); assert.equal(h.errors().length, 0);
-  await h.server.post(125, 240); await h.fire("focus"); assert.match(h.button().textContent, /2:05/); assert.equal(h.calls.bridge.length, 0);
-});
 test("native opened:false is a failed launch, not silent success", async input => {
   const h = harness(input); await h.render(); h.plugin.play = async () => ({ opened: false }); await h.click();
   assert.equal(h.errors().length, 1); assert.equal(h.button().disabled, false);

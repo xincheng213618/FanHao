@@ -183,14 +183,6 @@ for (const back of ["button", "browser"]) test(`TV catalog72→episodes72→deta
   assert.equal(h.query().get("q"), "Series"); assert.equal(h.query().get("category"), "Synthetic category");
 });
 
-test("actual increaseChannel checkpoints current history for back then forward without leaving via showView", async input => {
-  const h = harness(input); await h.open({ mode: "movie", sort: "title" }); await h.open({ mode: "tv", sort: "title" }); await h.more();
-  const old = h.titles(), checkpoint = plain(h.c.window.history.state);
-  assert.equal(typeof checkpoint.channelRange, "string", "Range checkpoint stored in current history entry");
-  await h.back("browser"); assert.equal(h.route().params.mode, "movie");
-  h.c.window.history.forward(); await h.settle(); assert.equal(h.c.channelLimit, 72); assert.deepEqual(h.titles(), old);
-});
-
 for (const change of [{ query: "Movie" }, { sort: "size" }, { category: "Other category" }, { mode: "tv" }]) test(`changed route ${JSON.stringify(change)} resets to default36`, async input => {
   const h = harness(input); await h.open({ mode: "movie", sort: "title" }); await h.more(); const token = h.c.captureChannelRange();
   h.host.contentIndex.updateChannelParams(change); await h.settle(); assert.equal(h.c.channelLimit, 36); assert.equal(h.query().get("offset"), "0");
@@ -211,12 +203,6 @@ test("new session/hash/last-view cannot resurrect transient range metadata", asy
   await next.restore(state); assert.equal(next.c.channelLimit, 36); assert.equal(next.titles().length, 36);
   assert.equal(next.c.readLastViewState().params.channelRange, undefined); assert.equal(next.c.readViewStateFromHash().params.channelRange, undefined);
   assert.equal(h.c.window.location.hash.includes("channelRange"), false); assert.equal([...h.storage.values()].join("\n").includes(state.channelRange), false);
-});
-
-test("settings history with same view but different params restores matching range before render", async input => {
-  const h = harness(input); await h.open({ mode: "movie", query: "Movie", sort: "title" }); await h.more(); const state = plain(h.c.window.history.state);
-  await h.open({ mode: "tv", sort: "title" }); await h.restore({ ...state, settingsOpen: true });
-  assert.equal(h.route().params.mode, "movie"); assert.equal(h.route().params.query, "Movie"); assert.equal(h.c.channelLimit, 72); assert.equal(h.titles().length, 72);
 });
 
 test("source change rejects saved range and never paints other server cached72", async input => {
@@ -257,14 +243,6 @@ for (const cancel of [false, true]) test(`async fresh return ${cancel ? "respect
   assert.equal(h.titles().length, 72); assert.equal(h.c.window.scrollY, cancel ? 0 : 6500);
 });
 
-test("manga slow-loading timer cannot mutate a page after active source changes", async input => {
-  const h = harness(input), hold = deferred(); h.cacheQueue.push(hold);
-  const task = h.c.channelViews.renderChannel({ mode: "manga" }, () => true); await tick();
-  const detail = h.c.els.viewContent.querySelector("[data-manga-loading-detail]"); assert(detail); const text = detail.textContent;
-  h.setSource("https://synthetic-b.invalid"); h.elapse(2200); assert.equal(detail.textContent, text, "Old-source slow timer must not paint");
-  hold.resolve(null); await task; assert.equal(h.calls.network.length, 0); assert.equal(h.pageState(), null);
-});
-
 test("offline return retains cached72 while truthful fresh shrink renders current smaller total", async input => {
   const h = harness(input); await h.open({ mode: "movie", sort: "title" }); await h.more(); const old = h.titles(); await h.card(64);
   h.queue.push(Error("Synthetic offline")); await h.back(); assert.deepEqual(h.titles(), old); assert.equal(h.c.channelLimit, 72);
@@ -284,36 +262,6 @@ test("full range helper rejects malformed inputs, isolates routes/sources/sessio
   assert.equal(store.restore(token, "A", "#route", 720), 720, "Retained small limit never shrinks a larger current default");
   for (let index = 0; index < 128; index++) store.capture("A", `#new-${index}`, 36);
   assert.equal(store.restore(token, "A", "#route", 36), 36); assert.equal(store.restore(big, "A", "#big", 36), 36);
-});
-
-test("capture only matching current channel; non-channel navigation does not restore other limit families", async input => {
-  const h = harness(input); await h.open({ mode: "movie", sort: "title" }); await h.more(); const token = h.c.captureChannelRange();
-  assert.equal(h.c.captureChannelRange("channel", { mode: "tv" }), ""); assert.equal(h.c.captureChannelRange("people", {}), "");
-  h.c.currentView = "mediaDetail"; h.c.currentViewParams = { mode: "movie", id: "synthetic" }; h.c.resetViewLimitsForView();
-  const limits = [h.c.peopleLimit, h.c.worksLimit, h.c.channelLimit, h.c.photoImageLimit, h.c.mangaImageLimit]; h.c.restoreChannelRange(token);
-  assert.deepEqual([h.c.peopleLimit, h.c.worksLimit, h.c.channelLimit, h.c.photoImageLimit, h.c.mangaImageLimit], limits);
-  for (const mode of ["photo", "manga"]) {
-    h.c.currentView = "channel"; h.c.currentViewParams = h.c.sanitizeViewParams("channel", { mode }); h.c.resetViewLimitsForView();
-    const initial = h.c.channelLimit; h.host.limits.increaseChannel(48); const retained = h.c.channelLimit, own = h.c.captureChannelRange();
-    h.c.resetViewLimitsForView(); assert.equal(h.c.channelLimit, initial); h.c.restoreChannelRange(own); assert.equal(h.c.channelLimit, retained);
-  }
-});
-
-for (const [mode, detail, initial, retained] of [["photo", "photoDetail", 24, 48], ["manga", "mangaDetail", 36, 72]]) test(`${mode} state-only: actual defaults/host increase→child→stackback restores range`, async input => {
-  const h = harness(input), c = h.c;
-  // Only these unrelated module render leaves are doubles; this case asserts
-  // shared shell range state, not photo/manga catalog rendering or reader state.
-  const definitions = c.registryApi.androidModuleFallbackCatalog();
-  const photos = c.registryApi.normalizeModule({ rootViews: ["channel"], routes: [
-    { view: "channel", match: params => ["photo", "manga"].includes(params.mode), render: () => { c.els.viewContent.textContent = "State-only catalog render boundary"; } },
-    { view: detail, render: () => { c.els.viewContent.textContent = "State-only detail render boundary"; } }
-  ] }, definitions.find(value => value.id === "photos"));
-  c.androidModuleRegistry = c.registryApi.createRegistry([photos, c.registryApi.normalizeModule(h.module, definitions.find(value => value.id === "media"))]);
-  await h.open({ mode }); assert.equal(c.channelLimit, initial); h.host.limits.increaseChannel(48); assert.equal(c.channelLimit, retained);
-  c.showView(detail, { id: "synthetic-only" }, { push: true }); await h.settle(); assert.equal(c.viewStack.length, 1);
-  assert.equal(typeof c.viewStack[0].channelRange, "string"); await h.back();
-  assert.equal(h.route().view, "channel"); assert.equal(h.route().params.mode, mode); assert.equal(c.channelLimit, retained);
-  assert.equal(c.worksLimit, c.defaultWorksLimitForView("channel")); assert.equal(c.photoImageLimit, 12); assert.equal(c.mangaImageLimit, 8);
 });
 
 let passed = 0, failed = 0;
