@@ -16,7 +16,7 @@ import requests
 from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from code_parser import loose_code_key, normalize_code
+from code_parser import loose_code_key, normalize_code, stored_code_key
 from javdb_card_facts import parse_javdb_rating_facts
 from remote_image_cache import cache_remote_images, ensure_remote_image_schema, upsert_remote_image
 
@@ -166,7 +166,7 @@ def main() -> None:
             for index, target in enumerate(targets, 1):
                 try:
                     meta = client.fetch_by_code(target.code, target.detail_url)
-                    if not meta:
+                    if not meta or stored_code_key(meta.code) != stored_code_key(target.code):
                         stats["miss"] += 1
                         write_jsonl(log_path, result_payload("miss", target, {"reason": "no exact JavDB match"}))
                         print(f"[{index}/{len(targets)}] MISS {target.code} {target.work.get('title')}", flush=True)
@@ -886,20 +886,10 @@ def parse_search_candidates(html: str, base_url: str, config: dict | None = None
 
 
 def choose_search_candidate(query_code: str, candidates: list[dict]) -> dict | None:
-    query_key = loose_code_key(query_code)
-    exact = [candidate for candidate in candidates if loose_code_key(candidate.get("code")) == query_key]
-    if len(exact) == 1:
-        return exact[0]
-    if exact:
-        return exact[0]
-
-    fuzzy = [
-        candidate
-        for candidate in candidates
-        if query_key and (query_key in loose_code_key(candidate.get("code")) or loose_code_key(candidate.get("code")) in query_key)
-    ]
-    if len(fuzzy) == 1:
-        return fuzzy[0]
+    query_key = stored_code_key(query_code)
+    for candidate in candidates:
+        if query_key and stored_code_key(candidate.get("code")) == query_key:
+            return candidate
     return None
 
 

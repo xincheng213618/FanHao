@@ -1,16 +1,26 @@
 import argparse
+import json
 import mimetypes
+import os
 import re
 import sqlite3
+import stat
+import tempfile
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
-import json
+
+if __package__:
+    from .code_parser import normalize_code, stored_code_key
+else:
+    from code_parser import normalize_code, stored_code_key
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB = PROJECT_ROOT / "data" / "actor-profiles.sqlite"
 DEFAULT_LIBRARY_INDEX = PROJECT_ROOT / "data" / "library-index.json"
 DEFAULT_SOURCE_PREFIXES = ["G:/"]
+OTHER_INFO_NAMES = ("javdb-info.txt", "info.source.txt", "info(1).txt", "info.txt.fanhao-partial")
 
 
 def main() -> None:
@@ -29,7 +39,7 @@ def main() -> None:
         "info_error_rows_ignored": 0,
         "errors": 0,
     }
-    with sqlite3.connect(args.db) as conn:
+    with closing(sqlite3.connect(args.db)) as conn:
         stats["info_error_rows_ignored"] = conn.execute(
             "SELECT COUNT(*) FROM work_info WHERE lower(coalesce(status, '')) = 'error'"
         ).fetchone()[0]
@@ -51,11 +61,11 @@ def main() -> None:
         try:
             info = info_rows.get(work.get("id"))
             if info:
-                info_path = choose_info_path(folder, args.overwrite)
-                if info_path:
+                text = render_info_text(info)
+                code = work.get("code") or normalize_code(work.get("directoryName") or folder.name)
+                if save_info_text(folder, text, expected_code=code, overwrite=args.overwrite, write=args.write):
                     stats["info_pending"] += 1
                     if args.write:
-                        info_path.write_text(render_info_text(info) + "\n", encoding="utf-8")
                         stats["info_written"] += 1
 
             cover = cover_rows.get(work.get("id"))
@@ -80,7 +90,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--all-sources", action="store_true", help="处理所有来源；默认只同步 --source-prefix 指定来源。")
     parser.add_argument("--source-prefix", action="append", default=[], help="只同步这些本机路径前缀；可重复。默认 G:/。例：F:/ 或 O:/[珍藏]")
     parser.add_argument("--person-id", action="append", default=[])
-    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--overwrite", action="store_true", help="允许覆盖封面。更新 info.txt 还需番号一致，有 javdb-info.txt 时跳过文本。")
     return parser.parse_args()
 
 
@@ -128,13 +138,74 @@ def work_folder_path(work: dict) -> Path | None:
 
 
 def choose_info_path(folder: Path, overwrite: bool) -> Path | None:
+    # An old sidecar may describe another work in a shared folder. Never
+    # create a second file, or consolidate two files during a backfill.
+    for name in OTHER_INFO_NAMES:
+        try:
+            (folder / name).lstat()
+        except FileNotFoundError:
+            continue
+        return None
     info_path = folder / "info.txt"
-    if overwrite or not info_path.exists():
+    try:
+        entry = info_path.lstat()
+    except FileNotFoundError:
         return info_path
-    fallback = folder / "javdb-info.txt"
-    if overwrite or not fallback.exists():
-        return fallback
-    return None
+    if not overwrite or not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        return None
+    return info_path
+
+
+def info_code(text: str) -> str:
+    values = re.findall(
+        r"^[ \t]*(?:video_?id|code|番号|品番|作品番号|识别码|識別碼)[ \t]*[:：=][ \t]*([^\r\n]+)",
+        text.lstrip("\ufeff"), re.I | re.M,
+    )
+    # Keep prefixes and edition numbers intact even when the search parser
+    # would identify a shorter code inside the value.
+    if not all(re.fullmatch(r"[a-zA-Z0-9._ \t-]+", value) and re.search(r"\d", value) for value in values):
+        return ""
+    keys = {stored_code_key(value) for value in values}
+    return keys.pop() if len(keys) == 1 else ""
+
+
+def save_info_text(folder: Path, text: str, *, overwrite: bool, write: bool, expected_code: str = "") -> Path | None:
+    target = choose_info_path(folder, overwrite)
+    code = info_code(text)
+    if not target or not code:
+        return None
+    if any(value and code != stored_code_key(value) for value in (expected_code, normalize_code(folder.name))):
+        return None
+    content = text.rstrip("\r\n") + "\n"
+    if overwrite and target.exists():
+        original = target.lstat()
+        if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+            return None
+        try:
+            previous = target.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            return None
+        if code != info_code(previous):
+            return None
+        if write:
+            temp = tempfile.NamedTemporaryFile(mode="w", dir=folder, encoding="utf-8", suffix=".tmp", delete=False)
+            pending = Path(temp.name)
+            try:
+                with temp:
+                    temp.write(content)
+                if choose_info_path(folder, overwrite) != target:
+                    return None
+                current = target.lstat()
+                if (not os.path.samestat(current, original) or current.st_size != original.st_size
+                        or current.st_mtime_ns != original.st_mtime_ns):
+                    return None
+                pending.replace(target)
+            finally:
+                pending.unlink(missing_ok=True)
+    elif write:
+        with target.open("x", encoding="utf-8") as stream:
+            stream.write(content)
+    return target
 
 
 def choose_cover_path(folder: Path, cover_mime: str, image_url: str, overwrite: bool) -> Path | None:

@@ -2,6 +2,21 @@ import { parseInfoMetadata, parseInfoMetadataImageUrl, renderInfoMetadataText, s
 
 const CASES = [
   {
+    name: "Exported info leaves absent fields empty even when the title contains numbers",
+    input: "video_id: ABC-123\nvideo_title: 2024-01-02 特典映像10分付き\nmetadata_source: fanhao-core",
+    expected: { code: "ABC-123", releaseDate: "", year: "", durationMinutes: null, rating: null, ratingCount: null }
+  },
+  {
+    name: "Exported rating and URL do not supply a missing duration",
+    input: "metadata_source: javdb-backfill\nvideo_id: ABC-124\n发行日期: 2024-02-01\nrating: 4.43分, 由741人評價\nimage_url: https://example.test/2m.jpg",
+    expected: { code: "ABC-124", year: "2024", durationMinutes: null, rating: 4.43, ratingCount: 741 }
+  },
+  {
+    name: "Free-form legacy info still infers date and duration",
+    input: "ABC-125 2024-02-03 125分钟",
+    expected: { code: "ABC-125", releaseDate: "2024-02-03", durationMinutes: 125 }
+  },
+  {
     name: "Kodi/Jellyfin NFO with actors, tags, set and JavDB URL",
     input: `
       <?xml version="1.0" encoding="utf-8"?>

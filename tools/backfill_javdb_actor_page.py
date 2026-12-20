@@ -18,7 +18,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from code_parser import loose_code_key, normalize_code  # noqa: E402
+from code_parser import loose_code_key, normalize_code, stored_code_key  # noqa: E402
 from javdb_card_facts import parse_javdb_rating_facts  # noqa: E402
 from backfill_javdb_metadata import (  # noqa: E402
     DEFAULT_CHROME_BINARY,
@@ -49,6 +49,7 @@ from import_javdb_actor import (  # noqa: E402
     save_profile,
 )
 from remote_image_cache import cache_remote_images, ensure_remote_image_schema, upsert_remote_image  # noqa: E402
+from sync_javdb_sidecars import save_info_text  # noqa: E402
 
 
 DEFAULT_LOG_DIR = Path(__file__).resolve().parents[1] / "data"
@@ -265,7 +266,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--write", action="store_true", help="实际写入 SQLite；不加时为 dry-run。")
     parser.add_argument("--no-cache-images", action="store_true", help="只写 URL，不下载 actor 页/详情页图片到 remote_image_cache。")
     parser.add_argument("--no-write-files", action="store_true", help="只写 SQLite，不回写 info.txt 和 cover.* 到作品目录。")
-    parser.add_argument("--overwrite-files", action="store_true", help="允许覆盖作品目录里的 info.txt / cover.*。默认不覆盖。")
+    parser.add_argument("--overwrite-files", action="store_true", help="允许覆盖封面。更新 info.txt 还需番号一致，有 javdb-info.txt 时跳过文本。")
     parser.add_argument("--list-targets", action="store_true", help="只列出待补项目，不访问 JavDB。")
     parser.add_argument("--limit", type=int, default=0, help="每个人最多处理多少作品；0 不限制。")
     parser.add_argument("--limit-people", type=int, default=0, help="最多处理多少个人物；0 不限制。")
@@ -988,6 +989,12 @@ def process_targets(
 
         try:
             meta = metadata_from_movie(client, movie, target, args)
+            if stored_code_key(meta.code) != stored_code_key(target.code):
+                stats["miss"] += 1
+                write_jsonl(log_path, result_payload("miss", target, {"reason": "detail code mismatch", "detailCode": meta.code}))
+                print(f"  [{index}/{len(targets)}] MISS {target.code} 详情页番号不符 {meta.code}", flush=True)
+                pause(args)
+                continue
             cover_bytes = b""
             cover_mime = ""
             if target.needs_cover and meta.image_url:
@@ -1106,9 +1113,10 @@ def write_sidecar_files(target: WorkTarget, meta: JavDbMeta, cover_bytes: bytes,
     result = {}
     try:
         if target.needs_info:
-            info_path = choose_info_path(folder, args.overwrite_files)
+            info_path = save_info_text(
+                folder, render_raw_text(meta), expected_code=target.code, overwrite=args.overwrite_files, write=True,
+            )
             if info_path:
-                info_path.write_text(render_raw_text(meta) + "\n", encoding="utf-8")
                 result["infoPath"] = str(info_path)
 
         if target.needs_cover and cover_bytes:
@@ -1134,16 +1142,6 @@ def work_folder_path(work: dict) -> Path | None:
     if not re.match(r"^[A-Za-z]:\\", normalized):
         return None
     return Path(normalized)
-
-
-def choose_info_path(folder: Path, overwrite: bool) -> Path | None:
-    info_path = folder / "info.txt"
-    if overwrite or not info_path.exists():
-        return info_path
-    fallback = folder / "javdb-info.txt"
-    if overwrite or not fallback.exists():
-        return fallback
-    return None
 
 
 def choose_cover_path(folder: Path, cover_mime: str, image_url: str, overwrite: bool) -> Path | None:
@@ -1177,10 +1175,9 @@ def list_existing_covers(folder: Path) -> list[Path]:
 
 
 def find_movie(code: str, movie_by_code: dict[str, ActorMovie]) -> ActorMovie | None:
-    key = loose_code_key(code)
+    key = stored_code_key(code)
     for movie_code, movie in movie_by_code.items():
-        movie_key = loose_code_key(movie_code)
-        if movie_key == key or (key and (key in movie_key or movie_key in key)):
+        if key and stored_code_key(movie_code) == key:
             return movie
     return None
 
