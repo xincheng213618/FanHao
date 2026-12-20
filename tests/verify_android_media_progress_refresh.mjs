@@ -17,7 +17,7 @@ import { absoluteUrl } from "../android-client/www/js/image.js";
 // boundaries: no browser, service, device, real media or database is accessed.
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const sha = value => createHash("sha256").update(value).digest("hex");
-const source = read("android-client/www/platform/content-index/channel-views.js");
+const source = read("android-client/www/platform/content-index/channel-views.js").replaceAll("\r\n", "\n");
 const mediaSource = read("android-client/www/modules/media/android-module.js"), appSource = read("android-client/www/app.js");
 const legacy = JSON.parse(read("tests/fixtures/android-media-progress-refresh-before-fix.json"));
 assert.equal(sha(JSON.stringify(legacy.sources)), "1c0b0c8bf9e8b5720dcdde4c39aba5f5c9822122e1345311d7378a9bb87aad83", "Complete frozen87 source bundle");

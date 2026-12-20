@@ -1,6 +1,6 @@
 import { formatNumber } from "../../js/format.js";
-import { createFallbackCover, portraitUrlForPerson } from "../../js/image.js?v=assets-f9a8ab69ea93";
-import { createViewportImageLoader } from "./features/shared/viewport-image-loader.js?v=assets-f9a8ab69ea93";
+import { createFallbackCover, portraitUrlForPerson } from "../../js/image.js?v=assets-afc67189f320";
+import { createViewportImageLoader } from "./features/shared/viewport-image-loader.js?v=assets-afc67189f320";
 
 const PEOPLE_SORT_STORAGE_KEY = "fanhao.android.peopleSort";
 const PEOPLE_FILTER_STORAGE_KEY = "fanhao.android.peopleFilter";

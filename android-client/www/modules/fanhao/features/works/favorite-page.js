@@ -1,10 +1,10 @@
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-f9a8ab69ea93";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-afc67189f320";
 import { formatNumber } from "../../../../js/format.js";
-import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-f9a8ab69ea93";
-import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-f9a8ab69ea93";
-import { workCollectionPath } from "./collection-request.js?v=assets-f9a8ab69ea93";
-import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-f9a8ab69ea93";
+import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-afc67189f320";
+import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-afc67189f320";
+import { workCollectionPath } from "./collection-request.js?v=assets-afc67189f320";
+import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-afc67189f320";
 
 const FAVORITE_BATCH_LIMIT = 500;
 const QUERY_LIMIT = 120;
@@ -20,7 +20,16 @@ export function createFavoriteWorkViews(context) {
     getActiveUrl: context.getActiveUrl,
     getLibrary: context.getLibrary,
     onUserStateChange: context.onUserStateChange,
-    pageDataService: context.pageDataService
+    pageDataService: context.pageDataService,
+    onTrackedWorkChange(id) {
+      // A detail action can finish after the user has returned to this folder.
+      const mount = activePage?.mount;
+      if (!mount || !ownsPage(activePage)) return;
+      const work = mount.visible.find(item => String(item.id) === id);
+      if (work && (!work.favorite || (mount.folderId !== "all" && work.favoriteFolderId !== mount.folderId))) {
+        void refreshPreservingScroll();
+      }
+    }
   });
   const refreshPreservingScroll = context.renderCurrentViewPreservingScroll || context.renderCurrentView;
   let activePage = null;
@@ -256,8 +265,7 @@ export function createFavoriteWorkViews(context) {
 
   function bindBatchCard(page, mount, card, work) {
     if (!work.favorite || work.id == null || work.id === "") return;
-    const record = { card, id: String(work.id), person: card.querySelector(".work-card-grid-person[data-person-id]"),
-      folder: card.querySelector(".work-card-folder-button") };
+    const record = { card, id: String(work.id), person: card.querySelector(".work-card-grid-person[data-person-id]") };
     mount.cards.push(record);
     const toggle = (event) => {
       if (!ownsBatch(page, mount)) return;
@@ -419,16 +427,14 @@ function createBatchButton(text, click) {
   return button;
 }
 
-function syncBatchCard({ card, id, person, folder }, selection) {
+function syncBatchCard({ card, id, person }, selection) {
   if (selection) {
     card.role = "checkbox";
     card.setAttribute("aria-checked", String(selection.ids.has(id)));
     if (person) person.disabled = true;
-    if (folder) folder.disabled = true;
   } else if (card.hasAttribute("aria-checked")) {
     card.role = "button";
     card.removeAttribute("aria-checked");
     if (person) person.disabled = false;
-    if (folder) folder.disabled = false;
   }
 }

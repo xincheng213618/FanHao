@@ -13,7 +13,7 @@ import { captureAccountOwner, rememberAccountPayload, setAccountOwner } from "..
 // methods provide page guards. DOM/events, cache, HTTP, clock, image loading and
 // native bridge are synthetic boundaries; no browser/device/live data is used.
 const read = path => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const source = read("android-client/www/platform/content-index/channel-views.js");
+const source = read("android-client/www/platform/content-index/channel-views.js").replaceAll("\r\n", "\n");
 const appSource = read("android-client/www/app.js"), mediaSource = read("android-client/www/modules/media/android-module.js");
 const legacy = JSON.parse(read("tests/fixtures/android-media-play-intent-before-fix.json"));
 assert.equal(createHash("sha256").update(JSON.stringify(legacy.sources)).digest("hex"), "2debfa53dd639eab0da1049c09ee43cdced8577edc8c0d8240e2189addf9ae86");
@@ -372,7 +372,7 @@ mutate("allow foreign launch identity", "accepted launch foreign failure remains
 mutate("remove actual mounted-button fence", "detach invalidation still cancels an accepted pending launch", value => replaceOnce(value, "document.body.contains(button) && ", ""));
 mutate("remove single-flight click fence", "programmatic double click stays single-flight through background refresh and can retry later", value => replaceOnce(value, "if (button.disabled || !isActive()) return;", "if (!isActive()) return;"));
 mutate("remove source fences but retain page and DOM guards", "source-only replacement with still-mounted button cancels pending native dispatch", value => {
-  let changed = replaceOnce(value, "getActiveUrl() === sourceUrl\n", "true\n");
+  let changed = transformFunction(value, "createNativePlaySurface", method => replaceOnce(method, "getActiveUrl() === sourceUrl\n", "true\n"));
   changed = transformFunction(changed, "openNativeMediaPlayer", method => replaceOnce(method, " || getActiveUrl() !== sourceUrl", ""));
   return transformFunction(changed, "renderMediaDetail", method => replaceOnce(method, " && getActiveUrl() === activeUrl", ""));
 });

@@ -935,8 +935,8 @@ async function verifyWorkLists() {
     console.log(JSON.stringify({ comparisons, negativeControl: negative, scale, native }));
     assert.equal(scale.current.createdCards, 960, "twenty prefix pages create each actual card once");
     assert.equal(scale.current.growingPrefixComparisons, 0, "larger prefixes skip serialization of both response envelopes");
-    assert.equal(scale.current.folderButtons, 960, "each visible local card has exactly one folder action");
-    assert.ok(scale.current.createElementCalls - scale.current.folderButtons <= 16000, "other DOM creation remains bounded by new cards and small controls");
+    assert.equal(scale.current.folderButtons, 0, "folder actions belong to the work detail menu");
+    assert.ok(scale.current.createElementCalls <= 16000, "DOM creation remains bounded by new cards and small controls");
     assert.equal(native.retainedCard, true); assert.equal(native.retainedImage, true); assert.equal(native.retainedMore, true); assert.equal(native.reboundWork, true);
   } finally { await old.context.close(); await next.context.close(); }
 }

@@ -468,13 +468,13 @@ try {
   }
   await verifyLocalDetailActions(page);
   await verifyBatchMove(page, account, later.id);
-  await verifyDirectFolderSave(page, account, later.id);
+  await verifyDetailFolderSave(page, account, later.id);
   const overflow = await page.evaluate(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
     elements: [...document.querySelectorAll("body *")].filter(node => node.getBoundingClientRect().right > innerWidth)
       .slice(0, 12).map(node => [node.className, node.getBoundingClientRect().right]) }));
   assert(overflow.scrollWidth <= overflow.width, `favorite page must fit the viewport: ${JSON.stringify(overflow)}`);
   assert.deepEqual(errors, []);
-  console.log("android-account-folders-browser: passed (folder management, batch move, direct save/retry, scoped action caches, and late marker/delete receipts)");
+  console.log("android-account-folders-browser: passed (folder management, batch move, detail save/retry, scoped action caches, and late marker/delete receipts)");
 } finally { await browser.close(); await fixture.close(); }
 
 async function verifyLocalDetailActions(page) {
@@ -553,7 +553,7 @@ async function verifyLocalDetailActions(page) {
   }
 }
 
-async function verifyDirectFolderSave(page, account, targetId) {
+async function verifyDetailFolderSave(page, account, targetId) {
   const saved = await api("/api/works/102");
   if (saved.work.favorite) await api("/api/favorites/102", "POST", {});
   const work = (await api("/api/works/102")).work;
@@ -569,6 +569,7 @@ async function verifyDirectFolderSave(page, account, targetId) {
   await page.route(origin + "/android-direct-folder-fixture", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/android/styles.css"><link rel="stylesheet" href="/android/modules/fanhao/styles.css"><body><main class="content-panel" data-view="personDetail"><div id="direct-cards" class="work-list cover-grid"></div></main><script type="module" src="/android-direct-folder-fixture.js"></script></body></html>` }));
   await page.route(origin + "/android-direct-folder-fixture.js", route => route.fulfill({ contentType: "text/javascript; charset=utf-8", body: `
     import { createWorkCards } from '/android/modules/fanhao/features/works/cards.js';
+    import { createWorkActions } from '/android/modules/fanhao/features/works/actions.js';
     import { createFavoriteFolderFeature } from '/android/modules/fanhao/features/works/favorite-folders.js';
     import { setAccountOwner } from '/android/js/account-owner.js';
     setAccountOwner(location.origin, ${JSON.stringify(`account:${account.user.id}`)});
@@ -578,36 +579,59 @@ async function verifyDirectFolderSave(page, account, targetId) {
     const libraryWork = structuredClone(work);
     const favoriteFolders = createFavoriteFolderFeature({ getActiveUrl: () => location.origin, getLibrary: () => ({ works: [libraryWork] }) });
     const navigations = [];
-    const cards = createWorkCards({ getActiveUrl: () => location.origin, roots: [root], showView: (...args) => navigations.push(args), favoriteFolders });
-    root.append(cards.createWorkCard(work, { coverGrid: true }));
-    window.directFolderFixture = { work, libraryWork, navigations };
+    const actions = createWorkActions({ getActiveUrl: () => location.origin, favoriteFolders, extractWorkCode: item => item.title });
+    const panel = root.closest('main');
+    const cards = createWorkCards({ getActiveUrl: () => location.origin, roots: [root], showView(...args) {
+      navigations.push(args);
+      panel.dataset.view = args[0];
+      panel.replaceChildren(actions.createActionRow(work));
+    } });
+    function renderCards() {
+      panel.dataset.view = 'personDetail';
+      root.replaceChildren(cards.createWorkCard(libraryWork, { coverGrid: true }));
+      panel.replaceChildren(root);
+    }
+    renderCards();
+    window.directFolderFixture = { work, libraryWork, navigations, renderCards };
   ` }));
   await page.goto(origin + "/android-direct-folder-fixture");
   const card = page.locator('[data-work-detail-id="102"]');
-  const trigger = card.getByRole("button", { name: /^收藏到/ });
+  await card.waitFor();
+  assert.equal(await card.getByRole("button", { name: /收藏到|改夹/ }).count(), 0);
+  await card.press("Enter");
+  assert.deepEqual(await page.evaluate(() => directFolderFixture.navigations), [["workDetail", { workId: work.id }, { push: true }]]);
+  const trigger = page.getByRole("button", { name: "更多", exact: true });
+  const menu = page.getByRole("dialog", { name: "更多操作", exact: true });
   const picker = page.getByRole("dialog", { name: "收藏到…", exact: true });
   const choice = picker.getByRole("button", { name: /稍后再看/ });
+  const openPicker = async (folderName = "") => {
+    await trigger.press("Enter");
+    const entry = menu.getByRole("button", { name: folderName ? `收藏到… · 当前 ${folderName}` : "收藏到…", exact: true });
+    assert((await entry.boundingBox()).height >= 44);
+    await entry.press("Enter");
+    await picker.waitFor();
+    assert.equal(await menu.count(), 0);
+  };
   assert((await trigger.boundingBox()).height >= 44);
-  await trigger.press("Enter");
+  await openPicker();
   await choice.click();
   await picker.getByText("合成收藏保存失败", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => directFolderFixture.work.favorite), false);
   assert.equal(await choice.evaluate(node => document.activeElement === node), true);
   await choice.press("Enter");
   await picker.waitFor({ state: "hidden" });
-  const change = card.getByRole("button", { name: /^改夹.*稍后再看/ });
-  assert.equal(await change.evaluate(node => document.activeElement === node), true);
-  assert.deepEqual(await page.evaluate(() => [directFolderFixture.work.favorite, directFolderFixture.libraryWork.favoriteFolderName, directFolderFixture.navigations.length]), [true, "稍后再看", 0]);
-  assert.equal(await card.locator(".work-cover-badge.favorite").textContent(), "已收藏");
+  assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
+  assert.deepEqual(await page.evaluate(() => [directFolderFixture.work.favorite, directFolderFixture.libraryWork.favoriteFolderName]), [true, "稍后再看"]);
+  assert.equal(await page.getByRole("button", { name: "收藏于 稍后再看" }).getAttribute("aria-pressed"), "true");
   assert.deepEqual(writes, [{ folderId: targetId }, { folderId: targetId }]);
 
-  await change.click();
+  await openPicker("稍后再看");
   const same = page.waitForResponse(response => response.request().method() === "PUT" && response.url() === origin + "/api/favorites/102");
   await choice.click();
   const sameReceipt = await (await same).json();
   assert.ok(sameReceipt.favoriteFolder.createdAt);
   await picker.waitFor({ state: "hidden" });
-  await change.click();
+  await openPicker("稍后再看");
   hold = { entered: deferred(), release: deferred() };
   try {
     const other = page.waitForResponse(response => response.request().method() === "PUT" && response.url() === origin + "/api/favorites/102");
@@ -615,7 +639,7 @@ async function verifyDirectFolderSave(page, account, targetId) {
     await hold.entered.promise;
     await page.keyboard.press("Escape");
     await picker.waitFor({ state: "hidden" });
-    await change.click();
+    await openPicker("稍后再看");
     await choice.click();
     await picker.getByText("此作品的收藏操作正在处理，请稍后再试", { exact: true }).waitFor();
     assert.equal(writes.length, 4);
@@ -623,8 +647,11 @@ async function verifyDirectFolderSave(page, account, targetId) {
     const otherReceipt = await (await other).json();
     assert.equal(otherReceipt.favoriteFolder.createdAt, sameReceipt.favoriteFolder.createdAt);
     await page.keyboard.press("Escape");
-    await card.getByRole("button", { name: /^改夹.*默认收藏/ }).waitFor();
-    assert.deepEqual(await page.evaluate(() => directFolderFixture.navigations), []);
+    await page.getByRole("button", { name: "收藏于 默认收藏" }).waitFor();
+    assert.equal(await page.evaluate(() => directFolderFixture.navigations.length), 1);
+    await page.evaluate(() => directFolderFixture.renderCards());
+    assert.equal(await card.locator(".work-cover-badge.favorite").textContent(), "已收藏");
+    assert.equal(await card.getByRole("button", { name: /收藏到|改夹/ }).count(), 0);
   } finally { hold.release.resolve(); }
 }
 

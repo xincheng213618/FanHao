@@ -10,7 +10,10 @@ import { chromium } from "playwright-core";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert(executablePath, "installed private Chromium required");
-const legacy = new Map(["search-page.js", "work-views.js"].map(name => {
+const moduleName = url => url.pathname.split("/modules/fanhao/")[1];
+const legacy = new Map([
+  "search-page.js", "work-views.js", "features/works/search-data-service.js", "features/works/search-result-toolbar.js"
+].map(name => {
   const path = `android-client/www/modules/fanhao/${name}`;
   return [name, execFileSync("git", ["show", `f110040d02b1eb579461248da9960e97370fa4d2:${path}`], { cwd: root, encoding: "utf8" })];
 }));
@@ -41,23 +44,29 @@ try {
     let failRecovery = false;
     page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== origin, route => route.abort());
-    if (previous) await page.route(url => url.pathname.includes("/modules/fanhao/") && legacy.has(url.pathname.split("/").at(-1)), route =>
-      route.fulfill({ contentType: "text/javascript", body: legacy.get(new URL(route.request().url()).pathname.split("/").at(-1)) }));
+    const servedLegacy = new Set();
+    if (previous) await page.route(url => url.origin === origin && legacy.has(moduleName(url)), route => {
+      const name = moduleName(new URL(route.request().url()));
+      servedLegacy.add(name);
+      return route.fulfill({ contentType: "text/javascript", body: legacy.get(name) });
+    });
     await page.route(url => url.origin === origin && url.pathname === "/api/fanhao/search", async route => {
       const url = new URL(route.request().url());
       const q = url.searchParams.get("q"), category = url.searchParams.get("category");
-      const limit = Number(url.searchParams.get("limit"));
+      const limit = Number(url.searchParams.get("limit")), offset = Number(url.searchParams.get("offset"));
       const total = q === "DIRECT" ? 1 : payloadSize;
-      const works = Array.from({ length: Math.min(limit, total) }, (_, index) => ({
-        id: q === "DIRECT" ? "fixture-fanhao-work-1" : `fixture-${q}-${index}`,
-        title: `Synthetic result ${q} ${index + 1}`, category, personName: "Fixture person",
-        modifiedAt: "2026-10-01T00:00:00.000Z", videoCount: 0, playableCount: 0,
+      const works = Array.from({ length: Math.min(limit, total - offset) }, (_, index) => ({
+        id: q === "DIRECT" ? "fixture-fanhao-work-1" : `fixture-${q}-${offset + index}`,
+        // The western page ties on popularity. Keep the newer records ahead of alphabetically earlier titles.
+        title: `Synthetic result ${q} ${q === "WESTERN" ? total - offset - index : offset + index + 1}`,
+        category, personName: "Fixture person",
+        modifiedAt: new Date(Date.UTC(2026, 9, 1) - offset - index).toISOString(), videoCount: 0, playableCount: 0,
         cachedCover: { coverUrl: "/fixture/poster/work-one.svg" }
       }));
-      const data = { q, category, total, limit, offset: 0, count: works.length, works, people: [], facets: { all: total }, traitFacets: {} };
+      const data = { q, category, total, limit, offset, count: works.length, works, people: [], facets: { all: total }, traitFacets: {} };
       const json = JSON.stringify(data);
       requests.push({ q, limit, category, filter: url.searchParams.get("filter"), sort: url.searchParams.get("sort"),
-        offset: url.searchParams.get("offset"), rows: works.length, bytes: Buffer.byteLength(json) });
+        excludeWestern: url.searchParams.get("excludeWestern"), offset: url.searchParams.get("offset"), rows: works.length, bytes: Buffer.byteLength(json) });
       if (failRecovery && q === "RECOVERY" && limit > 6) {
         return route.fulfill({ status: 503, json: { error: "搜索暂不可用测试" } });
       }
@@ -71,7 +80,14 @@ try {
       const input = page.locator(".fanhao-search-page-field input");
       const cards = page.locator(".fanhao-search-results .work-card");
       const suggestion = page.locator(".fanhao-search-suggestion.work").first();
+      const reads = query => requests.filter(({ q, limit }) => q === query && limit > 6).map(({ limit, offset }) => [limit, offset]);
+      const expectCards = async (query, count) => {
+        await page.waitForFunction(size => document.querySelectorAll(".fanhao-search-results .work-card").length === size, count);
+        assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.workDetailId)),
+          Array.from({ length: count }, (_, index) => `fixture-${query}-${index}`), "pages stay in server order without missing or repeated cards");
+      };
       await cards.first().waitFor();
+      if (previous) assert.deepEqual(servedLegacy, new Set(legacy.keys()));
       const waitSuggestion = async query => {
         await input.fill(query);
         await page.waitForFunction(q => document.querySelector(".fanhao-search-suggestion.work strong")?.textContent.includes(`result ${q} 1`), query);
@@ -107,7 +123,8 @@ try {
       assert.deepEqual(requests.filter(entry => entry.q === "SETTLED" && entry.limit > 6).map(entry => entry.limit), [48]);
 
       await page.locator(".fanhao-search-results .load-more button").click();
-      await page.waitForFunction(() => document.querySelectorAll(".fanhao-search-results .work-card").length === 96);
+      await expectCards("SETTLED", 96);
+      assert.deepEqual(reads("SETTLED"), previous ? [[48, "0"], [96, "0"]] : [[48, "0"], [48, "48"]]);
       await waitWarm("EXPANDED");
       const expandedSubmitMs = await submit("EXPANDED");
       assert.deepEqual(requests.filter(entry => entry.q === "EXPANDED" && entry.limit > 6).map(entry => entry.limit).sort((a, b) => a - b), previous ? [48, 96] : [48]);
@@ -115,7 +132,6 @@ try {
       if (!previous) {
         const results = page.locator(".fanhao-search-results");
         const retry = results.getByRole("button", { name: "重试搜索", exact: true });
-        const searchReads = () => requests.filter(({ q, limit }) => q === "RECOVERY" && limit > 6).map(({ limit }) => limit);
         failRecovery = true;
         await input.fill("RECOVERY");
         await input.press("Enter");
@@ -129,7 +145,7 @@ try {
         await retry.click();
         const { pathname, search } = new URL((await recovered).url());
         await cards.first().getByText("Synthetic result RECOVERY 1", { exact: true }).waitFor();
-        assert.deepEqual(searchReads(), [48, 48]);
+        assert.deepEqual(reads("RECOVERY"), [[48, "0"], [48, "0"]]);
         assert.equal(new URL(page.url()).hash, searchHash);
 
         await page.waitForFunction(async (path) => {
@@ -149,13 +165,25 @@ try {
         await cards.first().getByText("Synthetic result RECOVERY 1", { exact: true }).waitFor();
         await retry.waitFor({ state: "hidden" });
 
+        const firstCard = await cards.first().elementHandle();
+        const retryPage = results.getByRole("button", { name: "加载失败，点此重试", exact: true });
         failRecovery = true;
         await results.locator(".load-more button").click();
-        await retry.waitFor();
+        await retryPage.waitFor();
+        assert.equal(await retry.count(), 0, "continuation failure offers a page retry instead of replacing the search");
+        await expectCards("RECOVERY", 48);
+        assert(await firstCard.evaluate(node => node.isConnected), "the first page remains mounted on continuation failure");
         failRecovery = false;
-        await retry.click();
-        await page.waitForFunction(() => document.querySelectorAll(".fanhao-search-results .work-card").length === 96);
-        assert.deepEqual(searchReads(), [48, 48, 48, 48, 96, 96], "recovery after paging retries the failed depth instead of the first page");
+        await retryPage.click();
+        await expectCards("RECOVERY", 96);
+        assert.deepEqual(reads("RECOVERY"), [[48, "0"], [48, "0"], [48, "0"], [48, "0"], [48, "48"], [48, "48"]],
+          "recovery retries only the failed page");
+        await results.locator(".load-more button").click();
+        await expectCards("RECOVERY", payloadSize);
+        assert.deepEqual(reads("RECOVERY").slice(4), [[48, "48"], [48, "48"], [48, "96"]]);
+        assert.equal(await results.locator(".load-more").count(), 0);
+        assert(await firstCard.evaluate(node => node.isConnected), "successful appends preserve mounted cards");
+        await firstCard.dispose();
         assert.equal(new URL(page.url()).hash, searchHash);
       }
 
@@ -164,8 +192,26 @@ try {
       await page.waitForURL(url => url.hash.includes("workId=fixture-fanhao-work-1"));
       await page.locator(".work-detail-hero").waitFor();
       assert.deepEqual(requests.filter(entry => entry.q === "DIRECT").map(entry => entry.limit).sort((a, b) => a - b), previous ? [6, 48] : [6]);
-      assert(requests.every(entry => entry.category === "censored" && entry.filter === "all" && entry.sort === "updated" && entry.offset === "0"),
-        "suggestion, submit and continuation retain the dedicated route's actual query parameters");
+      if (!previous) {
+        const westernUrl = new URL(page.url());
+        westernUrl.hash = "#search?query=WESTERN&category=western";
+        await page.goto(westernUrl.href);
+        await cards.first().getByText(`Synthetic result WESTERN ${payloadSize}`, { exact: true }).waitFor();
+        await page.locator(".fanhao-search-results .load-more button").click();
+        await expectCards("WESTERN", 96);
+        assert.deepEqual(reads("WESTERN"), [[48, "0"], [48, "48"]]);
+        await waitWarm("WESTERN-NEXT");
+        await submit("WESTERN-NEXT");
+        assert.deepEqual(reads("WESTERN-NEXT"), [[48, "0"]]);
+      }
+      for (const entry of requests) {
+        const western = entry.q.startsWith("WESTERN");
+        assert.equal(entry.category, previous ? "censored" : western ? "western" : "all");
+        assert.equal(entry.excludeWestern, previous || western ? null : "1");
+        assert.equal(entry.filter, "all");
+        assert.equal(entry.sort, previous ? "updated" : "popularityDesc");
+        if (previous || entry.limit === 6 || !["SETTLED", "RECOVERY", "WESTERN"].includes(entry.q)) assert.equal(entry.offset, "0");
+      }
       assert.deepEqual(faults, []);
       const summarize = list => ({ requests: list.length, rows: list.reduce((sum, entry) => sum + entry.rows, 0), jsonBytes: list.reduce((sum, entry) => sum + entry.bytes, 0) });
       console.log(JSON.stringify({ mode: previous ? "previous" : "current", beforeSubmit: summarize(typing), throughSubmit: summarize(committed),

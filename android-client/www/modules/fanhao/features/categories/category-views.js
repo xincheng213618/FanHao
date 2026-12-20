@@ -1,5 +1,6 @@
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-f9a8ab69ea93";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-afc67189f320";
 import { formatNumber } from "../../../../js/format.js";
+import { browseSettings } from "../../../../js/work-browse.js?v=assets-afc67189f320";
 
 export const CATEGORY_OPTIONS = Object.freeze([
   { value: "censored", label: "番号" },
@@ -17,7 +18,7 @@ export function categoryWorksPath(category, options = {}) {
     filter: String(options.filter || "all"),
     sort: String(options.sort || "updated"),
     limit: String(options.limit || 48),
-    offset: "0"
+    offset: String(options.offset || 0)
   });
   return `/api/works?${params}`;
 }
@@ -27,11 +28,10 @@ export function createCategoryViews(context) {
     els,
     getActiveUrl,
     getWorksLimit,
-    increaseWorksLimit,
+    getCurrentParams,
     pageDataService,
-    renderCurrentViewPreservingScroll,
     renderMessage,
-    renderWorks,
+    renderBrowseGrid,
     setActiveBottom,
     workListState
   } = context;
@@ -44,7 +44,9 @@ export function createCategoryViews(context) {
     els.viewTitle.textContent = label;
     els.viewMeta.textContent = "正在加载";
     els.viewContent.innerHTML = `<div class="loading-row">正在加载${label}作品</div>`;
-    const path = requestPath(category);
+    const { sort, filter } = browseSettings("categories", getCurrentParams(), workListState.getServerSortMode());
+    const requestPath = (limit, offset) => categoryWorksPath(category, { sort, filter, limit, offset });
+    const path = requestPath(getWorksLimit(), 0);
     const activeUrl = getActiveUrl();
     let renderedCache = false;
 
@@ -57,21 +59,10 @@ export function createCategoryViews(context) {
     };
 
     const renderData = (data, cacheEntry = null) => {
-      const works = data.works || [];
-      const total = Number(data.total || works.length);
       applyHeader(data, cacheEntry);
       els.viewContent.replaceChildren();
-      renderWorks(works, `还没有${label}作品。`, {
-        compactMeta: true,
-        coverGrid: true,
-        hideControls: true,
-        total,
-        hasServerMore: works.length < total,
-        onLoadMore() {
-          increaseWorksLimit(48);
-          return renderCurrentViewPreservingScroll();
-        }
-      });
+      const empty = filter === "all" ? `还没有${label}作品。` : "没有符合筛选的作品，试试移除上方条件。";
+      renderBrowseGrid({ data, empty, container: els.viewContent, requestPath, isActive, activeUrl });
     };
 
     try {
@@ -91,14 +82,6 @@ export function createCategoryViews(context) {
       if (renderedCache) renderMessage("电脑端暂时连不上，当前显示的是本地缓存分类。", "quiet", false);
       else renderMessage(error.message, "error");
     }
-  }
-
-  function requestPath(category) {
-    return categoryWorksPath(category, {
-      filter: "all",
-      sort: workListState.getServerSortMode(),
-      limit: getWorksLimit()
-    });
   }
 
   return { renderCategories };

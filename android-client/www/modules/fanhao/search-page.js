@@ -1,10 +1,10 @@
 import { formatNumber } from "../../js/format.js";
-import { absoluteUrl, imageUrlForWork, portraitUrlForPerson } from "../../js/image.js?v=assets-f9a8ab69ea93";
-import { compactWorkCardTitle, workGridMeta, workGridPerson } from "./features/works/card-presentation.js?v=assets-f9a8ab69ea93";
+import { absoluteUrl, imageUrlForWork, portraitUrlForPerson } from "../../js/image.js?v=assets-afc67189f320";
+import { compactWorkCardTitle, workGridMeta, workGridPerson } from "./features/works/card-presentation.js?v=assets-afc67189f320";
 import { captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "../../js/account-owner.js";
 
 const SEARCH_HISTORY_STORAGE_PREFIX = "fanhao.android.searchHistory.v2:";
-const DEFAULT_SEARCH_TERMS = Object.freeze(["[A]"]);
+const DEFAULT_SEARCH_TERMS = Object.freeze(["[A]", "4K", "LTX", "LTX 本地"]);
 const MAX_SEARCH_HISTORY = 8;
 const MAX_AUTHOR_SUGGESTIONS = 12;
 const MAX_LIVE_SUGGESTIONS = 6;
@@ -70,7 +70,7 @@ export function createFanhaoSearchPage({
     input.setAttribute("aria-label", "搜索番号、作品或演员");
     input.autocomplete = "off";
     input.enterKeyHint = "search";
-    input.placeholder = "搜番号、作品、演员";
+    input.placeholder = getSearchParams().category === "western" ? "搜欧美作品、演员" : "搜番号、前缀、作品、演员";
     input.value = text;
     const clear = document.createElement("button");
     clear.type = "button";
@@ -101,9 +101,16 @@ export function createFanhaoSearchPage({
       if (!page.isCurrent()) return;
       submitQuery(input.value);
     });
-    input.addEventListener("input", () => {
+    let composing = false;
+    input.addEventListener("compositionstart", () => { composing = true; hideSuggestions(); });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      if (page.isCurrent()) requestSuggestions(input.value, true);
+    });
+    input.addEventListener("input", (event) => {
       if (!page.isCurrent()) return;
       syncClear();
+      if (composing || event.isComposing) return;
       requestSuggestions(input.value, true);
     });
     input.addEventListener("focus", () => requestSuggestions(input.value));
@@ -135,7 +142,7 @@ export function createFanhaoSearchPage({
         input.focus({ preventScroll: true });
       });
     }
-    return { input, results };
+    return { input, results, head };
 
     function requestSuggestions(value, warmOnIdle = false) {
       const next = cleanQuery(value);
@@ -236,20 +243,11 @@ export function createFanhaoSearchPage({
     container.append(summary);
 
     if (!people.length) return;
-    const section = document.createElement("section");
-    section.className = "fanhao-search-people-section";
-    const head = document.createElement("div");
-    head.className = "fanhao-search-people-head";
-    const title = document.createElement("strong");
-    title.textContent = "相关演员";
-    const note = document.createElement("span");
-    note.textContent = "点选直达";
-    head.append(title, note);
     const list = document.createElement("div");
     list.className = "fanhao-search-people-list";
+    list.setAttribute("aria-label", "相关演员");
     for (const person of people.slice(0, 12)) list.append(createPersonMatch(person));
-    section.append(head, list);
-    container.append(section);
+    container.append(list);
   }
 
   function createPersonMatch(person) {
@@ -305,11 +303,12 @@ export function createFanhaoSearchPage({
   function renderLanding(container, page) {
     const landing = document.createElement("section");
     landing.className = "fanhao-search-landing";
-    const defaultKeys = new Set(DEFAULT_SEARCH_TERMS.map((query) => query.toLocaleLowerCase("zh-CN")));
-    landing.append(createSearchGroup("快捷搜索", DEFAULT_SEARCH_TERMS.map((query) => ({
+    const terms = getSearchParams().category === "western" ? ["[A]"] : DEFAULT_SEARCH_TERMS;
+    const defaultKeys = new Set(terms.map((query) => query.toLocaleLowerCase("zh-CN")));
+    landing.append(createSearchGroup("快捷搜索", terms.map((query) => ({
       query,
-      label: query,
-      meta: "本地标记",
+      label: query === "LTX 本地" ? "本机 LTX" : query,
+      meta: query === "[A]" ? "标记" : "",
       remember: false
     })), { note: "直接筛选" }));
     const authors = getSearchParams().category === "western" ? [] : localAuthorSearchSuggestions(getLibrary()?.people);
@@ -321,10 +320,6 @@ export function createFanhaoSearchPage({
         onSelect: () => showView("personDetail", personDetailParams(author.id), { push: true })
       })), { note: "点选直达" }));
     }
-    const prompt = document.createElement("div");
-    prompt.className = "fanhao-search-prompt";
-    prompt.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><strong>继续输入也可以搜索</strong><span>支持番号、作品标题、文件名和演员</span>';
-    landing.append(prompt);
     container.append(landing);
     return showHistory;
 
@@ -391,7 +386,8 @@ export function createFanhaoSearchPage({
     const query = cleanQuery(value);
     if (query && options.remember !== false) rememberSearch(activePage?.historyKey(), query);
     activePage?.retire(query);
-    showView("search", { ...getSearchParams(), query }, { skipHistory: true, replaceHistory: true });
+    const params = getSearchParams();
+    showView("search", { ...params, query, ...(!query ? { filter: "" } : {}) }, { skipHistory: true, replaceHistory: true });
   }
 
   function personDetailParams(personId) {

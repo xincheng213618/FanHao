@@ -1,6 +1,6 @@
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-f9a8ab69ea93";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-afc67189f320";
 import { formatNumber } from "../../../../js/format.js";
-import { createBrandModeSwitch } from "../brands/brand-switch.js?v=assets-f9a8ab69ea93";
+import { createBrandModeSwitch } from "../brands/brand-switch.js?v=assets-afc67189f320";
 
 const PREFIX_PAGE_SIZE = 64;
 const PREFIX_SORT_STORAGE_KEY = "fanhao.android.codePrefixSort";

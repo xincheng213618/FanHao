@@ -1,6 +1,6 @@
 import { formatNumber } from "../../../../js/format.js";
-import { imageUrlForWork } from "../../../../js/image.js?v=assets-f9a8ab69ea93";
-import { getWorkSource } from "../../../../js/work-source.js?v=assets-f9a8ab69ea93";
+import { imageUrlForWork } from "../../../../js/image.js?v=assets-afc67189f320";
+import { getWorkSource } from "../../../../js/work-source.js?v=assets-afc67189f320";
 import {
   compactWorkCardTitle,
   compactWorkCode,
@@ -14,15 +14,14 @@ import {
   workGridMeta,
   workGridPerson,
   workGridRankBadge
-} from "./card-presentation.js?v=assets-f9a8ab69ea93";
-import { createWorkCoverLoader } from "./cover-loader.js?v=assets-f9a8ab69ea93";
+} from "./card-presentation.js?v=assets-afc67189f320";
+import { createWorkCoverLoader } from "./cover-loader.js?v=assets-afc67189f320";
 
 const compactRatingCount = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
-export function createWorkCards({ getActiveUrl, roots = [], showView, workDetailDataService = null, favoriteFolders = null, onFavoriteSaved }) {
+export function createWorkCards({ getActiveUrl, roots = [], showView, workDetailDataService = null }) {
   const coverLoader = createWorkCoverLoader({ getActiveUrl });
   const cardWorks = new WeakMap();
-  const folderButtons = new WeakMap();
 
   for (const root of roots.filter(Boolean)) {
     bindCardSurface(root);
@@ -52,7 +51,6 @@ export function createWorkCards({ getActiveUrl, roots = [], showView, workDetail
     const title = document.createElement("strong");
     title.className = "work-card-title";
     title.textContent = coverGrid ? displayWorkTitle(work, true) : (compactMeta ? compactWorkCardTitle(work) : displayWorkTitle(work, false));
-    const folderButton = favoriteFolders && work.id && !work.missingLocal ? createFolderButton(card, work) : null;
 
     if (coverGrid) {
       body.append(title);
@@ -84,7 +82,6 @@ export function createWorkCards({ getActiveUrl, roots = [], showView, workDetail
         meta.textContent = gridMeta;
         body.append(meta);
       }
-      if (folderButton) body.append(folderButton);
       card.append(createWorkCoverFrame(thumb, work), body);
       return card;
     }
@@ -121,7 +118,6 @@ export function createWorkCards({ getActiveUrl, roots = [], showView, workDetail
     if (primaryFacts) body.append(primaryFacts);
     if (!compactMeta && percent) body.append(createProgressMeter(work.progress, percent));
     if (chips?.children.length) body.append(chips);
-    if (folderButton) body.append(folderButton);
     card.append(thumb, body);
     return card;
   }
@@ -132,19 +128,6 @@ export function createWorkCards({ getActiveUrl, roots = [], showView, workDetail
       if (!card || !root.contains(card)) return;
       const work = cardWorks.get(card);
       if (!work) return;
-      const folderButton = folderButtons.get(card);
-      if (folderButton?.contains(event.target)) {
-        favoriteFolders.openSavePicker(work, { trigger: folderButton, onSaved: saved => {
-          const current = cardWorks.get(card);
-          if (card.isConnected && String(current?.id) === String(saved.id)) {
-            Object.assign(current, { favorite: saved.favorite, favoriteFolderId: saved.favoriteFolderId, favoriteFolderName: saved.favoriteFolderName });
-            syncFolderButton(folderButton, current);
-            syncFavoriteCoverStatus(card, current);
-          }
-          onFavoriteSaved?.(saved, card);
-        } });
-        return;
-      }
       const person = event.target?.closest?.(".work-person[data-person-id], .work-card-grid-person[data-person-id]");
       if (person && card.contains(person)) {
         showView("personDetail", { personId: person.dataset.personId, scope: personScopeForWork(work) }, { push: true });
@@ -164,17 +147,6 @@ export function createWorkCards({ getActiveUrl, roots = [], showView, workDetail
     });
   }
 
-  function createFolderButton(card, work) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "work-card-folder-button";
-    button.dataset.workIntentIgnore = "1";
-    button.setAttribute("aria-haspopup", "dialog");
-    syncFolderButton(button, work);
-    folderButtons.set(card, button);
-    return button;
-  }
-
   function openWorkCard(work) {
     if (work.missingLocal) {
       if (work.javdbUrl) window.open(work.javdbUrl, "_blank", "noreferrer");
@@ -189,12 +161,9 @@ export function createWorkCards({ getActiveUrl, roots = [], showView, workDetail
     updateWorkCard(card, work) {
       if (!cardWorks.has(card)) return;
       cardWorks.set(card, work);
-      const button = folderButtons.get(card);
-      if (button) syncFolderButton(button, work);
     },
     releaseWorkCard(card) {
       cardWorks.delete(card);
-      folderButtons.delete(card);
       delete card.dataset.workDetailId;
     },
     createChip,
@@ -202,37 +171,6 @@ export function createWorkCards({ getActiveUrl, roots = [], showView, workDetail
     progressPercent,
     resetCoverLoading: coverLoader.reset
   };
-}
-
-function syncFolderButton(button, work) {
-  const text = work.favorite ? "改夹" : "收藏到…";
-  const label = `${text} ${compactWorkCode(work) || displayWorkTitle(work)}${work.favoriteFolderName ? `，当前 ${work.favoriteFolderName}` : ""}`;
-  if (button.textContent !== text) button.textContent = text;
-  if (button.getAttribute("aria-label") !== label) button.setAttribute("aria-label", label);
-  button.classList.toggle("active", Boolean(work.favorite));
-}
-
-function syncFavoriteCoverStatus(card, work) {
-  const frame = card.querySelector(".work-cover-frame");
-  if (!frame) return;
-  const status = workGridBadge(work);
-  if (status.variant === "favorite") {
-    const current = frame.querySelector(".work-cover-bottom .work-cover-badge");
-    if (current) {
-      current.className = "work-cover-badge favorite";
-      current.textContent = status.text;
-      return;
-    }
-    const badge = createCoverBadge(status.text, "work-cover-badge favorite");
-    const bottom = frame.querySelector(".work-cover-bottom");
-    if (bottom) bottom.append(badge);
-    else appendCoverBadges(frame, "work-cover-bottom", [badge]);
-  } else if (work.favorite && !frame.querySelector(".favorite-marker")) {
-    const marker = createCoverBadge("★", "work-cover-indicator marker favorite-marker", "已收藏");
-    const top = frame.querySelector(".work-cover-top");
-    if (top) top.append(marker);
-    else appendCoverBadges(frame, "work-cover-top", [marker]);
-  }
 }
 
 function personScopeForWork(work) {

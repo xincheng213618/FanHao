@@ -231,7 +231,7 @@ test("unrelated account response cannot dismiss current server sheet", f => {
   assert(f.overlay());
 });
 test("actual search toolbar sheet cannot cover the next route", f => {
-  const toolbar = f.toolbar(); toolbar.querySelectorAll("button").at(1).click();
+  const toolbar = f.toolbar(); toolbar.querySelector(".fanhao-more-sorts").click();
   const oldOption = f.options().at(1); assert(f.overlay());
   f.emit("fanhaoViewWillRender", { view: "music", params: {} }); f.els.viewContent.replaceChildren();
   assert.equal(f.overlay(), null, "route retirement must remove the body-level toolbar sheet");

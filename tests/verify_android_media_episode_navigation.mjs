@@ -15,7 +15,7 @@ import { createImageLibraryService } from "../src/modules/content-index/server/i
 // server list-selection/pagination execute. Only DOM/event/HTTP/cache/native and
 // metadata/index inputs are synthetic. No server, actual media, DB or device.
 const read = file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-const source = read("android-client/www/platform/content-index/channel-views.js");
+const source = read("android-client/www/platform/content-index/channel-views.js").replaceAll("\r\n", "\n");
 const mediaSource = read("android-client/www/modules/media/android-module.js"), appSource = read("android-client/www/app.js");
 const measureAdjacent = process.argv.includes("--measure-adjacent-episodes");
 const legacy = JSON.parse(read("tests/fixtures/android-media-episode-navigation-before-fix.json"));

@@ -1,23 +1,24 @@
-import { fetchJson } from "../../js/api.js?v=assets-f9a8ab69ea93";
+import { fetchJson } from "../../js/api.js?v=assets-afc67189f320";
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-f9a8ab69ea93";
-import { cacheAgeText, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-f9a8ab69ea93";
+import { enhanceAutoLoadMore } from "../../js/auto-load.js?v=assets-afc67189f320";
+import { cacheAgeText, readCachedJson, writeCachedJson } from "../../js/cache.js?v=assets-afc67189f320";
 import { formatNumber } from "../../js/format.js";
-import { createWorkListState } from "../../js/work-filtering.js?v=assets-f9a8ab69ea93";
-import { createWorkCards } from "./features/works/cards.js?v=assets-f9a8ab69ea93";
-import { workCollectionPath } from "./features/works/collection-request.js?v=assets-f9a8ab69ea93";
-import { createFavoriteWorkViews } from "./features/works/favorite-page.js?v=assets-f9a8ab69ea93";
-import { workDataSignature } from "./features/works/work-data-signature.js?v=assets-f9a8ab69ea93";
-import { createRankingViews } from "./features/rankings/ranking-views.js?v=assets-f9a8ab69ea93";
-import { createWorkPageDataService } from "./features/works/page-data-service.js?v=assets-f9a8ab69ea93";
-import { createWorkSearchDataService } from "./features/works/search-data-service.js?v=assets-f9a8ab69ea93";
-import { createWorkDetailDataService } from "./features/works/detail-data-service.js?v=assets-f9a8ab69ea93";
-import { createProgressiveWorkListRenderer } from "./features/works/progressive-list-renderer.js?v=assets-f9a8ab69ea93";
-import { mountSearchResultToolbar } from "./features/works/search-result-toolbar.js?v=assets-f9a8ab69ea93";
-import { createFanhaoSearchPage } from "./search-page.js?v=assets-f9a8ab69ea93";
-import { normalizeStudioSort, selectStudios, studioWorkCount, STUDIO_SORT_OPTIONS } from "./features/studios/index-model.js?v=assets-f9a8ab69ea93";
-import { createBrandModeSwitch } from "./features/brands/brand-switch.js?v=assets-f9a8ab69ea93";
-import { createCategoryViews } from "./features/categories/category-views.js?v=assets-f9a8ab69ea93";
+import { createWorkListState } from "../../js/work-filtering.js?v=assets-afc67189f320";
+import { browseSettings, isDenseGrid } from "../../js/work-browse.js?v=assets-afc67189f320";
+import { createWorkCards } from "./features/works/cards.js?v=assets-afc67189f320";
+import { workCollectionPath } from "./features/works/collection-request.js?v=assets-afc67189f320";
+import { createFavoriteWorkViews } from "./features/works/favorite-page.js?v=assets-afc67189f320";
+import { workDataSignature } from "./features/works/work-data-signature.js?v=assets-afc67189f320";
+import { createRankingViews } from "./features/rankings/ranking-views.js?v=assets-afc67189f320";
+import { createWorkPageDataService } from "./features/works/page-data-service.js?v=assets-afc67189f320";
+import { createWorkSearchDataService } from "./features/works/search-data-service.js?v=assets-afc67189f320";
+import { createWorkDetailDataService } from "./features/works/detail-data-service.js?v=assets-afc67189f320";
+import { createProgressiveWorkListRenderer } from "./features/works/progressive-list-renderer.js?v=assets-afc67189f320";
+import { mountSearchResultToolbar } from "./features/works/search-result-toolbar.js?v=assets-afc67189f320";
+import { createFanhaoSearchPage } from "./search-page.js?v=assets-afc67189f320";
+import { normalizeStudioSort, selectStudios, studioWorkCount, STUDIO_SORT_OPTIONS } from "./features/studios/index-model.js?v=assets-afc67189f320";
+import { createBrandModeSwitch } from "./features/brands/brand-switch.js?v=assets-afc67189f320";
+import { createCategoryViews } from "./features/categories/category-views.js?v=assets-afc67189f320";
 const CONTINUE_PREVIEW_DAYS = 30;
 const CONTINUE_PREVIEW_LIMIT = 8;
 const STUDIO_SORT_STORAGE_KEY = "fanhao.android.studioSort";
@@ -43,29 +44,28 @@ export function createWorkViews(context) {
     isHomeView = () => false
   } = context;
   const workListState = createWorkListState({ renderCurrentView });
-  const searchListState = createWorkListState({ renderCurrentView, persist: false, initialFilterMode: "all", initialSortMode: "updated" });
   const pageDataService = createWorkPageDataService({ fetchJson, readCachedJson, writeCachedJson });
   const favoriteViews = createFavoriteWorkViews({ ...context, getLibrary, pageDataService, renderCurrentView,
     renderMessage, renderWorks, serverContinuationOptions, workDataSignature,
     initialSortMode: workListState.getSortMode() });
   const workDetailDataService = createWorkDetailDataService({ getActiveUrl, pageDataService });
-  const workCards = createWorkCards({ getActiveUrl, roots: [els.viewContent, els.continuePreview], showView, workDetailDataService,
-    favoriteFolders: favoriteViews.folders,
-    onFavoriteSaved(work, card) {
-      const params = getCurrentParams();
-      if (card.isConnected && getCurrentView() === "works" && params?.favorite === "1") void renderCurrentViewPreservingScroll();
-    }
-  });
+  const workCards = createWorkCards({ getActiveUrl, roots: [els.viewContent, els.continuePreview], showView, workDetailDataService });
   const progressiveWorkListRenderer = createProgressiveWorkListRenderer();
   let mountedAllWorks = null;
-  const searchDataService = createWorkSearchDataService({ getActiveUrl, getWorksLimit, pageDataService, workListState: searchListState });
   let activeSearchCategory = "censored";
+  const searchParams = (category = activeSearchCategory) => ({
+    ...(getCurrentView() === "search" ? getCurrentParams() : {}), category
+  });
+  const searchDataService = createWorkSearchDataService({
+    getActiveUrl, getWorksLimit, pageDataService,
+    getSettings: category => browseSettings("search", searchParams(category))
+  });
   const searchPage = createFanhaoSearchPage({
     els,
     goBack,
     showView,
-    preserveQuery: (query) => replaceViewParams("search", { query, category: activeSearchCategory }),
-    getSearchParams: () => ({ category: activeSearchCategory }),
+    preserveQuery: (query) => replaceViewParams("search", { ...searchParams(), query }),
+    getSearchParams: () => searchParams(),
     warmSearch(query, { signal }) {
       const limit = getSearchFirstLimit();
       if (limit) return searchDataService.warm(query, activeSearchCategory, { limit, signal });
@@ -86,9 +86,8 @@ export function createWorkViews(context) {
     workListState
   });
   const categoryViews = createCategoryViews({
-    els, getActiveUrl, getWorksLimit, increaseWorksLimit, pageDataService,
-    renderCurrentViewPreservingScroll, renderMessage, renderWorks, setActiveBottom,
-    showView, workListState
+    els, getActiveUrl, getWorksLimit, getCurrentParams, pageDataService,
+    renderMessage, renderBrowseGrid, setActiveBottom, workListState
   });
   let studioQuery = "";
   async function renderContinuePreview(options = {}) {
@@ -643,6 +642,10 @@ export function createWorkViews(context) {
     leaveRankingSort();
     return categoryViews.renderCategories(category, isActive);
   }
+  function mountCategoryToolbar(container, params) {
+    mountSearchResultToolbar({ container, view: "categories", params, showView, results: els.viewContent,
+      defaultSort: workListState.getServerSortMode() });
+  }
   function studioDetailPath(studioId, seriesId = "all", limit = getWorksLimit()) {
     const params = new URLSearchParams({
       seriesId: seriesId || "all",
@@ -889,19 +892,14 @@ export function createWorkViews(context) {
     els.viewTitle.textContent = text ? `搜索：${text}` : `搜索${libraryLabel}库`;
     els.viewMeta.textContent = text ? `正在搜索${libraryLabel}与演员` : "输入番号、作品标题或演员后搜索";
     els.contentPanel.hidden = false;
-    const { results } = searchPage.render(text);
+    const { results, head } = searchPage.render(text);
+    if (!text) return;
 
-    if (!text) {
-      searchListState.setFilterMode("all", { replace: true, rerender: false });
-      searchListState.setSortMode("updated", { rerender: false });
-      return;
-    }
-
+    const { sort, filter } = mountSearchResultToolbar({ container: head, view: "search", params, showView, results });
     results.innerHTML = `<div class="loading-row">正在搜索</div>`;
-    const limit = getWorksLimit();
-    const serverFilter = searchListState.getServerFilterMode();
-    const serverSort = searchListState.getServerSortMode();
-    const path = searchDataService.path(text, limit, serverFilter, serverSort, activeSearchCategory);
+    const category = activeSearchCategory;
+    const requestPath = (limit, offset) => searchDataService.path(text, limit, filter, sort, category, offset);
+    const path = requestPath(getWorksLimit(), 0);
     const activeUrl = getActiveUrl();
     let renderedCache = false;
 
@@ -914,21 +912,12 @@ export function createWorkViews(context) {
       if (headerOnly) return;
       results.innerHTML = "";
       searchPage.renderResultOverview(results, { query: text, total, people });
-      if (works.length || total || !people.length) {
-        renderWorks(works, `没有搜到「${text}」。`, {
-          container: results,
-          listState: searchListState,
-          coverGrid: true,
-          facets: data.facets,
-          hideControls: true,
-          ...serverContinuationOptions(works, total)
-        });
+      if (works.length || total || !people.length || filter !== "all") {
+        const empty = filter === "all" ? `没有搜到「${text}」。` : "没有符合筛选的作品，试试移除上方条件。";
+        renderBrowseGrid({ data, empty, container: results, requestPath, isActive, activeUrl });
       } else {
         renderMessageInto(results, "没有匹配的番号作品，已显示演员结果。", "quiet", false);
       }
-      mountSearchResultToolbar({
-        container: results, data, works, total, listState: searchListState
-      });
     };
 
     try {
@@ -964,6 +953,54 @@ export function createWorkViews(context) {
       if (renderedCache) results.prepend(failure);
       else results.replaceChildren(failure);
     }
+  }
+
+  // Server pages are already filtered and ordered across the entire result set.
+  // Appending preserves mounted covers, focus, and any input still being edited.
+  function renderBrowseGrid({ data, empty, container, requestPath, isActive, activeUrl }) {
+    const works = data.works || [];
+    const scope = captureAccountOwner(activeUrl);
+    let offset = works.length;
+    let total = Number(data.total ?? offset);
+    const ids = new Set(works.map(work => work.id));
+    progressiveWorkListRenderer.cancel();
+    workCards.resetCoverLoading();
+    if (!offset) {
+      renderMessageInto(container, empty, "quiet", false);
+      return;
+    }
+    const grid = document.createElement("div");
+    grid.className = "work-list cover-grid";
+    grid.classList.toggle("is-dense", isDenseGrid());
+    container.append(grid);
+    const current = () => grid.isConnected && isActive() && activeUrl === getActiveUrl() && isAccountOwnerCurrent(scope);
+    const createCard = work => workCards.createWorkCard(work, { coverGrid: true });
+    function appendMore() {
+      if (!current() || offset >= total) return;
+      const more = createLoadMoreButton(`继续加载 · ${formatNumber(offset)} / ${formatNumber(total)}`, async () => {
+        if (!current()) return;
+        const next = await pageDataService.fetch(activeUrl, requestPath(48, offset), { signal: isActive.signal, accountScope: scope });
+        if (!current()) return;
+        const rows = next.works || [];
+        const count = Number(next.total ?? total);
+        if ((next.offset != null && Number(next.offset) !== offset) || (!rows.length && count > offset)) {
+          throw new Error("未收到对应页");
+        }
+        const additions = [];
+        for (const row of rows) {
+          if (ids.has(row.id)) continue;
+          ids.add(row.id);
+          additions.push(row);
+        }
+        offset += rows.length;
+        total = count;
+        if (offset > getWorksLimit()) increaseWorksLimit(48);
+        more.remove();
+        progressiveWorkListRenderer.render(grid, additions, createCard, appendMore);
+      }, { signal: isActive.signal, retryText: "加载失败，点此重试" });
+      container.append(more);
+    }
+    progressiveWorkListRenderer.render(grid, works, createCard, appendMore);
   }
 
   async function renderRankings(isActive = () => true) {
@@ -1073,6 +1110,7 @@ export function createWorkViews(context) {
     renderAllWorks,
     releaseAllWorks,
     renderCategories,
+    mountCategoryToolbar,
     renderStudios,
     renderStudioDetail,
     renderContinuePreview,

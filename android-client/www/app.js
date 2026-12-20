@@ -1,24 +1,25 @@
-import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-f9a8ab69ea93";
-import { fetchJson } from "./js/api.js?v=assets-f9a8ab69ea93";
+import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-afc67189f320";
+import { fetchJson } from "./js/api.js?v=assets-afc67189f320";
 import { installServerAuthentication, loginToServer, registerServerAuthentication } from "./js/server-auth.js";
 import { createAccountSettings } from "./js/account-settings.js";
 import { accountLoginMessage, isServerAuthenticationError, requiresUserAccount } from "./js/account-access.js";
-import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-f9a8ab69ea93";
-import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-f9a8ab69ea93";
-import { getElements } from "./js/dom.js?v=assets-f9a8ab69ea93";
-import { installBottomLayout } from "./js/bottom-layout.js?v=assets-f9a8ab69ea93";
-import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-f9a8ab69ea93";
+import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-afc67189f320";
+import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-afc67189f320";
+import { getElements } from "./js/dom.js?v=assets-afc67189f320";
+import { installBottomLayout } from "./js/bottom-layout.js?v=assets-afc67189f320";
+import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-afc67189f320";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "./js/account-owner.js";
 import { formatBytes, formatCompact, formatNumber, normalizeUrl } from "./js/format.js";
-import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-f9a8ab69ea93";
-import { createMediaViewer } from "./js/media-viewer.js?v=assets-f9a8ab69ea93";
-import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-f9a8ab69ea93";
-import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-f9a8ab69ea93";
+import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-afc67189f320";
+import { createMediaViewer } from "./js/media-viewer.js?v=assets-afc67189f320";
+import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-afc67189f320";
+import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-afc67189f320";
 import { createSearchHistory } from "./js/search-history.js";
-import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-f9a8ab69ea93";
-import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-f9a8ab69ea93";
-import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-f9a8ab69ea93";
-import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-f9a8ab69ea93";
+import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-afc67189f320";
+import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-afc67189f320";
+import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-afc67189f320";
+import { normalizeBrowseFilter, normalizeBrowseSort } from "./js/work-browse.js?v=assets-afc67189f320";
+import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-afc67189f320";
 
 const els = getElements();
 const bottomLayout = installBottomLayout({ nav: els.bottomNavBar });
@@ -264,9 +265,16 @@ function sanitizeViewParams(view, params = {}) {
       ...(query ? { query } : {})
     };
   }
-  if (view === "search") {
+  if (view === "search" || view === "categories") {
     const category = String(params.category || "").trim().toLowerCase() === "western" ? "western" : "censored";
-    return { query: String(params.query || "").trim(), category };
+    const sort = params.sort && normalizeBrowseSort(params.sort);
+    const filter = params.filter && normalizeBrowseFilter(params.filter, view === "search");
+    return {
+      ...(view === "search" ? { query: String(params.query || "").trim() } : {}),
+      category,
+      ...(sort ? { sort } : {}),
+      ...(filter ? { filter } : {})
+    };
   }
   if (view === "people") {
     return { scope: String(params.scope || "main").trim().toLowerCase() === "western" ? "western" : "main" };
@@ -281,10 +289,6 @@ function sanitizeViewParams(view, params = {}) {
   }
   if (view === "workDetail") return { workId: String(params.workId || "") };
   if (view === "studioDetail") return { studioId: String(params.studioId || ""), seriesId: String(params.seriesId || "all") || "all" };
-  if (view === "categories") {
-    const category = String(params.category || "censored").trim().toLowerCase();
-    return { category: category === "western" ? "western" : "censored" };
-  }
   if (view === "codePrefixDetail") {
     const prefix = String(params.prefix || params.codePrefix || "").trim().replaceAll("_", "-").toUpperCase();
     return { prefix, ...(String(params.family || "") === "1" || params.family === true ? { family: "1" } : {}) };
@@ -527,9 +531,9 @@ function workListHistorySource() {
   return JSON.stringify([activeUrl, owner, revision]);
 }
 
-function captureWorkListRange(params = currentViewParams) {
-  if (currentView !== "works" || !sameViewParams(sanitizeViewParams("works", params), currentViewParams)) return "";
-  return workListHistoryState.capture(workListHistorySource(), viewRouteHash("works", params), worksLimit);
+function captureWorkListRange(view = currentView, params = currentViewParams) {
+  if (currentView !== view || !sameViewParams(sanitizeViewParams(view, params), currentViewParams)) return "";
+  return workListHistoryState.capture(workListHistorySource(), viewRouteHash(view, params), worksLimit);
 }
 
 function defaultPeopleLimit() {
@@ -2141,11 +2145,12 @@ function showView(view, params = {}, navigation = {}) {
   const nextParams = sanitizeViewParams(view, params);
   const preserveShortVideoHome = shouldPreserveShortVideoHome(view, nextParams);
   const shouldWriteHistory = !navigation.skipHistory;
+  const workListViews = ["works", "search", "categories"];
   if (shouldWriteHistory) rememberCurrentScrollInHistory();
   if (navigation.resetStack) viewStack = [];
   if (navigation.push && currentView) {
     const channelRange = captureChannelRange();
-    const worksRange = currentView === "works" ? captureWorkListRange() : "";
+    const worksRange = workListViews.includes(currentView) ? captureWorkListRange() : "";
     viewStack.push({ view: currentView, params: currentViewParams, scrollY: currentScrollY(),
       ...(channelRange ? { channelRange } : {}), ...(worksRange ? { worksRange } : {}) });
   }
@@ -2160,17 +2165,17 @@ function showView(view, params = {}, navigation = {}) {
   searchSurfaceExpanded = view === "search" || (view === "channel" && Boolean(currentViewParams.query));
   resetViewLimitsForView(view);
   restoreChannelRange(navigation.channelRange, view, currentViewParams);
-  if (view === "works" && navigation.worksRange) {
-    worksLimit = workListHistoryState.restore(navigation.worksRange, workListHistorySource(), viewRouteHash(view, currentViewParams), worksLimit);
+  let restoreScrollY = navigation.restoreScrollY ?? 0;
+  if (navigation.worksRange && workListViews.includes(view)) {
+    const retained = workListHistoryState.restore(navigation.worksRange, workListHistorySource(), viewRouteHash(view, currentViewParams), 0);
+    if (retained) worksLimit = Math.max(worksLimit, retained);
+    else restoreScrollY = 0;
   }
   rememberViewState(currentView, currentViewParams);
-  if (shouldWriteHistory) pushViewHistory(view, currentViewParams, navigation.restoreScrollY ?? 0);
-  else if (navigation.replaceHistory) replaceCurrentHistory();
-  renderCurrentView({
-    preserveShortVideoHome,
-    restoreScrollY: navigation.restoreScrollY ?? 0
-  });
-  queueScrollRestore(navigation.restoreScrollY ?? 0);
+  if (shouldWriteHistory) pushViewHistory(view, currentViewParams, restoreScrollY);
+  else if (navigation.replaceHistory) replaceCurrentHistory(workListViews.includes(view) ? restoreScrollY : undefined);
+  renderCurrentView({ preserveShortVideoHome, restoreScrollY });
+  queueScrollRestore(restoreScrollY);
 }
 
 function shouldPreserveShortVideoHome(nextView, nextParams) {
@@ -2181,7 +2186,14 @@ function shouldPreserveShortVideoHome(nextView, nextParams) {
 
 function replaceViewParams(view, params = {}, navigation = {}) {
   if (view !== currentView) return false;
-  currentViewParams = sanitizeViewParams(view, params);
+  const nextParams = sanitizeViewParams(view, params);
+  // A suggestion may open its detail directly, before a new result list renders.
+  if (view === "search" && !sameViewParams(currentViewParams, nextParams)) {
+    worksLimit = defaultWorksLimitForView(view);
+    cancelPendingScrollRestore();
+    scrollToTopInstant();
+  }
+  currentViewParams = nextParams;
   rememberViewState(currentView, currentViewParams);
   if (navigation.replaceHistory !== false) replaceCurrentHistory();
   return true;
@@ -2278,7 +2290,7 @@ function applyBackState() {
 
 function routeHistoryState(view, params = {}, scrollY = currentScrollY()) {
   const channelRange = captureChannelRange(view, params);
-  const worksRange = view === "works" ? captureWorkListRange(params) : "";
+  const worksRange = ["works", "search", "categories"].includes(view) ? captureWorkListRange(view, params) : "";
   return {
     marker: HISTORY_MARKER,
     view,
@@ -2291,27 +2303,21 @@ function routeHistoryState(view, params = {}, scrollY = currentScrollY()) {
 
 function rememberCurrentScrollInHistory() {
   if (window.history.state?.marker !== HISTORY_MARKER) return;
-  const state = {
-    ...window.history.state,
-    scrollY: currentScrollY()
-  };
+  const state = { ...window.history.state };
   const view = state.view === "settings" || RESTORABLE_VIEWS.has(state.view) ? state.view : currentView;
   const params = sanitizeViewParams(view, state.params || {});
-  const channelRange = captureChannelRange(view, params);
+  if ((view === "search" || view === "categories") && (view !== currentView || !sameViewParams(params, currentViewParams))) return;
   delete state.channelRange;
-  if (channelRange) state.channelRange = channelRange;
-  const worksRange = view === "works" ? captureWorkListRange(params) : "";
   delete state.worksRange;
-  if (worksRange) state.worksRange = worksRange;
-  window.history.replaceState({ ...state, view, params }, "", viewRouteHash(view, params));
+  window.history.replaceState({ ...state, ...routeHistoryState(view, params) }, "", viewRouteHash(view, params));
 }
 
 function pushViewHistory(view, params = {}, scrollY = 0) {
   window.history.pushState(routeHistoryState(view, params, scrollY), "", viewRouteHash(view, params));
 }
 
-function replaceCurrentHistory() {
-  window.history.replaceState(routeHistoryState(currentView, currentViewParams), "", viewRouteHash(currentView, currentViewParams));
+function replaceCurrentHistory(scrollY = currentScrollY()) {
+  window.history.replaceState(routeHistoryState(currentView, currentViewParams, scrollY), "", viewRouteHash(currentView, currentViewParams));
 }
 
 function restoreFromHistoryState(historyState) {
@@ -3298,7 +3304,10 @@ function createAndroidModuleHost() {
     limits: Object.freeze({
       getWorks: () => worksLimit,
       getInitialWorks: defaultWorksLimitForView,
-      increaseWorks: (amount) => { worksLimit += worksLimitStepForView(currentView, amount); },
+      increaseWorks: (amount) => {
+        worksLimit += worksLimitStepForView(currentView, amount);
+        if (currentView === "search" || currentView === "categories") rememberCurrentScrollInHistory();
+      },
       getPeople: () => peopleLimit,
       increasePeople: (amount) => { peopleLimit += peopleLimitStep(amount); },
       getChannel: () => channelLimit,

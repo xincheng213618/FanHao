@@ -1,6 +1,6 @@
-import { FANHAO_ROOT_VIEWS, renderFanhaoChrome } from "./chrome.js?v=assets-f9a8ab69ea93";
-import { createDetailViews, createPeopleViews, createWorkViews } from "./index.js?v=assets-f9a8ab69ea93";
-import { createCodePrefixViews } from "./features/code-prefixes/prefix-views.js?v=assets-f9a8ab69ea93";
+import { FANHAO_ROOT_VIEWS, renderFanhaoChrome } from "./chrome.js?v=assets-afc67189f320";
+import { createDetailViews, createPeopleViews, createWorkViews } from "./index.js?v=assets-afc67189f320";
+import { createCodePrefixViews } from "./features/code-prefixes/prefix-views.js?v=assets-afc67189f320";
 
 export function createAndroidModule({ host }) {
   const workViews = createWorkViews({
@@ -14,7 +14,7 @@ export function createAndroidModule({ host }) {
     increaseWorksLimit: host.limits.increaseWorks,
     showView: host.navigation.showView,
     replaceViewParams: host.navigation.replaceViewParams,
-    goBack: host.navigation.goBack,
+    goBack: () => search.close({ view: "search", params: host.navigation.currentParams() }),
     openInLibrary: host.navigation.openInLibrary,
     setActiveBottom: host.ui.setActiveBottom,
     refreshChrome: host.ui.refreshChrome,

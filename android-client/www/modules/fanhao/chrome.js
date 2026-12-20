@@ -1,4 +1,4 @@
-import { openFanhaoSheet } from "./sheet.js?v=assets-f9a8ab69ea93";
+import { openFanhaoSheet } from "./sheet.js?v=assets-afc67189f320";
 
 export const FANHAO_ROOT_VIEWS = Object.freeze(["people", "works", "rankings", "categories", "codePrefixes", "studios"]);
 
@@ -60,6 +60,7 @@ function renderFeedAppBar(container, view, params, host, views) {
   actions.append(search);
   row.append(primary, actions);
   container.append(row);
+  if (view === "categories") views.workViews.mountCategoryToolbar(container, params);
 }
 
 function createFeedTitle(view, params) {
@@ -150,10 +151,9 @@ function sortConfigForView(view, params, views) {
     const rankingMenu = views.workViews.getRankingMenu();
     return { title: "选择榜单年代", ...rankingMenu };
   }
-  if (view === "works" || view === "categories") {
-    const category = searchCategoryForView(view, params);
+  if (view === "works") {
     return {
-      title: view === "categories" && category === "western" ? "欧美作品排序" : "番号作品排序",
+      title: "番号作品排序",
       options: views.workViews.getSortOptions(view),
       value: views.workViews.getSortMode(view),
       select: (value) => views.workViews.setSortMode(view, value)

@@ -7,7 +7,7 @@ import { entry, identitySource } from "./fixtures/android-local-novel-v2-harness
 
 // Full current production module on fake-indexeddb, never a user's database.
 // Request/timer doubles below are explicitly limited to rare lifecycle events.
-const source = fs.readFileSync(new URL("../android-client/www/js/local-novels.js", import.meta.url), "utf8");
+const source = fs.readFileSync(new URL("../android-client/www/js/local-novels.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const clone = structuredClone;
 const requestResult = request => new Promise((resolve, reject) => {
   request.addEventListener("success", () => resolve(request.result));

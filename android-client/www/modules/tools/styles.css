@@ -25,6 +25,37 @@
 
 .computer-control-section[hidden] { display: none; }
 
+.computer-control-section .tools-section-head span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+}
+
+.computer-control-section .tools-section-head strong {
+  flex: none;
+}
+
+.computer-control-section .tool-native-copy small {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.computer-control-section .tool-native-row:disabled .tool-native-chevron {
+  visibility: hidden;
+}
+
+.computer-control-section .tool-native-row:disabled .tool-native-icon {
+  opacity: .55;
+}
+
+.computer-control-section .tool-native-icon.is-shutdown {
+  color: var(--danger, #c34242);
+  background: rgba(205, 67, 67, .1);
+}
+
 .tools-settings-section {
   margin-top: -6px;
 }

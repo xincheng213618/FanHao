@@ -1,4 +1,4 @@
-import { absoluteUrl, loadPreviewImage } from "../../../../js/image.js?v=assets-f9a8ab69ea93";
+import { absoluteUrl, loadPreviewImage } from "../../../../js/image.js?v=assets-afc67189f320";
 
 const DEFAULT_ROOT_MARGIN = "720px 0px";
 

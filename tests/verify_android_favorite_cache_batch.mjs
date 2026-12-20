@@ -57,9 +57,9 @@ try {
     await verifyFavoriteDetailOwnership(browser, origin);
     await verifyFavoriteCardPersonRefresh(browser, origin);
     await verifyFavoriteDetailPendingAcrossRefresh(browser, origin);
-    await verifyFavoritePickerAcrossDetailReturn(browser, origin);
-    await assert.rejects(() => verifyFavoritePickerAcrossDetailReturn(browser, origin, true),
-      /a reopened list must not preselect the folder removed by an accepted detail action/);
+    await verifyFavoriteAcrossDetailReturn(browser, origin);
+    await assert.rejects(() => verifyFavoriteAcrossDetailReturn(browser, origin, true),
+      /a reopened list must drop a work removed by an accepted detail action/);
     await verifyFavoriteReadRetry(browser, origin, false);
     await verifyFavoriteReadRetry(browser, origin, true);
   }
@@ -512,7 +512,7 @@ async function verifyFavoriteDetailPendingAcrossRefresh(browser, origin) {
   }
 }
 
-async function verifyFavoritePickerAcrossDetailReturn(browser, origin, restoreOldReceiptHandling = false) {
+async function verifyFavoriteAcrossDetailReturn(browser, origin, restoreOldReceiptHandling = false) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(5000);
   const work = { id: "favorite-return-detail", title: "返回清单合成作品", directoryName: "SYN-501", favorite: true,
@@ -556,14 +556,13 @@ async function verifyFavoritePickerAcrossDetailReturn(browser, origin, restoreOl
     await (await refreshed).finished();
     await page.waitForFunction(() => /个收藏/u.test(document.querySelector("#viewMeta").textContent)
       && !document.querySelector("#viewMeta").textContent.includes("缓存"));
+    await card.locator(".work-cover-badge.favorite").waitFor();
+    assert.equal(await card.locator(".work-card-folder-button").count(), 0);
     release.resolve();
     await page.waitForFunction(() => !window.__returnedFavoriteAction.classList.contains("pending"));
-    await card.locator(".work-card-folder-button").tap();
-    const picker = page.getByRole("dialog", { name: "收藏到…" });
-    await picker.locator(".favorite-folder-options button").first().waitFor();
-    assert.equal(await picker.locator(".favorite-folder-options button.active").count(), 0,
-      "a reopened list must not preselect the folder removed by an accepted detail action");
-    console.log("Android favorite picker: a detail receipt updates the folder selection on a reopened list");
+    assert.equal(await card.count(), 0, "a reopened list must drop a work removed by an accepted detail action");
+    await page.getByText(/里还没有收藏/).waitFor();
+    console.log("Android favorite list: a detail receipt refreshes the reopened folder");
   } finally { release.resolve(); await page.close(); }
 }
 
@@ -629,7 +628,8 @@ async function verifyFavoriteReadRetry(browser, origin, warm) {
 }
 
 async function verifyFavoriteSearch(page, url) {
-  const query = "C++ & 合成", deepId = "search-deep-73";
+  // The local title tie-breaker must also place this record at the end of the expanded list.
+  const query = "C++ & 合成", deepId = "search-result-73";
   const work = id => ({ id, title: `合成作品 ${id}`, directoryName: id, category: "censored",
     favorite: true, favoriteFolderId: folderId, favoriteFolderName: nameAfter, videos: [], images: [] });
   const folders = [{ id: "default", name: "默认收藏", count: 1 }, { id: folderId, name: nameAfter, count: 73 }];
@@ -681,7 +681,9 @@ async function verifyFavoriteSearch(page, url) {
     assert(requests.at(-1).limit > initialLimit && requests.at(-1).q === query && requests.at(-1).folder === folderId);
     const expandedLimit = requests.at(-1).limit;
     for (const back of ["app", "browser"]) {
+      assert.equal(await card(deepId).evaluate(node => [...node.parentElement.children].indexOf(node)), 72);
       await card(deepId).scrollIntoViewIfNeeded();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const previousScroll = await page.evaluate(() => scrollY);
       assert(previousScroll > 0, "the opened work must be deep in the expanded favorites list");
       await card(deepId).click();
@@ -690,6 +692,7 @@ async function verifyFavoriteSearch(page, url) {
       else await page.goBack();
       await card(deepId).waitFor();
       await page.waitForFunction(previous => Math.abs(scrollY - previous) <= 3, previousScroll);
+      assert(await card(deepId).evaluate(node => node.getBoundingClientRect().top < innerHeight && node.getBoundingClientRect().bottom > 0));
       assert.equal(await field.inputValue(), query);
       assert.deepEqual(requests.at(-1), { q: query, folder: folderId, limit: expandedLimit }, `${back} Back restores the expanded query`);
     }

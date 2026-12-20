@@ -1,5 +1,5 @@
-import { fetchJson } from "../../../../js/api.js?v=assets-f9a8ab69ea93";
-import { clearCachedJsonByPrefixes } from "../../../../js/cache.js?v=assets-f9a8ab69ea93";
+import { fetchJson } from "../../../../js/api.js?v=assets-afc67189f320";
+import { clearCachedJsonByPrefixes } from "../../../../js/cache.js?v=assets-afc67189f320";
 import { accountChangedError, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 
 export const FAVORITE_FOLDER_RETRY_DELAYS_MS = Object.freeze([180]);
@@ -768,6 +768,7 @@ export function createFavoriteFolderFeature(context = {}) {
     for (const item of trackedWorks) {
       if (item !== work && String(item.id) === mutation.workId) Object.assign(item, snapshot);
     }
+    context.onTrackedWorkChange?.(mutation.workId);
   }
 
   function syncLibraryWork(mutation, work) {

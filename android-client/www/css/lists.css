@@ -2742,6 +2742,115 @@ button.work-card-grid-person:focus-visible {
   font-weight: 850;
 }
 
+@media (max-width: 600px) {
+  /* Returning to a folder restores the saved scroll position. Avoid a second
+     browser adjustment as the three-column covers acquire their real height. */
+  .favorite-folder-controls ~ .work-list.cover-grid {
+    overflow-anchor: none;
+  }
+
+  .favorite-folder-controls ~ .work-list.cover-grid .work-card {
+    contain-intrinsic-size: auto calc(41.667vw + 22px);
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid:not(.is-dense) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 10px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid:not(.is-dense) .work-card {
+    contain-intrinsic-size: auto 300px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-cover-frame {
+    --work-cover-inset: 5px;
+    --work-cover-badge-padding: 4px;
+    --work-cover-badge-height: 20px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid.is-dense .work-cover-frame {
+    --work-cover-inset: 3px;
+    --work-cover-badge-padding: 3px;
+    --work-cover-badge-height: 17px;
+    --work-cover-badge-font-size: 9px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-cover-bottom {
+    justify-content: space-between;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-summary {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: center;
+    gap: 2px 4px;
+    padding: 0;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-card-grid-identity {
+    display: contents;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-card-title {
+    grid-column: 1 / -1;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid:not(.is-dense) .work-summary strong {
+    min-height: 36px;
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-card-code {
+    max-width: 100%;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-card-grid-meta {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Give the actor the rows beside the code and date, or the full width on narrow cards. */
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid:not(.is-dense) .work-summary:has(.work-card-code + .work-card-grid-person) {
+    grid-template-columns: minmax(0, max-content) minmax(44px, 1fr);
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid:not(.is-dense) .work-card-code + .work-card-grid-person {
+    grid-area: 2 / 2 / span 2;
+    text-align: right;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid .work-card-grid-person {
+    display: -webkit-box;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    text-wrap: balance;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    text-align: left;
+    font-size: 12px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid.is-dense .work-card-grid-person {
+    font-size: 11px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid button.work-card-grid-person {
+    min-height: 30px;
+    outline-offset: -2px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid:not(.is-dense) button.work-card-grid-person {
+    min-height: 44px;
+  }
+
+  .content-panel:is([data-view="search"], [data-view="categories"]) .work-list.cover-grid button.work-card-grid-person::before {
+    content: none;
+  }
+}
+
 .work-progress {
   display: grid;
   gap: 5px;
