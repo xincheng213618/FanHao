@@ -8,8 +8,6 @@ import { createMediaRuntime } from "../src/modules/media/server/runtime.js";
 
 // Real publication/detail services and private SQLite only. The former path
 // ignores the new publication option and retains the original raw point reads.
-const legacy = process.argv.includes("--legacy-point-projection");
-assert(process.argv.slice(2).every(value => value === "--legacy-point-projection"));
 const owners = [];
 const columns = "media_id TEXT,series_key TEXT,category TEXT,series_name TEXT,movie_title TEXT,douban_title TEXT,status TEXT,cover_blob,json_ld_json,info_json TEXT,updated_at TEXT";
 const sql = { movie: "SELECT * FROM movie_metadata WHERE media_id = ?", tv: "SELECT * FROM tv_series_metadata WHERE series_key = ?" };
@@ -76,7 +74,7 @@ function open(old = false, initialize = true) {
 function compare(before, after) {
   for (const index of [0, 1]) assert.deepEqual(after.detail(index), before.detail(index));
 }
-function pair(initialize = true) { return { before: open(true, initialize), after: open(legacy, initialize) }; }
+function pair(initialize = true) { return { before: open(true, initialize), after: open(false, initialize) }; }
 function exec(pair, statement) { pair.before.db.exec(statement); pair.after.db.exec(statement); }
 function response() { return { status: null, headers: null, body: null,
   writeHead(status, headers) { this.status = status; this.headers = headers; }, end(body) { this.body = body; } }; }

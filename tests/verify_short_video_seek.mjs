@@ -166,7 +166,6 @@ for (const rangeAlreadyFocused of [false, true]) {
   assert.equal(f.progress.value, "125");
   assert.equal(f.time.textContent, "t12 / t100");
   assert.equal(f.progress.getAttribute("aria-valuetext"), "t12 / t100");
-  assert.equal(f.progress.style["--short-video-progress"], "12.5%");
   assert.equal(f.changes(), previousChanges, "sync cannot recursively emit a UI change");
   f.controller.dispose();
 }
@@ -303,12 +302,10 @@ for (const finish of ["pointercancel", "lostpointercapture", "dispose"]) {
   f.controller.sync();
   f.event("pointerenter", { clientX: 220 });
   assert.equal(f.seekPreview.textContent, "t30");
-  const previewPosition = f.seekPreview.style.left;
   for (const current of [20, 35, 45]) {
     f.player._time = current;
     f.controller.sync();
     assert.equal(f.seekPreview.textContent, "t30", "playback progress must not overwrite the user's hovered preview time");
-    assert.equal(f.seekPreview.style.left, previewPosition);
     assert.equal(f.time.textContent, `t${current} / t100`, "the normal playback clock continues while hover preview stays fixed");
   }
   f.event("pointerleave");

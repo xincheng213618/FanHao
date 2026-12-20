@@ -11,8 +11,6 @@ import { routeMusicApi } from "../src/modules/music/server/routes.js";
 import { createMusicSearchMatchContext, musicSearchValueMatch } from "../src/modules/music/server/search.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
-const legacyWideSuggestAlbums = process.argv.includes("--legacy-wide-suggest-albums");
-assert(process.argv.slice(2).every(argument => ["--legacy-lyric-search", "--legacy-indexed-count", "--legacy-suggest-lookups", "--legacy-wide-suggest-albums", "--legacy-lyric-snippets", "--legacy-search-match-context", "--legacy-search-value-reuse"].includes(argument)), "known arguments");
 
 // Actual store/schema/scan publication with private SQLite fixtures. No worker,
 // media, application service or application database participates.
@@ -114,70 +112,58 @@ function normalizeComparable(value) {
 function previousSnippetSource(source) {
   const start = source.indexOf("\nfunction lyricQueryContext(query) {");
   assert(start > 0, "locate the request-local context and complete snippet algorithm");
-  const current = source.slice(start), previous = "\n" + ORIGINAL_LYRIC_SNIPPETS;
+  const previous = "\n" + ORIGINAL_LYRIC_SNIPPETS;
   const context = "  const context = lyricQueryContext(query);\n";
   const currentMap = "matches: rows.map((row) => lyricMatch(row, query, context))";
   const previousMap = "matches: rows.map((row) => lyricMatch(row, query))";
   assert.equal(source.split(context).length, 2); assert.equal(source.split(currentMap).length, 2);
   const restored = (source.slice(0, start) + previous).replace(context, "").replace(currentMap, previousMap);
-  assert.equal(restored.replace(previous, current).replace(previousMap, currentMap)
-    .replace("  return {\n    query,\n    matches:", context + "  return {\n    query,\n    matches:"), source,
-  "the old snippet oracle restores exactly without changing SQL, paging or serializers");
   return restored;
 }
 const { listLyricMatches: previousSnippets } = await import(moduleUrl(absoluteImports(previousSnippetSource(lyricSource), lyricPath)));
 
-function previousLyricsSource(source, { short = true, counts = true, indexedCount = false } = {}) {
-  assert.ok(source.includes("CROSS JOIN music_tracks t") && source.includes("JOIN music_lyrics l ON l.track_id = t.id"));
+function previousLyricsSource(source) {
   let previous = source;
-  if (counts) {
-    const start = previous.indexOf("  const total = Number(db.prepare(indexed");
-    const end = previous.indexOf("  const select = `", start);
-    assert.ok(start > 0 && end > start);
-    previous = previous.slice(0, start) + String.raw`  const total = Number(db.prepare(indexed
-    ? "SELECT COUNT(*) AS count FROM music_search WHERE music_search MATCH ?"
-    : "SELECT COUNT(*) AS count FROM music_lyrics WHERE raw_text LIKE ? ESCAPE '\\'"
-  ).get(searchArg)?.count || 0);
-` + previous.slice(end);
-  } else if (indexedCount) {
-    const before = "? `" + indexedCountSql + "`";
-    assert.ok(previous.includes(before));
-    previous = previous.replace(before, '? "SELECT COUNT(*) AS count FROM music_search WHERE music_search MATCH ?"');
-  }
-  if (short) {
-    const start = previous.indexOf("function shortLyricRows(");
-    const end = previous.indexOf("function emptyLyricSearch(", start);
-    assert.ok(start > 0 && end > start);
-    // The complete previous SQL/JS algorithm, including its original lack of
-    // ORDER BY. This remains an independent oracle rather than a new join.
-    const original = [
-      "function shortLyricRows(db, searchArg, limit, offset) {",
-      "  const lyrics = db.prepare(`",
-      "    SELECT track_id, parsed_json, raw_text",
-      "    FROM music_lyrics",
-      "    WHERE raw_text LIKE ? ESCAPE '\\\\'",
-      "    LIMIT ? OFFSET ?",
-      "  `).all(searchArg, limit, offset);",
-      "  const track = db.prepare(`",
-      "    SELECT t.*, a.name AS artist_name, al.title AS album_name, al.cover_path,",
-      "           s.favorite, s.rating, s.position_ms, s.duration_ms AS state_duration_ms,",
-      "           s.play_count, s.last_played_at",
-      "    FROM music_tracks t",
-      "    LEFT JOIN music_artists a ON a.id = t.artist_id",
-      "    LEFT JOIN music_albums al ON al.id = t.album_id",
-      "    LEFT JOIN music_track_state s ON s.track_id = t.id",
-      "    WHERE t.id = ? AND t.status = 'ok'",
-      "  `);",
-      "  return lyrics",
-      "    .map((lyric) => {",
-      "      const row = track.get(lyric.track_id);",
-      "      return row ? { ...row, parsed_json: lyric.parsed_json, raw_text: lyric.raw_text } : null;",
-      "    })",
-      "    .filter(Boolean);",
-      "}", ""
-    ].join("\n");
-    previous = previous.slice(0, start) + original + "\n" + previous.slice(end);
-  }
+  const countStart = previous.indexOf("  const total = Number(db.prepare(indexed");
+  const countEnd = previous.indexOf("  const select = `", countStart);
+  assert.ok(countStart > 0 && countEnd > countStart);
+  previous = previous.slice(0, countStart) + String.raw`  const total = Number(db.prepare(indexed
+  ? "SELECT COUNT(*) AS count FROM music_search WHERE music_search MATCH ?"
+  : "SELECT COUNT(*) AS count FROM music_lyrics WHERE raw_text LIKE ? ESCAPE '\\'"
+).get(searchArg)?.count || 0);
+` + previous.slice(countEnd);
+  const start = previous.indexOf("function shortLyricRows(");
+  const end = previous.indexOf("function emptyLyricSearch(", start);
+  assert.ok(start > 0 && end > start);
+  // The complete previous SQL/JS algorithm, including its original lack of
+  // ORDER BY. This remains an independent oracle rather than a new join.
+  const original = [
+    "function shortLyricRows(db, searchArg, limit, offset) {",
+    "  const lyrics = db.prepare(`",
+    "    SELECT track_id, parsed_json, raw_text",
+    "    FROM music_lyrics",
+    "    WHERE raw_text LIKE ? ESCAPE '\\\\'",
+    "    LIMIT ? OFFSET ?",
+    "  `).all(searchArg, limit, offset);",
+    "  const track = db.prepare(`",
+    "    SELECT t.*, a.name AS artist_name, al.title AS album_name, al.cover_path,",
+    "           s.favorite, s.rating, s.position_ms, s.duration_ms AS state_duration_ms,",
+    "           s.play_count, s.last_played_at",
+    "    FROM music_tracks t",
+    "    LEFT JOIN music_artists a ON a.id = t.artist_id",
+    "    LEFT JOIN music_albums al ON al.id = t.album_id",
+    "    LEFT JOIN music_track_state s ON s.track_id = t.id",
+    "    WHERE t.id = ? AND t.status = 'ok'",
+    "  `);",
+    "  return lyrics",
+    "    .map((lyric) => {",
+    "      const row = track.get(lyric.track_id);",
+    "      return row ? { ...row, parsed_json: lyric.parsed_json, raw_text: lyric.raw_text } : null;",
+    "    })",
+    "    .filter(Boolean);",
+    "}", ""
+  ].join("\n");
+  previous = previous.slice(0, start) + original + "\n" + previous.slice(end);
   return previous;
 }
 
@@ -185,12 +171,6 @@ const { listLyricMatches: previousLyrics } = await import(moduleUrl(absoluteImpo
 assert.equal(lyricSource.split(indexedCountSql).length, 2, "locate the production FTS count");
 const { listLyricMatches: previousIndexedJoins } = await import(moduleUrl(absoluteImports(
   lyricSource.replace(indexedCountSql, formerIndexedCountSql), lyricPath)));
-let selectedLyrics = listLyricMatches;
-if (process.argv.includes("--legacy-lyric-search")) selectedLyrics = previousLyrics;
-if (process.argv.includes("--legacy-indexed-count")) {
-  ({ listLyricMatches: selectedLyrics } = await import(moduleUrl(absoluteImports(previousLyricsSource(lyricSource,
-    { short: false, counts: false, indexedCount: true }), lyricPath))));
-}
 let oldStoreSource = storeSource;
 for (const [entity, serializer, lookup] of [["artist", "publicArtist", "artistLookup"], ["album", "publicAlbum", "albumLookup"]]) {
   const current = `[...new Set(tracks.map((track) => track.${entity}Id))].map((id) => ${lookup}.get(id)).filter(Boolean).map(${serializer})`;
@@ -378,21 +358,21 @@ try {
     for (const q of ["爱", "爱你", "Ａ", "%", "_", "\\", "爱你在天空", "Love", "missing", ""]) {
       for (const limit of [1, 7, 100]) for (const offset of [0, 3, 20, 40]) {
         const url = request(q, limit, offset);
-        const result = selectedLyrics === listLyricMatches ? store.searchLyrics(url) : selectedLyrics(db, url);
+        const result = store.searchLyrics(url);
         assert.equal(JSON.stringify(result), JSON.stringify(previousLyrics(db, url)), `all-ok ${variant}/${q}/${limit}/${offset} preserves complete old response bytes and scan order`);
         oracles += 1;
       }
     }
     for (const q of ["爱你", "爱你在天空"]) {
       const url = request(q, 100);
-      const result = selectedLyrics === listLyricMatches ? store.searchLyrics(url) : selectedLyrics(db, url);
+      const result = store.searchLyrics(url);
       assert.equal(result.matches.find(match => match.track.id === "track-6").track.durationMs, 3456,
         "zero track duration falls back to the joined state duration");
       assert.equal(result.matches.find(match => match.track.id === "track-7").track.durationMs, 1234,
         "nonzero track duration takes precedence over the joined state duration");
       assert.equal(JSON.stringify(result), JSON.stringify(previousLyrics(db, url)));
     }
-    bounded = measured(() => selectedLyrics(db, request("爱你", 100)));
+    bounded = measured(() => listLyricMatches(db, request("爱你", 100)));
   }
   console.log(`music-lyric-search: ${oracles} all-ok full response byte oracles; forward/reverse/shuffled inserts, covering index, ANALYZE, Unicode/escaped LIKE/FTS/timed fallback/state/EOF`);
 
@@ -417,7 +397,7 @@ try {
   const data = snapshot(1000);
   writeScanRecords(db, data, [], "2026-10-04");
   db.prepare("UPDATE music_tracks SET status='missing' WHERE CAST(substr(id,7) AS INTEGER)<100").run();
-  const run = url => selectedLyrics === listLyricMatches ? store.searchLyrics(url) : selectedLyrics(db, url);
+  const run = url => store.searchLyrics(url);
   const first = run(request("爱你", 100));
   assert.equal(first.total, 900, "short lyric count must include only active matching tracks before paging");
   assert.equal(first.matches.length, 100, "inactive leading lyrics must not consume the first page");
@@ -532,7 +512,7 @@ try {
   assert.equal(run(request("爱你", 100)).matches[0].track.title, "恢复的歌曲", "the next request reads current metadata/state without cache");
   console.log("music-lyric-search: active short paging repairs the 100-leading-missing/900-eligible case; stale/orphan/duplicate FTS, EOF, removed/restored membership and fixed 1 get+1 all passed");
 
-  const current = openStore(process.argv.includes("--legacy-suggest-lookups") ? previousStore : createMusicStore);
+  const current = openStore(createMusicStore);
   const previous = openStore(previousStore);
   const suggestionData = snapshot(1000);
   const sameEntityData = { ...suggestionData,
@@ -599,13 +579,12 @@ try {
 }
 
 function verifyLyricSnippetWork() {
-  const selected = process.argv.includes("--legacy-lyric-snippets") ? previousSnippets : null;
   let responseOracles = 0, errorOracles = 0;
   const sqlBudget = { get: 1, all: 1, artist: 0, album: 0 };
   const emptyShortSqlBudget = { get: 2, all: 0, artist: 0, album: 0 };
   function compare(owner, q, limit = 100, offset = 0) {
     const url = request(q, limit, offset);
-    const current = measured(() => selected ? selected(owner.db, url) : owner.store.searchLyrics(url));
+    const current = measured(() => owner.store.searchLyrics(url));
     const previous = measured(() => previousSnippets(owner.db, url));
     assert.deepEqual(current.result, previous.result, "complete timed lyric response retains the old selection/neighbor/highlight values");
     assert.equal(JSON.stringify(current.result), JSON.stringify(previous.result), "complete timed lyric response retains serialized field order and NaN/Infinity behavior");
@@ -636,7 +615,7 @@ function verifyLyricSnippetWork() {
       text: index === firstMatch ? " Ｌｏｖｅ   signal 爱你 " : index === tieMatch ? "love signal 爱你" : `Synthetic line ${index}` }));
     data.lyrics = data.tracks.map(track => ({ trackId: track.id, lrcPath: "", rawText, parsedJson: JSON.stringify(lines), updatedAt: "same" }));
     writeScanRecords(owner.db, data, [], "same");
-    const url = request("爱你", limit), currentRead = () => selected ? selected(owner.db, url) : owner.store.searchLyrics(url);
+    const url = request("爱你", limit), currentRead = () => owner.store.searchLyrics(url);
     const previousRead = () => previousSnippets(owner.db, url);
     const first = compare(owner, "爱你", limit);
     assert.equal(first.matches[0].lineIndex, firstMatch, "equal best scores retain the earlier filtered line");
@@ -824,9 +803,7 @@ async function verifySuggestAlbumProjection() {
     .replaceAll(", matchQuery, matchContext)", ", matchQuery)");
   assert.equal(expected, projectionSuggest, "the album projection oracle retains the complete former request after removing only optional match context wiring");
   const previousSource = storeSource.replace(currentSuggest, albumOnlyPreviousSuggest);
-  assert.equal(previousSource.replace(albumOnlyPreviousSuggest, currentSuggest), storeSource, "the whole old album request restores exactly without changing lookup deduplication or artist projection");
   const { createMusicStore: previousFactory } = await import(moduleUrl(absoluteImports(previousSource, storePath)));
-  const selectedFactory = legacyWideSuggestAlbums ? previousFactory : createMusicStore;
   const prepare = DatabaseSync.prototype.prepare;
   const owned = [];
   let measurement = null, failure = null, beforeRead = null;
@@ -897,9 +874,9 @@ async function verifySuggestAlbumProjection() {
     assert.deepEqual(after.response, before.response, label);
     assert.equal(JSON.stringify(after.response), JSON.stringify(before.response), label + " JSON");
     assert.equal(after.reads, before.reads, "SQL execution count remains unchanged");
-    assert.equal(after.prepares, before.prepares + (legacy && !legacyWideSuggestAlbums ? 2 : 0),
+    assert.equal(after.prepares, before.prepares + (legacy ? 2 : 0),
       "normal prepares are unchanged; missing optional columns only retry the two original wide prepares");
-    const expectedAdmission = !legacy && !legacyWideSuggestAlbums && after.response.query && !after.hasDirectArtists ? 1 : 0;
+    const expectedAdmission = !legacy && after.response.query && !after.hasDirectArtists ? 1 : 0;
     assert.equal(before.admissionReads, 0);
     assert.equal(after.admissionReads, expectedAdmission, "the small fixture only needs the bounded album size admission when no direct artist matched");
     assert.equal(after.admissionPrepares, expectedAdmission);
@@ -930,7 +907,7 @@ async function verifySuggestAlbumProjection() {
   }
   try {
     for (const bytes of [0, 8192, MAX_INTRO_BYTES]) {
-      const old = open(previousFactory), current = open(selectedFactory), records = data(bytes);
+      const old = open(previousFactory), current = open(createMusicStore), records = data(bytes);
       seed(old, records); seed(current, records);
       const coldBefore = read(old, "测试"), coldAfter = read(current, "测试");
       equal(coldAfter, coldBefore, "first request with " + bytes + " byte intros");
@@ -998,7 +975,7 @@ async function verifySuggestAlbumProjection() {
     }
     for (const missing of [["year"], ["duration_ms"], ["size_bytes"], ["updated_at"],
       ["year", "duration_ms", "size_bytes", "updated_at"], ["cover_path"], ["track_count"], ["title"]]) {
-      const old = open(previousFactory), current = open(selectedFactory);
+      const old = open(previousFactory), current = open(createMusicStore);
       seed(old, data(8192)); seed(current, data(8192));
       for (const owner of [old, current]) for (const field of missing) {
         if (field === "track_count") owner.db.exec("DROP INDEX idx_music_albums_track_count");
@@ -1189,7 +1166,6 @@ async function verifySearchMatchContext() {
   const uncachedLine = "  const cache = null;";
   assert.equal(source.split(cacheLine).length, 2, "locate one request-local field-cache entry point");
   const uncachedSource = source.replace(cacheLine, uncachedLine);
-  assert.equal(uncachedSource.replace(uncachedLine, cacheLine), source, "the new negative restores exact source bytes after one line");
   const sourceModule = text => moduleUrl(absoluteImports(text, searchPath)
     .replace('from "pinyin-pro"', `from ${JSON.stringify(import.meta.resolve("pinyin-pro"))}`));
   const uncachedModule = sourceModule(uncachedSource);
@@ -1244,12 +1220,8 @@ async function verifySearchMatchContext() {
   let previousStoreSource = storeSource
     .replace("    const matchContext = matchQuery && (tracks.length || artists.length || albums.length)\n      ? createMusicSearchMatchContext(matchQuery) : null;", "    const matchContext = null;")
     .replaceAll("    const matchContext = matchQuery && rows.length ? createMusicSearchMatchContext(matchQuery) : null;", "    const matchContext = null;");
-  assert.equal((previousStoreSource.match(/const matchContext = null;/gu) || []).length, 4, "restore former per-field query work at all four request boundaries");
   previousStoreSource = absoluteImports(previousStoreSource, storePath).replace(JSON.stringify(searchPath.href), JSON.stringify(searchModule));
   const { createMusicStore: previousFactory } = await import(moduleUrl(previousStoreSource));
-  const legacyQueryContext = process.argv.includes("--legacy-search-match-context");
-  const selectedFactory = legacyQueryContext ? previousFactory
-    : process.argv.includes("--legacy-search-value-reuse") ? uncachedFactory : createMusicStore;
   let responseOracles = 0, helperOracles = 0, errorOracles = 0;
   const same = (actual, expected, label) => {
     assert.deepEqual(actual, expected, label);
@@ -1396,7 +1368,7 @@ async function verifySearchMatchContext() {
   try {
     const methods = ["suggest", "listTracks", "listArtists", "listAlbums"];
     for (const count of [40, 100, 1000]) {
-      const data = snapshot(count), current = open(selectedFactory, data), old = open(previousFactory, data), fieldBaseline = open(uncachedFactory, data);
+      const data = snapshot(count), current = open(createMusicStore, data), old = open(previousFactory, data), fieldBaseline = open(uncachedFactory, data);
       for (const query of ["测", "测试", "测试歌", "ceshi", "csgs", "ceshigeshouu", "zzzzzz", "%_\\", "Ａ", "é", "𠀀测试", "😀测试", "", "测试 测试", "测试歌曲 0001", "测试专辑"]) {
         for (const method of methods) compare(current, old, method, query, count);
       }
@@ -1416,7 +1388,7 @@ async function verifySearchMatchContext() {
         same(after.payload, withoutValueReuse.payload, "this round preserves the complete query-context request");
         same(after.sql, withoutValueReuse.sql, "this round preserves original SQL text, args, order and executions");
         const fieldCount = method === "suggest" ? before.payload.tracks.length * 4 + before.payload.artists.length + before.payload.albums.length * 2 : before.payload.tracks.length * 4;
-        queryBudgets.push({ saved: before.normalizes - (legacyQueryContext ? after : withoutValueReuse).normalizes, expected: 3 * (fieldCount - 1) });
+        queryBudgets.push({ saved: before.normalizes - withoutValueReuse.normalizes, expected: 3 * (fieldCount - 1) });
         // Independent fixed fixture: titles/files are unique; four artist and
         // album texts repeat. Original FTS ordering includes all four artists
         // in its first 40 rows, before the entry budget can fill at 256 values.
@@ -1499,7 +1471,7 @@ async function verifySearchMatchContext() {
       await current.store.stop(); await old.store.stop();
       same(errorShape(caught(() => current.db.prepare("SELECT 1"))), errorShape(caught(() => old.db.prepare("SELECT 1"))), "both private native connections close"); errorOracles++;
     }
-    const emptyData = snapshot(0), currentEmpty = open(selectedFactory, emptyData), oldEmpty = open(previousFactory, emptyData);
+    const emptyData = snapshot(0), currentEmpty = open(createMusicStore, emptyData), oldEmpty = open(previousFactory, emptyData);
     for (const method of methods) for (const query of ["", "测试", "ceshi", "😀", "%_"]) compare(currentEmpty, oldEmpty, method, query);
     const known = snapshot(8);
     for (const owner of [currentEmpty, oldEmpty]) writeScanRecords(owner.db, known, [], "same");

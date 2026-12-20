@@ -52,12 +52,6 @@ await assertPlaybackMode({ ext: ".mkv", videoCodec: "h264", audioCodec: "aac", e
 await assertPlaybackMode({ ext: ".mkv", videoCodec: "hevc", audioCodec: "aac", expected: "transcode" });
 await assertPlaybackMode({ ext: ".wmv", videoCodec: "vc1", audioCodec: "wmapro", expected: "transcode" });
 
-const streamSource = fs.readFileSync(new URL("../src/platform/server/media-stream-service.js", import.meta.url), "utf8");
-for (const option of ['"-fflags", "+genpts"', '"-avoid_negative_ts", "make_zero"', '"-pix_fmt", "yuv420p"']) {
-  assert(streamSource.includes(option), `missing compatibility option: ${option}`);
-}
-assert(streamSource.includes("TRANSCODE_MAX_EDGE = 4096") && streamSource.includes("force_original_aspect_ratio=decrease:force_divisible_by=2"), "shared compatibility transcoding must scale oversized sources within NVENC's supported edge");
-
 async function verifyFileServerRangeContract() {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-file-range-contract-"));
   const fixturePath = path.join(fixtureRoot, "fixture.mp4");
@@ -632,6 +626,9 @@ async function verifyTranscodeResponseContract() {
   if (!successResponse.writableFinished) await once(successResponse, "finish");
   assert.equal(successResponse.status, 200);
   assert.equal(Buffer.concat(successResponse.chunks).toString(), "ftypmdat");
+  for (const [flag, value] of [["-fflags", "+genpts"], ["-avoid_negative_ts", "make_zero"], ["-pix_fmt", "yuv420p"]]) {
+    assert.equal(spawnedArgs[spawnedArgs.indexOf(flag) + 1], value, flag);
+  }
   const filterIndex = spawnedArgs.indexOf("-vf");
   assert(filterIndex >= 0);
   assert.match(spawnedArgs[filterIndex + 1], /min\(iw,4096\).*min\(ih,4096\)/);

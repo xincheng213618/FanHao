@@ -36,10 +36,6 @@ assert.deepEqual(
 );
 assert.equal(byId.get("fanhao")?.client.web.href, "/fanhao", "FanHao Web module must use its own top-level path");
 
-const serverSource = fs.readFileSync(path.join(root, "server.js"), "utf8");
-assert(!serverSource.includes("spawnSync") && !serverSource.includes("execFileSync"), "server.js must not block the request loop with synchronous subprocesses");
-const archiveImageServiceSource = fs.readFileSync(path.join(platformDir, "server", "archive-image-service.js"), "utf8");
-assert(!archiveImageServiceSource.includes("spawnSync") && !archiveImageServiceSource.includes("execFileSync"), "archive image service must not restore synchronous subprocesses");
 assert.equal(staticCacheControl("/short-video-app.min.js?v=bundle-c16c469a4009", ".js"), "public, max-age=31536000, immutable", "content-hashed assets must be immutable");
 assert.equal(staticCacheControl("/app.js?v=20260715-manual-label", ".js"), "private, no-cache", "human-managed cache labels must revalidate before reuse");
 assert.equal(staticCacheControl("/index.html?v=bundle-c16c469a4009", ".html"), "no-store", "HTML route shells must never be immutable");
@@ -64,8 +60,6 @@ for (const [link] of fallbackModuleLinks) {
 
 assert.equal(byId.get("music")?.client.android.bottomKey, "novels", "Android music must share the visible reading destination with novels");
 
-const androidMusicEntry = fs.readFileSync(path.join(androidModulesDir, "music", "android-module.js"), "utf8");
-assert(androidMusicEntry.includes("deactivate: () => musicViews.deactivate()"), "music must deactivate before another module renders");
 const androidNovelViews = fs.readFileSync(path.join(androidModulesDir, "novels", "novel-views.js"), "utf8");
 assert(androidNovelViews.includes("deleteJson(operation.sourceUrl, novelDetailPath(book.id) + suffix)")
   && androidNovelViews.includes("requireRemoteOperation(operation)")

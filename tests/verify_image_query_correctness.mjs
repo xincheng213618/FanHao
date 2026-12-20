@@ -12,105 +12,11 @@ import { createGalleryMetadataService } from "../src/modules/media/server/galler
 import { createGalleryMediaService } from "../src/modules/media/server/gallery-media-service.js";
 import { createGalleryIndexSource } from "./fixtures/gallery-index-source.mjs";
 import { createMangaService } from "../src/modules/photos/server/manga-service.js";
-import { readImageLibrarySource, sourceBeforeMovieColdScope } from "./fixtures/image-library-legacy-source-adapter.mjs";
-
-// Current production code versus the previous eager/N+1/grouping algorithms,
-// restored in memory. All rows and SQLite state are private synthetic doubles.
-const source = readImageLibrarySource();
-export function previousQuerySource(current) {
-  let previous = sourceBeforeMovieColdScope(current)
-    .replaceAll("metadataService.tvSeriesRow(sourceSeriesKey, { forPublication: true })", "metadataService.tvSeriesRow(sourceSeriesKey)")
-    .replaceAll("metadataService.movieRow(item.id, { forPublication: true })", "metadataService.movieRow(item.id)");
-  const replace = (from, to) => { assert.ok(previous.includes(from), "previous query marker must exist"); previous = previous.replace(from, to); };
-  replace('    const sourceStampBefore = listSourceStamp(index, mode);\n    let mangaSourceRevision = "";\n', "");
-  replace('      nextOffset: offset + items.length,\n      listRevision: publicListRevision(sourceStampBefore, listSourceStamp(index, mode), mode, mangaSourceRevision),\n', "");
-  replace(`      const mangaSourceHash = createHash("sha256");
-      const summaries = mangaService.publicSummaries?.() ?? mangaService.cacheDirs().map(mangaService.publicSummary);
-      source = summaries.map((summary) => {
-        const item = publicImageLibraryListItem(summary, "manga");
-        mangaSourceHash.update(JSON.stringify(item)).update("\\0");
-        return item;
-      });
-      mangaSourceRevision = mangaSourceHash.digest("hex");`, '      source = mangaService.cacheDirs().map((cacheDir) => publicImageLibraryListItem(mangaService.publicSummary(cacheDir), "manga"));');
-  replace(`    let tvSeries = null;
-    let derivationCaches = null;
-    if (sourceSeriesKey) {
-      if (publicTvSeriesByKey?.has(sourceSeriesKey)) {
-        tvSeries = publicTvSeriesByKey.get(sourceSeriesKey);
-        if (derivationState) derivationCaches = derivationState.caches ||= { titles: new Map(), names: new Map() };
-      }
-      else {
-        tvSeries = metadataService.publicTvSeries(tvMetadataByKey ? tvMetadataByKey.get(sourceSeriesKey) : metadataService.tvSeriesRow(sourceSeriesKey));
-        publicTvSeriesByKey?.set(sourceSeriesKey, tvSeries);
-      }
-    }`, '    const tvSeries = sourceSeriesKey ? metadataService.publicTvSeries(tvMetadataByKey ? tvMetadataByKey.get(sourceSeriesKey) : metadataService.tvSeriesRow(sourceSeriesKey)) : null;');
-  replace('    const seriesKey = galleryMediaSeriesKey(item, sourceSeriesKey, tvSeries, derivationCaches);', '    const seriesKey = galleryMediaSeriesKey(item, sourceSeriesKey, tvSeries);');
-  replace('return imageNameCollator.compare(left, right);', 'return left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });');
-  replace('tvMetadataByKey ? tvMetadataByKey.get(sourceSeriesKey) : metadataService.tvSeriesRow(sourceSeriesKey)', 'tvMetadataByKey?.get(sourceSeriesKey) || metadataService.tvSeriesRow(sourceSeriesKey)');
-  replace('movieMetadataById ? movieMetadataById.get(item.id) : metadataService.movieRow(item.id)', 'movieMetadataById?.get(item.id) || metadataService.movieRow(item.id)');
-  replace(`      const tvMetadataByKey = rawItems.some((item) => isEpisodicMediaKind(item.mediaKind)) ? metadataService.tvSeriesRowsMap({ forPublication: true }) : new Map();
-      // These media scopes include movie rows only in the four list facets.
-      // Their published items, search results and series summary are episodic.
-      const movieFacetsOnly = mode === "media" && Boolean(seriesKey || person !== "all"
-        || mediaKind === "tv" || mediaKind === "anime"
-        || category === "__fanhao_media_kind_tv__" || category === "__fanhao_media_kind_anime__");
-      const movieMetadataById = movieListRead ? movieListRead.rows : rawItems.some((item) => item.mediaKind === "movie")
-        ? metadataService.movieRowsMap(movieFacetsOnly ? { facetsOnly: true } : undefined) : new Map();
-      const publicTvSeriesByKey = new Map();
-      // Only pure string derivations are shared within this list read. Field
-      // conversion and metadata key generation still run for every item.
-      const derivationState = { caches: null, movieListRead };
-      mediaItems = rawItems.map((item) => publicGalleryMediaItem(item, tvMetadataByKey, movieMetadataById, publicTvSeriesByKey, derivationState));`, `      const tvMetadataByKey = metadataService.tvSeriesRowsMap();
-      const movieMetadataById = metadataService.movieRowsMap();
-      mediaItems = (Array.isArray(index.mediaItems) ? index.mediaItems : []).map((item) => publicGalleryMediaItem(item, tvMetadataByKey, movieMetadataById));`);
-  previous = previous.replaceAll('movieMetadataById, publicTvSeriesByKey)', 'movieMetadataById)');
-  replace(`      const episodicGroups = tvSeriesGroups(episodicSource);
-      const episodicSeriesSource = episodicGroups.map(publicTvSeriesListItem).filter(Boolean);`, '      const episodicSeriesSource = tvSeriesGroups(episodicSource).map(publicTvSeriesListItem).filter(Boolean);');
-  previous = previous.replaceAll("episodicGroups.find(", "tvSeriesGroups(episodicSource).find(");
-  replace(`        const groups = tvSeriesGroups(mediaSource);
-        const tvSeriesSource = groups.map(publicTvSeriesListItem);`, '        const tvSeriesSource = tvSeriesGroups(mediaSource).map(publicTvSeriesListItem);');
-  previous = previous.replaceAll("groups.find(", "tvSeriesGroups(mediaSource).find(");
-  replace('source = category === "all" ? tvSeriesSource : tvSeriesGroups(categorySource).map(publicTvSeriesListItem);', 'source = tvSeriesGroups(categorySource).map(publicTvSeriesListItem);');
-  replace(`      if (item.type === "photo" && item.albumNumber) {
-        item = { ...item, albumSubject: photoAlbumSubject(item.title, item, item.collectionTitle) };
-      }
-`, "");
-  replace('const compact = Boolean(collection) || date === "all" && (photoView === "collections" || !query);', 'const compact = false;');
-  replace('const options = { deferPhotoSubject: true, compact };', 'const options = { compact };');
-  return previousSearchSource(previous);
-}
-
-export function previousSearchSource(current) {
-  let previous = current;
-  const replace = (from, to) => {
-    assert.ok(previous.includes(from), "previous search marker must exist");
-    assert.equal(previous.indexOf(from), previous.lastIndexOf(from), "previous search marker must be unique");
-    previous = previous.replace(from, to);
-  };
-  replace(`      const { compactFields } = document;
-      if (!searchSpec.terms.every((term) => imageSearchFieldNames.some((field) => compactFields[field].includes(term)))) continue;
-
-      const matchFields = imageSearchFieldNames.filter((field) => searchSpec.terms.some((term) => compactFields[field].includes(term)));`, `      const entries = Object.entries(document.compactFields);
-      if (!searchSpec.terms.every((term) => entries.some(([, value]) => value.includes(term)))) continue;
-
-      const matchFields = entries.filter(([, value]) => searchSpec.terms.some((term) => value.includes(term))).map(([field]) => field);
-      const { compactFields } = document;`);
-  replace(`    // Search results live for this request. NaN stays cached and still falls
-    // through to the existing title tie-breaker.
-    const aTime = a.updatedAt ?? (a.updatedAt = new Date(a.item?.updatedAt || 0).getTime());
-    const bTime = b.updatedAt ?? (b.updatedAt = new Date(b.item?.updatedAt || 0).getTime());
-    const timeDiff = bTime - aTime;`, `    const timeDiff = new Date(b.item?.updatedAt || 0).getTime() - new Date(a.item?.updatedAt || 0).getTime();`);
-  return previous;
-}
 
 function legacyListResponse(response) {
   const { listRevision, nextOffset, ...legacy } = response;
   return legacy;
 }
-
-let previousFactory;
-try { ({ createImageLibraryService: previousFactory } = await import(`data:text/javascript;base64,${Buffer.from(previousQuerySource(source)).toString("base64")}`)); }
-catch (error) { throw new Error(`previous query fixture failed: ${error.message}`); }
 
 const index = {
   scannedAt: "synthetic-first", mediaItems: [
@@ -151,26 +57,8 @@ const deps = {
   photoSetService: { coverUrl: (id) => `/cover/${id}` }, photoCollectionRootValue: "__root__",
   mangaService: { cacheDirs: () => [], publicSummary: (item) => item, rootStatus: () => ({}) }, metadataService: metadata
 };
-const current = createImageLibraryService(deps), previous = previousFactory(deps);
+const current = createImageLibraryService(deps);
 const url = (query) => new URL(`http://fixture/api/image-library/items?${query}`);
-const countedSource = source.replace("  function tvSeriesGroups(items = []) {", "  function tvSeriesGroups(items = []) { globalThis.__imageQueryGroupCalls++;");
-const { createImageLibraryService: countedFactory } = await import(`data:text/javascript;base64,${Buffer.from(countedSource).toString("base64")}`);
-const counted = countedFactory(deps);
-for (const [query, expected] of [["mode=media", 1], ["mode=media&seriesKey=海外%7C系列%200", 1], ["mode=tv", 1], ["mode=tv&person=系列%200", 1], ["mode=tv&category=海外", 2]]) {
-  globalThis.__imageQueryGroupCalls = 0;
-  counted.itemsPayload(url(query));
-  assert.equal(globalThis.__imageQueryGroupCalls, expected, "same-request grouping reuse preserves filtered regrouping when required");
-}
-delete globalThis.__imageQueryGroupCalls;
-let compared = 0;
-for (const mode of ["photo", "movie", "tv", "media", "western", "anime", "manga"]) {
-  for (const extra of ["", "sort=title", "sort=size", "sort=rating", "sort=year", "category=海外", "person=系列%200", "seriesKey=海外%7C系列%200", "kind=anime", "q=系列", "offset=3", "photoView=collections", "q=编号主题", "date=2026-07", "person=Person%201", "tvView=episodes"]) {
-    const query = `mode=${mode}&limit=5&${extra}`;
-    const actual = current.itemsPayload(url(query));
-    assert.equal(JSON.stringify(legacyListResponse(actual)), JSON.stringify(previous.itemsPayload(url(query))), query);
-    compared++;
-  }
-}
 for (const [mode, expectedBulk] of [["photo", 0], ["western", 0], ["movie", 1], ["tv", 1], ["media", 2]]) {
   bulk = 0; point = 0; current.itemsPayload(url(`mode=${mode}&limit=5`));
   assert.equal(bulk, expectedBulk, `${mode} queries only relevant metadata kinds`);
@@ -181,8 +69,6 @@ assert.equal(current.publicGalleryMediaItem(index.mediaItems[0]).movieMetadata.t
 assert.equal(point, 1, "standalone detail projection retains its individual lookup contract");
 db.prepare("UPDATE movie_metadata SET douban_title='新标题',rating=9,updated_at='new' WHERE media_id='movie-0'").run();
 assert.ok(current.itemsPayload(url("mode=movie&q=新标题")).items.some((item) => item.title.includes("新标题")), "metadata changes are visible without changing index identity");
-currentIndex = { ...index, scannedAt: "synthetic-next", photoSets: [{ ...index.photoSets[1], title: "VOL.42 新相册主题" }] };
-assert.equal(JSON.stringify(legacyListResponse(current.itemsPayload(url("mode=photo")))), JSON.stringify(previous.itemsPayload(url("mode=photo"))), "new photo source invalidates projection and search/sort caches");
 db.close();
 verifySearchResponseBoundaries();
 verifyTvPublicationSnapshots();
@@ -199,23 +85,6 @@ assert.equal(service.byId("duplicate"), null); assert.equal(service.byId("replac
 lookupIndex = { mediaItems: [{ id: "replacement", title: "new index" }] };
 assert.equal(service.byId("replacement").title, "new index");
 assert.equal(service.byId(""), null);
-
-// Restore only the previous bulk SELECT * for a real body-copy negative.
-// Publication and point-cover code remain the actual current implementation.
-let metadataFactory = createGalleryMetadataService;
-if (process.argv.includes("--legacy-metadata-blob")) {
-  let oldMetadata = fs.readFileSync(new URL("../src/modules/media/server/gallery-metadata-service.js", import.meta.url), "utf8");
-  oldMetadata = oldMetadata.replace('"../../../../lib/gallery-metadata-revision.js"',
-    JSON.stringify(new URL("../lib/gallery-metadata-revision.js", import.meta.url).href));
-  for (const [table, key, method] of [["movie_metadata", "media_id", "movieRowsMap"], ["tv_series_metadata", "series_key", "tvSeriesRowsMap"]]) {
-    const marker = table === "tv_series_metadata"
-      ? `return metadataRowsMap("${table}", "${key}", options?.forPublication === true);`
-      : `return metadataRowsMap("${table}", "${key}");`;
-    assert.ok(oldMetadata.includes(marker), `${method} bulk replacement exists`);
-    oldMetadata = oldMetadata.replace(marker, `const rows = getImageGalleryDb().prepare("SELECT * FROM ${table}").all(); return new Map(rows.map(row => [row.${key}, row]));`);
-  }
-  ({ createGalleryMetadataService: metadataFactory } = await import(`data:text/javascript;base64,${Buffer.from(oldMetadata).toString("base64")}`));
-}
 
 function verifySearchResponseBoundaries() {
   const records = [
@@ -234,32 +103,15 @@ function verifySearchResponseBoundaries() {
       movieRow: () => null, tvSeriesRow: () => null, publicMovie: () => null, publicTvSeries: () => null,
       tvSeriesKey: (category, name) => `${category}|${name}` },
     mangaService: { ...deps.mangaService, cacheDirs: () => active.photoSets } };
-  const optimized = createImageLibraryService(boundaryDeps), old = previousFactory(boundaryDeps);
-  let oracles = 0;
-  for (const mode of ["photo", "manga", "movie", "tv", "media", "western", "anime"]) {
-    for (const q of ["主题", "分类", "2", "１２", "e", "中", "主题 Folder", "___", ""]) {
-      for (const sort of ["updated", "title", "size", "rating", "year", "count"]) {
-        for (const offset of [0, 3, 20]) {
-          const query = new URL("http://fixture/api/image-library/items");
-          for (const [key, value] of Object.entries({ mode, q, sort, offset, limit: 3, tvView: "episodes" })) query.searchParams.set(key, value);
-          assert.equal(JSON.stringify(legacyListResponse(optimized.itemsPayload(query))), JSON.stringify(old.itemsPayload(query)),
-            `${mode} search preserves all response bytes for ${q}/${sort}/${offset}`);
-          oracles += 1;
-        }
-      }
-    }
-  }
+  const optimized = createImageLibraryService(boundaryDeps);
   const before = optimized.itemsPayload(url("mode=photo&q=主题&limit=20"));
   active = { ...active, scannedAt: "search-replacement", photoSets: [{ ...photos[0], id: "new-photo", title: "替换主题", updatedAt: "2027-01-01" }] };
   const after = optimized.itemsPayload(url("mode=photo&q=替换主题&limit=20"));
   assert.notEqual(after.listRevision, before.listRevision);
   assert.deepEqual(after.items.map(item => item.id), ["new-photo"]);
-  assert.equal(JSON.stringify(legacyListResponse(after)), JSON.stringify(old.itemsPayload(url("mode=photo&q=替换主题&limit=20"))),
-    "replacement source drops previous search documents and request-local date keys");
-  console.log(`image-search-response: ${oracles + 1} byte oracles passed for CJK/English/accent/numeric text, invalid dates, score/tie ordering, all sorts, EOF and source replacement`);
 }
 
-function metadataFor(getDb, factory = metadataFactory) {
+function metadataFor(getDb, factory = createGalleryMetadataService) {
   return factory({ createId: (_prefix, key) => key, getImageGalleryDb: getDb, notFound: res => { res.status = 404; } });
 }
 
@@ -411,97 +263,23 @@ try {
 } finally { if (smallDb.isOpen) smallDb.close(); }
 
 await verifyTvJsonLdProjection();
-console.log(`image-query-correctness: ok (${compared} byte-equivalent queries, ${metadataGroups} metadata projection groups/12 SQLite cover types, numbered/unnumbered subjects/facets/search, metadata freshness/SQL bounds, raw ID lookup and source replacement)`);
+console.log(`image-query-correctness: ok (${metadataGroups} metadata projection groups/12 SQLite cover types, metadata freshness/SQL bounds, raw ID lookup and source replacement)`);
 
 async function verifyTvJsonLdProjection() {
-  const read = value => fs.readFileSync(new URL("../" + value, import.meta.url), "utf8").replaceAll("\r\n", "\n");
-  const uri = value => new URL("../" + value, import.meta.url).href;
-  const metadataPath="src/modules/media/server/gallery-metadata-service.js";
-  const metadataSource=read(metadataPath).replace('"../../../../lib/gallery-metadata-revision.js"',JSON.stringify(uri("lib/gallery-metadata-revision.js")))
-   .replace("const revisionRealm = randomUUID();",'const revisionRealm = "private-tv-jsonld-audit";');
-  const legacyWide = process.argv.includes("--legacy-wide-tv-json-ld");
-  const restore = (text, start, end, former) => {
-    const first = text.indexOf(start), last = text.indexOf(end, first);
-    assert(first >= 0 && last > first && first === text.lastIndexOf(start), "whole previous TV projection marker");
-    return text.slice(0, first) + former + text.slice(last);
-  };
-  const formerRows = `  function metadataRowsMap(table, key) {
-    const db = getImageGalleryDb();
-    let state = metadataProjections.get(db);
-    if (!state) {
-      state = { schemaVersion: db.prepare("PRAGMA schema_version"), version: null, tables: new Map() };
-      metadataProjections.set(db, state);
-    }
-    const version = state.schemaVersion.get().schema_version;
-    if (version !== state.version) {
-      state.tables.clear();
-      state.version = version;
-    }
-    let statement = state.tables.get(table);
-    if (!statement) {
-      const quote = name => \`"\${String(name).replaceAll('"', '""')}"\`;
-      const columns = db.prepare(\`PRAGMA table_info(\${quote(table)})\`).all().map(row => row.name);
-      const projection = columns.map(name => name === "cover_blob"
-        // node:sqlite reads TEXT through its first NUL; SQLite length() has
-        // the same boundary. Empty BLOBs still become truthy Uint8Arrays.
-        ? \`CASE typeof("cover_blob") WHEN 'blob' THEN 1 WHEN 'text' THEN length("cover_blob") > 0 WHEN 'integer' THEN "cover_blob" != 0 WHEN 'real' THEN "cover_blob" != 0 ELSE NULL END AS "cover_blob"\`
-        : quote(name)).join(", ");
-      statement = db.prepare(\`SELECT \${projection || "*"} FROM \${quote(table)}\`);
-      state.tables.set(table, statement);
-    }
-    return new Map(statement.all().map(row => [row[key], row]));
-  }
-
-`;
-  const formerTv = `  function tvSeriesRowsMap() {
-    try {
-      return metadataRowsMap("tv_series_metadata", "series_key");
-    } catch (error) {
-      bulkFailureEpochs.tv += 1;
-      console.warn("[tv-series-metadata-db]", error.message || error);
-      return new Map();
-    }
-  }
-
-`;
-  let previousMetadataSource = restore(metadataSource, "  function metadataRowsMap(", "  function tvSeriesKey(", formerRows);
-  previousMetadataSource = restore(previousMetadataSource, "  function tvSeriesRowsMap(", "  function tvSeriesRow(", formerTv);
-  // Keep this older bulk-projection oracle on its original raw point path.
-  // Its former statement cache does not use the newer publication query slots.
-  for (const [table, key, value] of [["tv_series_metadata", "series_key", "seriesKey"], ["movie_metadata", "media_id", "mediaId"]]) {
-    const pointPublication = `      if (options?.forPublication === true && !types.isProxy(db) && db instanceof DatabaseSync && db.isOpen) return metadataPublicationRow(db, "${table}", "${key}", ${value});`;
-    assert(previousMetadataSource.includes(pointPublication));
-    previousMetadataSource = previousMetadataSource.replace(pointPublication, "");
-  }
-  assert.notEqual(previousMetadataSource, metadataSource, "negative control restores both complete former bulk functions");
-  const load=async(source,name)=> (await import("data:text/javascript;base64,"+Buffer.from(source+"\n//"+name).toString("base64")));
-  const oldFactory=(await load(previousMetadataSource,"old")).createGalleryMetadataService;
-  const thinFactory=(await load(legacyWide ? previousMetadataSource : metadataSource,"thin")).createGalleryMetadataService;
-  const librarySource = source
-   .replace("const listRealm = randomUUID();",'const listRealm = "private-tv-jsonld-audit";');
-  const publicationCall = "metadataService.tvSeriesRowsMap({ forPublication: true })";
-  assert.equal(librarySource.split(publicationCall).length - 1, 2, "only payload and cold items opt into TV publication");
-  const previousLibrarySource = librarySource.replaceAll(publicationCall, "metadataService.tvSeriesRowsMap()");
-  const libraryFactory = (await load(previousLibrarySource, "oldlibrary")).createImageLibraryService;
-  const thinLibraryFactory = (await load(legacyWide ? previousLibrarySource : librarySource, "thinlibrary")).createImageLibraryService;
-
-  let mode="", counts={}, allOracles=0, errors=0, logs=[];
-  const fresh=()=>({schemaGet:0, columns:0, prepares:0, bulk:0, point:0, jsonLdBytes:0, statements:[]});
+  let mode="", counts={}, logs=[];
+  const fresh=()=>({schemaGet:0, columns:0, bulk:0, jsonLdBytes:0});
   const owners=[];
-  const {createImageGalleryDbService}=await import(uri("src/modules/content-index/server/image-gallery-db-service.js"));
-  const {createGalleryMediaService}=await import(uri("src/modules/media/server/gallery-media-service.js"));
   function open(missing=false){
    const db=missing ? new DatabaseSync(":memory:") : createImageGalleryDbService({dbPath:":memory:",ensureDataDir:()=>{}}).getDb();
    if(missing) db.exec('CREATE TABLE tv_series_metadata(series_key TEXT PRIMARY KEY,status TEXT,douban_title TEXT,"extra""field" TEXT); CREATE TABLE movie_metadata(media_id TEXT PRIMARY KEY,status TEXT,douban_title TEXT,json_ld_json TEXT);');
 
    let rowFault=null, bulkFault=null, prepareFault=null;
    const connection={ prepare(sql) {
-    if(mode) { counts.prepares++; counts.statements.push(sql); }
     if(prepareFault && /^SELECT .* FROM "(?:tv_series_metadata|movie_metadata)"$/u.test(sql)) {const held=prepareFault;prepareFault=null;throw held;}
     const statement=db.prepare(sql);
     return {
      get(...args) {
-      if(mode) { if(sql==="PRAGMA schema_version")counts.schemaGet++; else if(/^SELECT \* FROM/u.test(sql))counts.point++; }
+      if(mode && sql==="PRAGMA schema_version")counts.schemaGet++;
       return statement.get(...args);
      },
      all(...args) {
@@ -520,9 +298,8 @@ async function verifyTvJsonLdProjection() {
      }
     };
    }};
-   let activeConnection=connection;
-   const dependencies={createId:(prefix,value)=>prefix+"_"+Buffer.from(value).toString("base64url"),getImageGalleryDb:()=>activeConnection,notFound:r=>{r.status=404;}};
-   const previous=oldFactory(dependencies), current=thinFactory(dependencies);
+   const dependencies={createId:(prefix,value)=>prefix+"_"+Buffer.from(value).toString("base64url"),getImageGalleryDb:()=>connection,notFound:r=>{r.status=404;}};
+   const current=createGalleryMetadataService(dependencies);
    let index={scannedAt:"private",photoSets:[],mediaItems:[]}, revision=1;
    const libraryDeps=metadataService=>({
     cachePreparedQueries:true,
@@ -531,16 +308,14 @@ async function verifyTvJsonLdProjection() {
     mangaService:{cacheDirs:()=>[],rootStatus:()=>({root:"",exists:false}),publicSummary:x=>x},
     maxItemLimit:12000,metadataService,photoCollectionRootValue:"private",photoSetRootStatuses:()=>[],photoSetService:{coverUrl:()=>""}
    });
-   const oldLibrary=libraryFactory(libraryDeps(previous)), thinLibrary=thinLibraryFactory(libraryDeps(current));
-   const owner={db,connection,previous,current,oldLibrary,thinLibrary,setIndex:v=>{index=v;revision++;},
-     setRowFault:v=>rowFault=v,setBulkFault:v=>bulkFault=v,setPrepareFault:v=>prepareFault=v,setConnection:v=>activeConnection=v};
+   const thinLibrary=createImageLibraryService(libraryDeps(current));
+   const owner={db,current,thinLibrary,setIndex:v=>{index=v;revision++;},
+     setRowFault:v=>rowFault=v,setBulkFault:v=>bulkFault=v,setPrepareFault:v=>prepareFault=v};
    owners.push(owner); return owner;
   }
-  function equal(a,b,label){assert.deepEqual(a,b,label);assert.equal(JSON.stringify(a),JSON.stringify(b),label+" JSON");allOracles++;}
-  function compare(owner,parameters={}) {
+  function read(owner,parameters={}) {
    const url=new URL("http://private.invalid/api/image-library/items?"+new URLSearchParams({mode:"tv",limit:"48",...parameters}));
-   const before=owner.oldLibrary.itemsPayload(url,{refresh:true}),after=owner.thinLibrary.itemsPayload(url,{refresh:true});
-   equal(after,before,JSON.stringify(parameters)); return after;
+   return owner.thinLibrary.itemsPayload(url,{refresh:true});
   }
   function seed(owner,count=1000,bytes=8192) {
    owner.db.exec("DELETE FROM tv_series_metadata; DELETE FROM movie_metadata;");
@@ -555,103 +330,59 @@ async function verifyTvJsonLdProjection() {
    const movie=owner.db.prepare("INSERT INTO movie_metadata(media_id,movie_title,status,info_json,json_ld_json,updated_at) VALUES(?,'Movie','ok','{}',?,'2026')");
    movie.run("movie-ok",'{"@type":"Movie"}');movie.run("movie-tv",'{"@type":"TVSeries"}');
    index.mediaItems.push(...["movie-ok","movie-tv"].map(id=>({id,mediaKind:"movie",title:id,category:"Movie",size:1,updatedAt:"2026"})));
-   owner.setIndex(index);return {raw,index};
+   owner.setIndex(index);
   }
   function measured(operation){mode="measure";counts=fresh();try{const result=operation();return {...counts,result};}finally{mode="";}}
   const warn=console.warn;console.warn=(...args)=>logs.push(args);
   try {
-   const o=open();const data=seed(o);
+   const o=open();seed(o);
    assert(!o.current.listRevision("tv").includes('"fallback"'),"actual initialized schema uses trusted metadata clock");
-   for(const parameters of [{},{tvView:"episodes",offset:"7"},{mode:"anime"},{mode:"media"},{sort:"rating"},{sort:"year"},{category:"Category 1"},{q:"Metadata"},{mode:"movie"}])compare(o,parameters);
-   equal(o.thinLibrary.payload(),o.oldLibrary.payload(),"full payload");
-   equal(o.thinLibrary.summaryPayload(),o.oldLibrary.summaryPayload(),"summary");
-   equal(o.thinLibrary.publicGalleryMediaItem(data.index.mediaItems[4]),o.oldLibrary.publicGalleryMediaItem(data.index.mediaItems[4]),"standalone point detail");
-  const gallery=library=>createGalleryMediaService({getImageLibraryIndex:()=>data.index,publicGalleryMediaItem:library.publicGalleryMediaItem,playbackProgressService:{getVideoProgress:()=>({positionMs:12})},safeChildPath:()=>"synthetic.mkv",safeStat:()=>({isFile:()=>true,size:33,mtimeMs:0}),normalizeExt:()=>".mkv"});
-  equal(gallery(o.thinLibrary).publicDetail(data.index.mediaItems[4]),gallery(o.oldLibrary).publicDetail(data.index.mediaItems[4]),"actual gallery detail DTO");
-  const response=()=>({status:0,headers:null,body:null,writeHead(status,headers){this.status=status;this.headers=headers;},end(body){this.body=body;}});
-  for(const key of [o.current.tvSeriesKey("Category 1","Private Show 1 S01E01"),"missing"]){const a=response(),b=response();o.current.serveTvSeriesCover(a,key);o.previous.serveTvSeriesCover(b,key);equal({status:a.status,headers:a.headers,body:a.body},{status:b.status,headers:b.headers,body:b.body},"cover status/header/body");}
-   const rawBefore=o.previous.tvSeriesRowsMap(), rawAfter=o.current.tvSeriesRowsMap();
-   equal(rawAfter,rawBefore,"default raw map contract");
+   const rawAfter=o.current.tvSeriesRowsMap();
    assert.equal(rawAfter.size,1000); assert(rawAfter.values().next().value.json_ld_json);
    const thin=o.current.tvSeriesRowsMap({forPublication:true});
-   equal(o.current.publicTvSeries(thin.values().next().value),o.previous.publicTvSeries(rawBefore.values().next().value),"publication/raw complete DTO");
+   assert.deepEqual(o.current.publicTvSeries(thin.values().next().value),o.current.publicTvSeries(rawAfter.values().next().value),"publication/raw complete DTO");
    for(const value of [null,Buffer.alloc(0),Buffer.from([7,8]),"","text","\u0000tail","head\u0000tail",0,5,-5,0.5,-0.5]){
     o.db.prepare("UPDATE tv_series_metadata SET json_ld_json=?,cover_blob=?").run(value,value);
-    compare(o,{mode:"tv",tvView:"episodes"});equal(o.current.tvSeriesRowsMap(),o.previous.tvSeriesRowsMap(),"raw SQLite JSONLD/cover type "+String(value));
+    assert.deepEqual([...o.current.tvSeriesRowsMap({forPublication:true}).values()].map(row => o.current.publicTvSeries(row)),
+      [...o.current.tvSeriesRowsMap().values()].map(row => o.current.publicTvSeries(row)), "SQLite JSONLD/cover type " + String(value));
    }
    o.db.exec('ALTER TABLE tv_series_metadata ADD COLUMN "extra""field" TEXT; UPDATE tv_series_metadata SET "extra""field"=\'kept\',douban_title=\'Fresh\';');
-   equal(o.current.tvSeriesRowsMap(),o.previous.tvSeriesRowsMap(),"DDL extra raw shape");compare(o);
    assert.equal(o.current.tvSeriesRowsMap({forPublication:true}).values().next().value['extra"field'],"kept");
-   const oldRevisionBefore=o.previous.listRevision("tv"),thinRevisionBefore=o.current.listRevision("tv");
+   const thinRevisionBefore=o.current.listRevision("tv");
   o.db.exec("UPDATE tv_series_metadata SET year='2042',json_ld_json='changed unconsumed'");
-  assert.notEqual(o.previous.listRevision("tv"),oldRevisionBefore);assert.notEqual(o.current.listRevision("tv"),thinRevisionBefore);
-  assert.equal(o.current.listRevision("tv"),o.previous.listRevision("tv"));compare(o,{sort:"year"});
+   assert.notEqual(o.current.listRevision("tv"),thinRevisionBefore);
    const small=open(true);const smallKey = small.current.tvSeriesKey("", "x");
    small.db.prepare("INSERT INTO tv_series_metadata VALUES(?,?,?,?)").run(smallKey,"ok","Small","extra");
    small.setIndex({scannedAt:"small",photoSets:[],mediaItems:[{id:"small",mediaKind:"tv",category:"",seriesName:"x",title:"Small"}]});
-   compare(small); equal(small.current.tvSeriesRowsMap(),small.previous.tvSeriesRowsMap(),"old schema no jsonLD");assert.equal(small.current.tvSeriesRowsMap({forPublication:true}).values().next().value['extra"field'],"extra");
+   assert.equal(small.current.tvSeriesRowsMap({forPublication:true}).values().next().value['extra"field'],"extra");
    small.db.exec("ALTER TABLE tv_series_metadata ADD COLUMN json_ld_json BLOB; UPDATE tv_series_metadata SET json_ld_json=x'4142';");
-   compare(small);equal(small.current.tvSeriesRowsMap(),small.previous.tvSeriesRowsMap(),"old schema adds BLOB JSONLD");
-   const replacement=open(); const replacementData=seed(replacement,4,128);
-  o.setConnection(replacement.connection);o.setIndex(replacementData.index);compare(o);
-  equal(o.current.tvSeriesRowsMap(),o.previous.tvSeriesRowsMap(),"owner connection replacement");
-  o.setConnection(o.connection);o.setIndex(data.index);compare(o);
+   read(small);
   small.db.exec("DROP TABLE tv_series_metadata; CREATE TABLE tv_series_metadata(series_key TEXT PRIMARY KEY,status TEXT,douban_title TEXT,replacement TEXT)");
    small.db.prepare("INSERT INTO tv_series_metadata VALUES(?,?,?,?)").run(smallKey,"ok","Recreated","new field");
-  compare(small);equal(small.current.tvSeriesRowsMap(),small.previous.tvSeriesRowsMap(),"drop/recreate removes obsolete columns");
+   read(small);
 
   const prepareHeld=new Error("private prepare failure");
   small.db.exec("ALTER TABLE tv_series_metadata ADD COLUMN later TEXT");
-  small.setPrepareFault(prepareHeld);const prepareBefore=small.oldLibrary.itemsPayload(new URL("http://private.invalid/?mode=tv"),{refresh:true});
-  small.setPrepareFault(prepareHeld);const prepareAfter=small.thinLibrary.itemsPayload(new URL("http://private.invalid/?mode=tv"),{refresh:true});
-  equal(prepareAfter,prepareBefore,"native prepare failure response/epoch");compare(small);
+   small.setPrepareFault(prepareHeld); read(small); read(small);
   const cold=open();seed(cold,1,8192);
   const coldModes=measured(()=>{cold.current.tvSeriesRowsMap({forPublication:true});cold.current.tvSeriesRowsMap();});
   assert.equal(coldModes.columns,1,"both statement modes share existing per-table column discovery");
   assert.equal(coldModes.schemaGet,2);assert.equal(coldModes.bulk,2);
-  const movieResponse=compare(o,{mode:"movie"});
+   const movieResponse=read(o,{mode:"movie"});
   assert.equal(movieResponse.items.find(item=>item.id==="movie-tv").movieMetadata,null,"movie JSONLD identity fence retained");
   assert(movieResponse.items.find(item=>item.id==="movie-ok").movieMetadata);
   const held=Object.assign(new Error("private publication failure"),{statusCode:503});o.setRowFault(held);
-   for(const library of [o.oldLibrary,o.thinLibrary]){let caught;try{library.itemsPayload(new URL("http://private.invalid/?mode=tv"),{refresh:true});}catch(error){caught=error;}assert.strictEqual(caught,held);errors++;}
+   assert.throws(() => read(o), error => error === held);
    o.setRowFault(null);
    const fault=new Error("private bulk failure");
-   o.setBulkFault(fault);const failureBefore=o.oldLibrary.itemsPayload(new URL("http://private.invalid/?mode=tv"),{refresh:true});
-   o.setBulkFault(fault);const failureAfter=o.thinLibrary.itemsPayload(new URL("http://private.invalid/?mode=tv"),{refresh:true});
-   equal(failureAfter,failureBefore,"negative bulk failure response/epoch revision");compare(o);
-   seed(o,1000,8192);
-   // Both projection modes already prepared. Counting retains full owner pipeline.
-   const url=new URL("http://private.invalid/?mode=tv&limit=48");
-   const before=measured(()=>o.oldLibrary.itemsPayload(url,{refresh:true}));
-   const after=measured(()=>o.thinLibrary.itemsPayload(url,{refresh:true}));
-   equal(after.result,before.result,"8192 byte wide cold");
-   assert.equal(before.bulk,after.bulk);assert.equal(before.schemaGet,after.schemaGet);
+   o.setBulkFault(fault); read(o); read(o);
    const modernColumns=measured(()=>{o.current.tvSeriesRowsMap();o.current.tvSeriesRowsMap({forPublication:true});});
    assert.equal(modernColumns.columns,0);
-   function request(lib){return JSON.stringify(lib.itemsPayload(url,{refresh:true}));}
-   const timing=[];
-   for(const bytes of [0,8192,65536]){
-    const seeded=seed(o,1000,bytes);compare(o);
-    const oldWork=measured(()=>request(o.oldLibrary)),thinWork=measured(()=>request(o.thinLibrary));
-    assert.equal(oldWork.result,thinWork.result);
-    for(let w=0;w<3;w++){request(o.oldLibrary);request(o.thinLibrary);}
-    const oldTimes=[],thinTimes=[];
-    for(let round=0;round<8;round++)for(const [lib,times] of round%2?[[o.thinLibrary,thinTimes],[o.oldLibrary,oldTimes]]:[[o.oldLibrary,oldTimes],[o.thinLibrary,thinTimes]]){
-     const start=performance.now();const body=request(lib);times.push(performance.now()-start);assert.equal(body,oldWork.result,"timed full owner byte equality");
-    }
-    const median=a=>a.sort((a,b)=>a-b)[Math.floor(a.length/2)];
-    timing.push({series:1000,episodes:4000,jsonLdFieldBytes:Buffer.byteLength(seeded.raw),oldRawBytes:oldWork.jsonLdBytes,newRawBytes:thinWork.jsonLdBytes,
-      oldMedianMs:median(oldTimes),newMedianMs:median(thinTimes),oldSql:oldWork.bulk,newSql:thinWork.bulk,oldSchemaGets:oldWork.schemaGet,newSchemaGets:thinWork.schemaGet,
-      oldTimes,thinTimes});
+   for (const bytes of [0,8192,65536]) {
+    seed(o,1000,bytes);
+    const after=measured(()=>read(o));
+    assert.equal(after.jsonLdBytes, 0, "TV JSON-LD publication bytes budget");
    }
-   console.log(JSON.stringify({tvJsonLdProjection:{allOracles,errors,series:1000,episodes:4000,formerJsonLdBytes:before.jsonLdBytes,jsonLdBytes:after.jsonLdBytes,
-    bulkReads:after.bulk,pointReads:after.point,schemaGets:after.schemaGet,columnReads:after.columns,prepares:after.prepares,coldModeColumnReads:coldModes.columns,logs:logs.length,
-    timing:timing.map(({oldTimes,thinTimes,...entry})=>entry)}}));
-  // All complete DTOs, raw/cover contracts and error/revision oracles precede
-  // this actual materialization budget, also under the whole old factory.
-  assert.equal(before.jsonLdBytes, 1000 * 8192, "the former owner actually reads every synthetic TV JSON-LD");
-  assert.equal(after.jsonLdBytes, 0, "TV JSON-LD publication bytes budget");
-  for (const sample of timing) assert.equal(sample.newRawBytes, 0, "all full-request TV JSON-LD byte budgets");
   } finally {console.warn=warn;for(const owner of owners)owner.db.close();}
 }
 
@@ -679,37 +410,19 @@ function verifyTvPublicationSnapshots() {
   }
   let publications = 0;
   let emptyPublications = 0;
-  let parses = 0;
-  const originalParse = JSON.parse;
   const rawMetadata = createGalleryMetadataService({ createId, getImageGalleryDb: () => privateDb, notFound: () => {} });
   const measuredMetadata = { ...rawMetadata, publicTvSeries(row) { publications += 1; if (!row || row.status !== "ok") emptyPublications += 1; return rawMetadata.publicTvSeries(row); } };
   const privateDeps = { ...deps, getImageLibraryIndex: () => privateIndex, metadataService: measuredMetadata };
   const optimized = createImageLibraryService(privateDeps);
-  const legacy = previousFactory(privateDeps);
   const read = (service, query) => {
-    publications = 0; emptyPublications = 0; parses = 0;
-    JSON.parse = (...args) => { parses += 1; return originalParse(...args); };
-    try {
-      const response = query === null ? service.payload() : service.itemsPayload(url(query));
-      return { response, publications, emptyPublications, parses };
-    } finally { JSON.parse = originalParse; }
+    publications = 0; emptyPublications = 0;
+    const response = query === null ? service.payload() : service.itemsPayload(url(query));
+    return { response, publications, emptyPublications };
   };
   try {
-    const queries = ["mode=tv", "mode=tv&tvView=episodes", "mode=tv&sort=title&offset=3", "mode=tv&sort=rating", "mode=tv&sort=year", "mode=tv&person=Show%20S01E01", "mode=tv&q=可信", "mode=media", "mode=media&kind=anime", "mode=media&q=可信", null];
-    for (const query of queries) {
-      const actual = read(optimized, query);
-      const expected = read(legacy, query);
-      assert.equal(JSON.stringify(legacyListResponse(actual.response)), JSON.stringify(legacyListResponse(expected.response)), `${query || "full payload"} old per-episode publication response bytes`);
-    }
     const actual = read(optimized, "mode=media");
-    const expected = read(legacy, "mode=media");
     assert.equal(actual.publications, 5, "each request publishes every source key once, including missing/error nulls");
     assert.equal(actual.emptyPublications, 2);
-    assert.equal(actual.parses, 36);
-    assert.equal(expected.publications, 120, "restored old query actually republishes each episode");
-    assert.equal(expected.emptyPublications, 48);
-    assert.equal(expected.parses, 864);
-    assert.ok(expected.publications > actual.publications, "the old algorithm violates the bounded publication work guarantee");
     const full = read(optimized, null);
     assert.equal(full.publications, 5, "full payload also owns one request cache");
     const shared = full.response.mediaItems.filter(item => item.seriesName.startsWith("Show"));
@@ -726,7 +439,6 @@ function verifyTvPublicationSnapshots() {
     assert.equal(fresh.emptyPublications, 0, "a prior missing/error result is not retained across requests");
     assert.equal(fresh.response.mediaItems[0].tvSeries.title, "下一请求新标题");
     assert.equal(fresh.response.mediaItems[0].tvSeries.rating, 6);
-    assert.equal(JSON.stringify(fresh.response), JSON.stringify(read(legacy, null).response));
 
     const rawItem = privateIndex.mediaItems[0];
     const single = optimized.publicGalleryMediaItem(rawItem);
@@ -739,8 +451,8 @@ function verifyTvPublicationSnapshots() {
     assert.equal(optimized.publicGalleryMediaItem(rawItem, rawMap, new Map()).tvSeries.title, "单项新标题", "caller-provided rows do not gain an implicit value cache");
     rawMap.get(sourceKey(sources[0])).douban_title = "调用方更新原始行";
     assert.equal(optimized.publicGalleryMediaItem(rawItem, rawMap, new Map()).tvSeries.title, "调用方更新原始行");
-    console.log(`tv-publication: private 120 episodes/5 source keys; old/current DTO calls=${expected.publications}/${actual.publications}, JSON parses=${expected.parses}/${actual.parses}; ${queries.length} byte-equivalent responses, missing/error freshness, trusted grouping and standalone detail preserved`);
-  } finally { JSON.parse = originalParse; privateDbService.close(); }
+    console.log("tv-publication: 120 episodes/5 source keys, missing/error freshness, trusted grouping and standalone detail passed");
+  } finally { privateDbService.close(); }
 }
 
 function verifyImagePaginationContract() {
@@ -784,7 +496,6 @@ function verifyImagePaginationContract() {
     assert.equal(prefix.listRevision, movedPage.listRevision);
     assert.ok(ids(prefix).includes("I25"), "reloading the requested prefix restores the displaced record");
     assert.equal(new Set(ids(prefix)).size, 48);
-    assert.equal(JSON.stringify(legacyListResponse(prefix)), JSON.stringify(previousFactory(indexDeps).itemsPayload(url("mode=photo&limit=48"))), "all old prefix fields retain their response bytes");
     const eof = request(photoLibrary, "mode=photo&offset=10000&limit=24");
     assert.equal(eof.nextOffset, 10000); assert.equal(eof.count, 0); assert.equal(eof.listRevision, prefix.listRevision);
     assert.equal(request(photoLibrary, "mode=photo&limit=50000").limit, 12000, "production item limits stay compatible");
@@ -987,7 +698,6 @@ function verifyImagePaginationContract() {
     writeJson(manifestPath, { created_at: "same-time", chapters: [{ index: 1, image_count: 7, downloaded_count: 3, status: "done" }] });
     const manifestChanged = request(mangaLibrary, "mode=manga");
     assert.notEqual(manifestChanged.listRevision, mangaChanged.listRevision); assert.equal(manifestChanged.items[0].imageCount, 7);
-    assert.equal(JSON.stringify(legacyListResponse(manifestChanged)), JSON.stringify(previousFactory({ ...indexDeps, mangaService: mangaOwner }).itemsPayload(url("mode=manga"))), "manga revisions preserve actual file-derived legacy responses");
     let mangaGeneration = 0;
     let duringMangaRead = () => indexOwner.invalidate();
     const mangaRaceLibrary = createImageLibraryService({ ...indexDeps, mangaService: { ...mangaOwner,

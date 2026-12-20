@@ -5,7 +5,7 @@ import { createNavigationFixtureDocument } from "./fixtures/android-gallery-navi
 
 // Execute the real complete module factory and category/sort/search controls.
 // Novel catalogue data, DOM geometry, animation frames and host navigation are
-// boundaries. Browser verification separately checks the actual CSS width cap.
+// boundaries.
 // No browser, service, database, storage or real books are accessed here.
 const source = fs.readFileSync(new URL("../android-client/www/modules/novels/android-module.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const plain = value => JSON.parse(JSON.stringify(value));

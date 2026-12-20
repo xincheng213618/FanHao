@@ -18,19 +18,6 @@ const before = Object.fromEntries(Object.entries(paths).map(([key, file]) => {
   assert.equal(crypto.createHash("sha256").update(source).digest("hex"), hashes[key], `fixed complete ${key} owner`);
   return [key, source];
 }));
-const legacy = process.argv.includes("--legacy-author-render");
-assert(process.argv.slice(2).every(arg => ["--legacy-author-render", "--legacy-author-scope-append"].includes(arg)));
-const tested = { ...current };
-if (legacy) {
-  const marker = "  function appendListAuthors() {";
-  assert.equal(tested.view.split(marker).length, 2, "one author append fallback boundary");
-  tested.view = tested.view.replace(marker, `${marker}\n    return false; // Controlled full-render fallback.`);
-}
-if (process.argv.includes("--legacy-author-scope-append")) {
-  const marker = "const retryFirstPage = Boolean(options.append && (needsFirstPageRetry() || !authorIndex && videoPrefixError));";
-  assert.equal(tested.controller.split(marker).length, 2, "one scope-mismatch first-page boundary");
-  tested.controller = tested.controller.replace(marker, "const retryFirstPage = false; // Controlled former mixed-scope append.");
-}
 const saved = Object.fromEntries(["document", "window", "localStorage", "requestAnimationFrame", "fetch"].map(key => [key, globalThis[key]]));
 const copy = value => JSON.parse(JSON.stringify(value));
 const flush = async () => { for (let turn = 0; turn < 32; turn++) await Promise.resolve(); };
@@ -152,7 +139,7 @@ function visibleTree(rootNode) {
 }
 async function run(code, scenario) { const f = await fixture(code); try { return await scenario(f); } finally { await f.cleanup(); } }
 async function compare(name, scenario) {
-  const expected = await run(before, scenario), actual = await run(tested, scenario);
+  const expected = await run(before, scenario), actual = await run(current, scenario);
   assert.deepEqual(actual, expected, name); comparisons += actual.length;
 }
 
@@ -220,7 +207,7 @@ async function verifyIdenticalAuthorRevalidation() {
     { source: "authors", search: false, pages: 0 },
     { source: "following", search: false, pages: 20 },
     { source: "authors", search: true, pages: 0 }
-  ]) await run(tested, async f => {
+  ]) await run(current, async f => {
     const first = envelope(range(0, 24));
     const fresh = await cacheFirst(f, source, first, search);
     for (let page = 0; page < pages; page++) await f.append(envelope(range(24 + page * 18, 18)));
@@ -251,7 +238,7 @@ async function verifyIdenticalAuthorRevalidation() {
     cards[0].querySelector("button").click();
     assert.equal(new URL(f.requests.at(-1).path, f.requests.at(-1).base).searchParams.get("author"), "uid-0");
   });
-  await run(tested, async f => {
+  await run(current, async f => {
     const first = envelope([author(0), author(0), author(1)]);
     const fresh = await cacheFirst(f, "following", first);
     await f.append(envelope([author(2)]));
@@ -261,7 +248,7 @@ async function verifyIdenticalAuthorRevalidation() {
     assert.deepEqual(f.state.data.authors.map(row => row.secUid), ["uid-0", "uid-1", "uid-2"]);
     assert.equal(f.cards().length, 3, "an identical raw prefix can still change the reconciled grid");
   });
-  await run(tested, async f => {
+  await run(current, async f => {
     const first = envelope(range(0, 24));
     const fresh = await cacheFirst(f, "following", first);
     fresh.resolve({ ...copy(first), unlikedTotal: 72 });
@@ -336,7 +323,7 @@ async function verifyFailedScopeRecovery() {
   function page(authors, offset = 0, size = 24) {
     return envelope(authors.slice(offset, offset + size), { total: authors.length, scopeTotal: 72, hasMore: offset + size < authors.length, offset, limit: size });
   }
-  for (const scenario of ["sort", "query", "source"]) await run(tested, async f => {
+  for (const scenario of ["sort", "query", "source"]) await run(current, async f => {
     const initial = ordered("following", scenario === "query" ? "旧" : "");
     const oldRows = scenario === "source" ? initial.slice(0, 24) : initial;
     await f.load("following", page(oldRows), { authorSort: "followed", query: scenario === "query" ? "旧" : "" });
@@ -384,7 +371,7 @@ async function verifyFailedScopeRecovery() {
     assert.deepEqual(f.navigation, [], "data recovery does not rewrite route history");
     recoveryCases++;
   });
-  await run(tested, async f => {
+  await run(current, async f => {
     await f.load("following", page(ordered("following")));
     const fresh = deferred(), expected = ordered("following", "", "count");
     const refresh = f.module.routes.find(route => route.view === "shortVideos").render({ source: "following", authorSort: "count" }, () => true);
@@ -402,7 +389,7 @@ async function verifyFailedScopeRecovery() {
     assert.deepEqual(ids(f.state.data.authors), ids(expected.slice(0, 60)));
     recoveryCases++;
   });
-  await run(tested, async f => {
+  await run(current, async f => {
     const oldVideos = Array.from({ length: 18 }, (_, i) => ({ id: `old-${i}`, title: `Old ${i}` }));
     const newVideos = Array.from({ length: 18 }, (_, i) => ({ id: `new-${i}`, title: `New ${i}` }));
     await f.load("all", { videos: oldVideos, authors: [], source: "all", total: 54, hasMore: true });
@@ -424,7 +411,7 @@ async function verifyFailedScopeRecovery() {
     assert.deepEqual(f.state.data.videos.map(row => row.id), newVideos.map(row => row.id), "video scope recovery replaces old IDs");
     recoveryCases++;
   });
-  await run(tested, async f => {
+  await run(current, async f => {
     await f.load("authors");
     const oldAuthor = f.cards()[0].querySelector("button"), oldMore = f.content.querySelector(".short-video-mobile-author-index-more");
     const videoRefresh = f.module.routes.find(route => route.view === "shortVideos").render({ source: "all" }, () => true);
@@ -452,7 +439,7 @@ async function verifyAuthorOpenAuthority() {
     return request;
   };
 
-  await run(tested, async f => {
+  await run(current, async f => {
     await open(f);
     await f.respond(f.requests.length - 1, { ...empty, cacheState: "offline" }, null, "fallback");
     assert.deepEqual(f.external, [], "an empty offline author response cannot open a browser profile");
@@ -461,7 +448,7 @@ async function verifyAuthorOpenAuthority() {
     recoveryCases++;
   });
 
-  for (const malformed of [{}, { videos: [null] }]) await run(tested, async f => {
+  for (const malformed of [{}, { videos: [null] }]) await run(current, async f => {
     await open(f);
     await f.respond(f.requests.length - 1, malformed);
     assert.deepEqual(f.external, [], "a malformed network response cannot confirm an empty author page");
@@ -469,7 +456,7 @@ async function verifyAuthorOpenAuthority() {
     recoveryCases++;
   });
 
-  for (const networkPage of [empty, localPage]) await run(tested, async f => {
+  for (const networkPage of [empty, localPage]) await run(current, async f => {
     const cached = await open(f);
     await f.respond(f.requests.length - 1, empty, null, "cache");
     assert.deepEqual(f.external, [], "an empty browser cache cannot decide external navigation");
@@ -493,7 +480,7 @@ async function verifyAuthorOpenAuthority() {
     recoveryCases++;
   });
 
-  for (const source of ["cache", "fallback"]) await run(tested, async f => {
+  for (const source of ["cache", "fallback"]) await run(current, async f => {
     await open(f);
     await f.respond(f.requests.length - 1, localPage, null, source);
     assert.deepEqual(f.external, []);
@@ -532,7 +519,7 @@ try {
   console.log(`Author rendering contracts passed (${comparisons} complete state/DOM/route comparisons).`);
   const results = {};
   for (const source of ["authors", "following"]) {
-    const expected = await scale(before, source), actual = await scale(tested, source);
+    const expected = await scale(before, source), actual = await scale(current, source);
     assert.deepEqual(actual.signatures, expected.signatures, `${source}: twenty complete page responses and DOM order`); comparisons += 20;
     assert.equal(expected.total.cards, 4260); assert.equal(expected.tail.cards, 384); assert.equal(actual.live, 384);
     assert.equal(actual.total.cards, 360, "twenty 18-author pages create each new card once");

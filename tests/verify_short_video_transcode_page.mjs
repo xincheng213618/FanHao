@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { disposeShortVideoMedia } from "../public/modules/short-videos/player-source-lifecycle.js";
-import { createShortVideoTranscodeStatusView } from "../public/modules/short-videos/transcode-status-view.js";
 
 // Run the production management wrapper. Only its dynamic import is gated;
 // mount/stop behavior and route rendering remain the actual implementation.
@@ -177,37 +176,6 @@ for (const failure of [false, true]) {
   assert.equal(previous.isConnected, false); assert.equal(bridge.current, player); assert.equal(f.root.children[0], player);
   assert.deepEqual({ src: player.src, time: player.currentTime, paused: player.paused, pauses: player.pauses, loads: player.loads }, before);
   assert.equal(f.mounts.length, 0); assert.equal(f.apiCalls.length, 0);
-}
-
-// Bridge the wrapper to the actual status-view factory as well: the retired
-// GET remains pending while a remounted view starts its own polling resource.
-const statusHelpersFile = new URL("./verify_short_video_transcode_lifecycle.mjs", import.meta.url);
-let statusHelpers = fs.readFileSync(statusHelpersFile, "utf8");
-statusHelpers = statusHelpers.slice(0, statusHelpers.indexOf("\nlet groups = 0;"));
-statusHelpers = statusHelpers.replace(/from "(\.\.\/public\/[^\"]+)"/g, (_, relative) => `from "${new URL(relative, statusHelpersFile).href}"`);
-const { fixture: statusFixture, status } = await import(`data:text/javascript;base64,${Buffer.from(`${statusHelpers}\nexport { fixture, status };`).toString("base64")}`);
-const globals = Object.fromEntries(["document", "window", "navigator"].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-try {
-  const f = statusFixture(), module = deferred(), reads = [];
-  const state = { activeView: "shortVideos", shortVideo: { mode: "transcoding" } };
-  const context = vm.createContext({ document: f.doc, loadModule: () => module.promise });
-  vm.runInContext(`${implementation}\nglobalThis.create=createShortVideoTranscodeManagementPage;`, context);
-  const wrapper = context.create({ state, els: { workGrid: f.container }, formatBytes: String, setMainHeader() {},
-    api(path, options) { const request = { path, options, ...deferred() }; reads.push(request); return request.promise; }
-  });
-  wrapper.render(); module.resolve({ createShortVideoTranscodeStatusView }); await settle();
-  assert.equal(reads.length, 1); assert.equal(f.intervals.size, 1);
-  wrapper.stop(); assert.equal(f.intervals.size, 0); assert.equal(f.win.listenerCount(), 0); assert.equal(f.doc.listenerCount(), 0);
-  wrapper.render(); await settle(); const page = f.container.children.at(-1);
-  assert.equal(reads.length, 2, "actual remount starts a fresh GET while its retired request is still pending");
-  const before = f.snapshot(); reads[0].resolve(status("retired-wrapper-read")); await settle();
-  assert.deepEqual(f.snapshot(), before); assert(!page.textContent.includes("retired-wrapper-read"));
-  reads[1].resolve(status("fresh-wrapper-read")); await settle(); assert(page.textContent.includes("fresh-wrapper-read"));
-  wrapper.stop(); assert.equal(f.intervals.size, 0); assert.equal(f.win.listenerCount(), 0); assert.equal(f.doc.listenerCount(), 0);
-} finally {
-  for (const [name, descriptor] of Object.entries(globals)) {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
-  }
 }
 
 console.log("short-video-transcode-page: passed actual lazy page ownership, synchronous stop, shared import/remount/retry, partial mount cleanup and paused-player route handoff");

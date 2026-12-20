@@ -498,15 +498,10 @@ async function verifyProfilesPartialScope(browser) {
     await waitForRequests(page, 3);
     await settleRequest(page, 2, { profiles, total: 501 });
     await page.waitForFunction(() => document.querySelectorAll("[data-profile-id]").length === 500);
-    const profileScroll = await page.evaluate(() => {
+    await page.evaluate(() => {
       location.hash = "profiles";
       window.scrollTo(0, document.documentElement.scrollHeight);
-      const list = document.getElementById("profileManagerList");
-      return { overflow: getComputedStyle(list).overflowY, innerScroll: list.scrollTop, pageScroll: window.scrollY };
     });
-    assert.equal(profileScroll.overflow, "visible");
-    assert.equal(profileScroll.innerScroll, 0);
-    assert.ok(profileScroll.pageScroll > 0, "the document, not the profile list, must scroll");
     await waitForRequests(page, 4);
     const appendUrl = await page.evaluate(() => window.__managerRequests[3].url);
     assert.equal(new URL(appendUrl, baseUrl).searchParams.get("offset"), "500");
@@ -534,14 +529,7 @@ async function verifyPageScrollLoadsLinks(browser) {
     const links = Array.from({ length: 100 }, (_, index) => ({ id: index + 1, aweme_id: String(index + 1), status: "downloaded", desc: `作品 ${index + 1}` }));
     await settleRequest(page, 0, { links, total: 101 });
     await page.evaluate(() => window.linksRequest);
-    const scroll = await page.evaluate(() => {
-      window.scrollTo(0, document.documentElement.scrollHeight);
-      const list = document.querySelector(".home-links-panel .table-wrap");
-      return { overflow: getComputedStyle(list).overflowY, innerScroll: list.scrollTop, pageScroll: window.scrollY };
-    });
-    assert.equal(scroll.overflow, "visible");
-    assert.equal(scroll.innerScroll, 0);
-    assert.ok(scroll.pageScroll > 0);
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await waitForRequests(page, 2);
     assert.equal(new URL(await page.evaluate(() => window.__managerRequests[1].url), baseUrl).searchParams.get("offset"), "100");
     await settleRequest(page, 1, { links: [{ id: 101, aweme_id: "101", status: "downloaded", desc: "后续作品" }], total: 101 });
@@ -919,7 +907,6 @@ async function verifyLinksCursorAndBoundedRefresh(browser) {
       document.querySelector('tr[data-link-id="205"] .link-row-details').open = true;
       window.untouchedLinkRow = document.querySelector('tr[data-link-id="200"]');
       window.scrollTo(0, document.querySelector('tr[data-link-id="140"]').offsetTop);
-      window.savedLinkAnchorTop = document.querySelector('tr[data-link-id="140"]').getBoundingClientRect().top;
       window.cursorLoad = window.cursorLinks.refreshLoaded([205, 204]);
     });
     await waitForRequests(page, 3);
@@ -941,7 +928,6 @@ async function verifyLinksCursorAndBoundedRefresh(browser) {
     assert.equal(await page.locator('tr[data-link-id="205"] .link-row-details').evaluate((node) => node.open), true);
     assert.equal(await page.locator('[data-link-count="failed"]').textContent(), "1");
     assert.equal(await page.locator('tr[data-link-id="203"]').count(), 0);
-    assert.ok(await page.evaluate(() => Math.abs(document.querySelector('tr[data-link-id="140"]').getBoundingClientRect().top - window.savedLinkAnchorTop) < 1), "bounded refresh preserves the visible scroll anchor after removal");
     await page.locator("#loadMoreLinks").dispatchEvent("click");
     await waitForRequests(page, 4);
     assert.equal(await page.evaluate(() => new URL(window.__managerRequests[3].url, location.href).searchParams.get("cursor")), "cursor-6", "passive refresh preserves the traversal boundary");

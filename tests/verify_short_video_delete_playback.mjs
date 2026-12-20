@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createShortVideoInteractionState } from "../public/modules/short-videos/interaction-state.js";
+import { fixture as navigationFixture } from "./verify_short_video_navigation.mjs";
 import { createShortVideoMediaCache } from "../public/modules/short-videos/media-cache.js";
 import { createShortVideoWatchWriteController } from "../public/modules/short-videos/watch-write-controller.js";
-import { runShortVideoRead } from "../public/modules/short-videos/read-request.js";
 
 // Run real page deletion, navigation, cache and watch code against controlled
 // receipts. This never calls a service, database, media file or real DELETE.
 const source = fs.readFileSync(new URL("../public/modules/short-videos/short-video-page.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-const navigationFixture = fs.readFileSync(new URL("./verify_short_video_navigation.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 function take(name) {
   const match = new RegExp(`^  (?:async )?function ${name}\\(`, "m").exec(source);
   assert(match, `missing actual function ${name}`);
@@ -17,13 +15,8 @@ function take(name) {
 }
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 async function flush() { for (let turn = 0; turn < 50; turn++) await Promise.resolve(); }
-const implementation = source.slice(source.indexOf("  function shortVideoNavigationScope("), source.indexOf("  function adjacentPlayer("))
-  + ["promoteAdjacentMedia", "hydratePromotedShortVideo", "loadAdjacentVideos", "syncCurrentNavigationDom", "renderBrowserNav", "showHome", "resetShortVideoViewerForHome"].map(take).join("\n");
-const fixtureContext = vm.createContext({ vm, createShortVideoInteractionState, implementation, deferred, URLSearchParams, AbortController, runShortVideoRead });
-vm.runInContext(navigationFixture.slice(navigationFixture.indexOf("function fixture()"), navigationFixture.indexOf("\n{\n  const f = fixture();")) + "\nglobalThis.make = fixture;", fixtureContext);
-
 function fixture() {
-  const f = fixtureContext.make(), deleted = new Set(), requests = [], deletions = [], authorCache = new Map();
+  const f = navigationFixture(), deleted = new Set(), requests = [], deletions = [], authorCache = new Map();
   const server = [...f.videos.values()];
   const detail = id => {
     const rows = server.filter(video => !deleted.has(video.id)), index = rows.findIndex(video => video.id === id);

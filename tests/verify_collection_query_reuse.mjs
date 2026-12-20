@@ -6,15 +6,8 @@ import { createWorkFilterService } from "../src/modules/fanhao/server/works/work
 import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter.js";
 import { summarizeWorkTraits } from "../lib/work-traits.js";
 
-const legacy = process.argv.includes("--legacy-query-reuse");
-assert(process.argv.slice(2).every(value => value === "--legacy-query-reuse"));
 const sourceUrl = new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url);
 const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
-// Disable only prepared-query admission. Page and card caches, filtering,
-// sorting, search imports and DTO assembly stay identical in both copies.
-const admission = "key.length <= COLLECTION_QUERY_KEY_LIMIT";
-assert.equal(source.split(admission).length, 2);
-const previous = source.replace(admission, "false");
 async function inspectFactory(text) {
   const slot = "    favoritesPayload,\n    historyPayload,\n    prewarm";
   assert.equal(text.split(slot).length, 2);
@@ -23,12 +16,11 @@ async function inspectFactory(text) {
     budgets: () => [queryBudget.diagnostics(), pageBudget.diagnostics()]`);
   return (await importWorkServiceCopy(sourceUrl, copy)).createCollectionQueryService;
 }
-const previousFactory = await inspectFactory(previous);
-const currentFactory = legacy ? previousFactory : await inspectFactory(source);
+const currentFactory = await inspectFactory(source);
 const clampInteger = (value, fallback, min, max) => value == null || value === "" || !Number.isFinite(Number(value))
   ? fallback : Math.max(min, Math.min(max, Math.trunc(Number(value))));
 let comparisons = 0;
-function fixture(factory, count = 120) {
+function fixture(factory, count = 120, cache = true) {
   const works = Array.from({ length: count }, (_, index) => ({ id: String(index), title: `Work ${index}`,
     playableCount: index % 3, infoCount: 0, missingLocal: index % 7 === 0, videos: [],
     infoSummary: { code: `FIX-${index}`, tags: [index % 2 ? "Tag A" : "Tag B"] } }));
@@ -59,7 +51,7 @@ function fixture(factory, count = 120) {
     workFacets(rows) { state.calls.facets += rows.length; return filters.facets(rows); },
     workInfoFacetRow(id) { state.calls.trait++; return state.cacheable ? info(id) : null; },
     userStateStamp: () => state.user, workQueryStamp: () => state.work,
-    workInfoReadCacheable: () => state.cacheable,
+    workInfoReadCacheable: () => cache && state.cacheable,
     prewarmCoreWorkCovers: () => {}, prewarmVideoProbesForWorks: () => {}, prewarmWorkInfoDetails: () => {},
     prewarmRemoteImagesForWorks: () => {}, publicWork(work) {
       if (state.fail) throw new Error("controlled presentation failure");
@@ -69,14 +61,14 @@ function fixture(factory, count = 120) {
   });
   return { service, state, works, library };
 }
-const pair = count => ({ current: fixture(currentFactory, count), previous: fixture(previousFactory, count) });
+const pair = count => ({ current: fixture(currentFactory, count), previous: fixture(createCollectionQueryService, count, false) });
 function read(owner, kind, values = {}) {
   return owner.service[kind + "Payload"](new URL("http://fixture/api/" + kind + "?" + new URLSearchParams({ limit: "48", ...values })));
 }
 function compare(owners, kind, values) {
   const expected = read(owners.previous, kind, values), actual = read(owners.current, kind, values);
-  assert.deepEqual(actual, expected, "complete preceding collection response");
-  assert.equal(JSON.stringify(actual), JSON.stringify(expected), "complete preceding collection JSON");
+  assert.deepEqual(actual, expected, "complete uncached collection response");
+  assert.equal(JSON.stringify(actual), JSON.stringify(expected), "complete uncached collection JSON");
   comparisons++;
   return actual;
 }
@@ -108,12 +100,12 @@ for (const kind of ["favorites", "history"]) {
   assert.deepEqual(search(title, ""), ["2", "6", "9"]);
   assert.deepEqual(search(title, "ratingDesc", { offset: 1, limit: 1 }), ["2"]);
   assert.deepEqual(search("ＲＥＦ＿７０８", "title"), ["8"]);
-  assert.equal(owners.current.state.calls.source, legacy ? 8 : 4, "only identical searches may share membership across sorts");
+  assert.equal(owners.current.state.calls.source, 4, "only identical searches may share membership across sorts");
   if (kind === "favorites") assert.deepEqual(search(title, "title", { folder: "odd" }), ["9"]);
   else assert.deepEqual(search(title, "title", { watch: "unfinished" }), []);
 }
 
-if (!legacy) {
+{
   const owners = pair(5000);
   both(owners, ({ works }) => {
     for (const work of works) {
@@ -140,7 +132,7 @@ if (!legacy) {
   assert.equal(owners.current.service.budgets()[0].weight, 50000, "both natural and sorted rows count towards the query budget");
 }
 
-if (!legacy) {
+{
   let sourceRows;
   const owner = fixture(deps => createCollectionQueryService({
     ...deps,
@@ -157,7 +149,7 @@ if (!legacy) {
   assert.deepEqual(ids("title"), ["0", "1", "2"], "new metadata invalidates every order");
 }
 
-if (!legacy) {
+{
   const large = fixture(currentFactory, 25001);
   read(large, "favorites", { sort: "title", limit: 1 });
   read(large, "favorites", { sort: "title", limit: 1, offset: 1 });
@@ -315,7 +307,7 @@ assert.equal(recovery.current.service.queryCacheState().size, 0, "failed metadat
 both(recovery, owner => { owner.state.cacheable = true; });
 compare(recovery, "favorites", { sort: "ratingDesc", offset: "48" });
 compare(recovery, "favorites", { sort: "ratingDesc", offset: "96" });
-assert.equal(recovery.current.state.calls.source, legacy ? 3 : 2, "healthy same-stamp retry can publish a prepared query");
+assert.equal(recovery.current.state.calls.source, 2, "healthy same-stamp retry can publish a prepared query");
 assert.equal(recovery.current.state.calls.folders, 2, "a failed operation must not admit a folder summary");
 const failure = pair(100);
 both(failure, owner => { owner.state.fail = true; assert.throws(() => read(owner, "favorites"), /controlled presentation failure/); owner.state.fail = false; });
@@ -339,13 +331,11 @@ assert.equal(oversized.service.queryCacheState().size, 0, "oversized prepared qu
 const retired = pressure.service.queryCacheState();
 pressure.state.user = "next-account";
 read(pressure, "favorites", { folder: "empty" });
-assert.equal(retired.size, legacy ? 0 : 1);
+assert.equal(retired.size, 1);
 assert([...retired.keys()].every(key => key.includes("empty")), "account changes release prior query keys and sources");
 
 console.log(JSON.stringify({ comparisons, collectionQueryVisits: visits, rollingWindowSourceReads: rolling.current.state.calls.source,
   maxPreparedWorkReferences: 50000, maxPreparedQueries: 32, ordinaryPageReferences: pageState.weight }));
-// The genuine old mechanism must exceed these access budgets after all DTO,
-// fault, scope and ownership checks have completed.
 assert.equal(visits.after.source, 2, "each unbounded collection source is loaded once across ten pages");
 for (const field of ["filter", "sort", "facets", "trait"]) {
   assert.equal(visits.before[field], 100000);

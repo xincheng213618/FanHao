@@ -9,8 +9,6 @@ import { createNovelStore } from "../src/modules/novels/server/store.js";
 import { routeNovelApi } from "../src/modules/novels/server/routes.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
-assert(process.argv.slice(2).every(value => value === "--disable-author-index"), "known arguments");
-const disabled = process.argv.includes("--disable-author-index");
 const ownerUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
 const frozen = execFileSync("git", ["show", "63c5fab243233e142cfd62c4eaf13812feb92405:src/modules/novels/server/store.js"],
   { cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8" }).replace(/\r\n/g, "\n");
@@ -33,7 +31,6 @@ const withoutIndexFactory = await factory(currentSource.replace(indexSlot, "void
 const filteredProfileSlot = "(!profileFiltered || hasBoundedAuthorProfile(database, authorWhere, author, profileIndexLimit))";
 assert.equal(currentSource.split(filteredProfileSlot).length, 2, "one filtered-profile admission check");
 const beforeFilteredProfileFactory = await factory(currentSource.replace(filteredProfileSlot, "!profileFiltered"));
-const testedFactory = disabled ? withoutIndexFactory : createNovelStore;
 const temporary = createVerifiedTempDir("fanhao-novel-author-index-");
 const nativePrepare = DatabaseSync.prototype.prepare;
 const pairs = [];
@@ -90,7 +87,7 @@ DatabaseSync.prototype.prepare = function(sql, ...rest) {
   } });
 };
 const url = params => new URL("http://fixture.invalid/api/novels?" + new URLSearchParams(params));
-function pair(label, ownerFactory = testedFactory) {
+function pair(label, ownerFactory = createNovelStore) {
   const dbPath = path.join(temporary.tempDir, `${sequence++}-${label}.sqlite`);
   const current = ownerFactory({ dbPath }); current.summary();
   const result = { current, previous: beforeFactory({ dbPath }), dbPath, writer: new DatabaseSync(dbPath) };

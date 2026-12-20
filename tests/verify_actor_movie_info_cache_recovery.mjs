@@ -7,8 +7,6 @@ import { createFanhaoDependencies } from "../src/modules/fanhao/server/compositi
 // Actual private SQLite metadata and the production provider/composition/query
 // path. Discarding only the optional result reader restores the old opaque
 // array boundary while leaving row selection, fallback DTOs and budgets intact.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-poison"));
-const legacy = process.argv.includes("--legacy-poison");
 const databases = [], warn = console.warn;
 let comparisons = 0, fallbackComparisons = 0;
 console.warn = () => {};
@@ -198,7 +196,7 @@ function seed(count) {
   }
   return db;
 }
-function fixture({ count = 2, connectResult = !legacy } = {}) {
+function fixture({ count = 2, connectResult = true } = {}) {
   const works = Array.from({ length: count }, (_, index) => ({ id: "local" + (index + 1), personId: "1", personName: "Person 1",
     title: `ABC-${String(index + 1).padStart(3, "0")}`, directoryName: `ABC-${String(index + 1).padStart(3, "0")}`,
     infoSummary: null, modifiedAt: "2026-01-01", videos: [], images: [], infos: [], videoCount: 1, playableCount: 1,

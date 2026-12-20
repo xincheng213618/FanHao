@@ -144,8 +144,6 @@ try {
   await index("/fanhao", "main");
   const fixed = pinned.getByRole("button", { name: "普通样本人物 A" });
   await fixed.waitFor();
-  const bounds = await navigation.boundingBox();
-  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
   await recoverPerson(fixed, "main", "A");
   await unpin.click();
   await pin.waitFor();

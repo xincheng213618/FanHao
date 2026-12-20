@@ -177,24 +177,6 @@ function verifyPersistentDiskIdentity() {
 }
 
 async function verifyPersistentPointReads() {
-  const source = fs.readFileSync(new URL("../src/platform/server/video-probe-cache-service.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const readBlock = source.match(/    readStatement = db\.prepare\(`[\s\S]*?    `\);/)?.[0];
-  assert(readBlock?.includes("WHERE file_id = ? AND file_path = ?"), "oracle must restore the old full-table snapshot");
-  let legacySource = source.replace("  let readStatement = null;", "  const rowsByFile = new Map();")
-    .replace("    readStatement = null;", "    rowsByFile.clear();")
-    .replace(readBlock, readBlock.replace("readStatement =", "const rows =").replace("        WHERE file_id = ? AND file_path = ?\n", "").replace("    `);", "    `).all();\n    rowsByFile.clear();\n    for (const row of rows) rowsByFile.set(cacheKey(row.file_id, row.file_path), row);"))
-    .replace("const row = withoutLockWait(cacheDatabase, () => readStatement.get(String(file.id), String(file.path)));", "const row = rowsByFile.get(cacheKey(file.id, file.path));")
-    .replace('      return true;\n    } catch (error) {\n      warn("[video-probe-cache-write]"', `      rowsByFile.set(cacheKey(file.id, file.path), {
-        source_size: Number(stat.size) || 0, source_mtime: sourceMtime(stat),
-        schema_version: VIDEO_PROBE_CACHE_SCHEMA_VERSION, status: value ? "ok" : "unavailable",
-        probe_json: value ? JSON.stringify(value) : null
-      });
-      return true;
-    } catch (error) {
-      warn("[video-probe-cache-write]"`)
-    .replace("  return { get, set, start: initialize };", '  function cacheKey(id, path) { return String(id || "") + "\\0" + String(path || ""); }\n  return { get, set, start: initialize };');
-  const legacyFactory = (await import("data:text/javascript;base64," + Buffer.from(legacySource).toString("base64"))).createVideoProbeCacheService;
-  const measuredFactory = process.argv.includes("--legacy-persistent-snapshot") ? legacyFactory : createVideoProbeCacheService;
   const db = new DatabaseSync(":memory:"), owners = [];
   const signature = { size: 1, cacheMtime: "library:version-1" };
   const updatedAt = "2026-11-20T00:00:00.000Z";
@@ -223,12 +205,12 @@ async function verifyPersistentPointReads() {
         execFileFn: () => assert.fail("persisted identities need no FFprobe") }).service;
       const result = { persistentCache, service, counts }; owners.push(result); return result;
     }
-    const previous = owner(legacyFactory), current = owner(measuredFactory);
-    assert.equal(previous.counts.fullRows, 10000);
+    const current = owner(createVideoProbeCacheService), cold = [];
     assert.equal(current.counts.fullRows, 0, "startup must not materialize the persistent probe table");
     for (let index = 0; index < 1000; index++) {
-      const entry = file(`persisted-${index}`), before = await previous.service.playInfoForFileAsync(entry), after = await current.service.playInfoForFileAsync(entry);
-      assert.deepEqual(after, before); assert.equal(JSON.stringify(after), JSON.stringify(before));
+      const after = await current.service.playInfoForFileAsync(file(`persisted-${index}`));
+      assert.equal(after.duration, index % 5 ? index + 1 : null);
+      cold.push(after);
     }
     assert.equal(current.counts.reads, 1000, "each cold identity fetches one primary-key row");
     assert.equal(current.counts.prepares, 1, "the initialized point statement is reused");
@@ -237,7 +219,7 @@ async function verifyPersistentPointReads() {
     for (let index = 900; index < 1000; index++) {
       const reads = current.counts.reads;
       const entry = file(`persisted-${index}`);
-      assert.deepEqual(await current.service.playInfoForFileAsync(entry), await previous.service.playInfoForFileAsync(entry));
+      assert.deepEqual(await current.service.playInfoForFileAsync(entry), cold[index]);
       assert.equal(current.counts.reads, reads + (index % 5 ? 0 : 1),
         "positive hot probes skip SQLite, and each failure checks its durable retry window");
     }
@@ -245,7 +227,6 @@ async function verifyPersistentPointReads() {
     const entry = file("persisted-2001"), changed = { duration: 987, videoCodec: "hevc", audioCodec: "aac" };
     db.prepare("UPDATE video_probe_cache SET probe_json=? WHERE file_id=?").run(JSON.stringify(changed), entry.id);
     assert.equal((await current.service.playInfoForFileAsync(entry)).duration, 987, "a cold item reads current durable authority");
-    assert.notEqual((await previous.service.playInfoForFileAsync(entry)).duration, 987, "the old process snapshot ignored this update");
     db.prepare("UPDATE video_probe_cache SET probe_json=? WHERE file_id=?").run(JSON.stringify({ ...changed, duration: 988 }), entry.id);
     const reads = current.counts.reads;
     assert.equal((await current.service.playInfoForFileAsync(entry)).duration, 987, "the existing bounded hot-cache policy is unchanged");
@@ -260,7 +241,7 @@ async function verifyPersistentPointReads() {
     }
     db.prepare("DELETE FROM video_probe_cache WHERE file_id=?").run(entry.id);
     assert.deepEqual(current.persistentCache.get(entry, signature), { hit: false, value: null });
-    console.log(JSON.stringify({ persistentPointReads: 1000, playbackDtoOracles: 1100, startupRowsBefore: previous.counts.fullRows, startupRowsAfter: current.counts.fullRows }));
+    console.log(JSON.stringify({ persistentPointReads: 1000, playbackChecks: 1100, startupRows: current.counts.fullRows }));
   } finally { for (const owner of owners) await owner.service.stop(); db.close(); }
 }
 

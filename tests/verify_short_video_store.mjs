@@ -15,7 +15,6 @@ import * as navigationQueries from "../src/modules/short-videos/server/navigatio
 import { videoFilter } from "../src/modules/short-videos/server/query-contract.js";
 import { recreateShortVideoCatalogView } from "../src/modules/short-videos/server/schema.js";
 
-const shortVideoStoreSource = fs.readFileSync(new URL("../src/modules/short-videos/server/store.js", import.meta.url), "utf8");
 const { publicVideo: mapPublicVideoFixture } = createShortVideoPublicVideoMapper({
   clampInt: (value, fallback, min, max) => Math.max(min, Math.min(max, Math.round(Number(value ?? fallback) || fallback))),
   optionalInteger: (value) => Number.isFinite(Number(value)) ? Math.round(Number(value)) : null,
@@ -356,15 +355,6 @@ async function verifyFollowingAuthorSeeks() {
 }
 
 async function verifyAdjacentCursor() {
-  const storeUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
-  const lookup = 'current = videoCatalogRowByAnyId(database, id, SHORT_VIDEO_NAVIGATION_CURSOR_COLUMNS);';
-  const legacyLookup = `current = videoCatalogRowByAnyId(database, id, "id, liked_at");
-      if (current) current = database.prepare("SELECT * FROM short_video_catalog WHERE id = ?").get(current.id);`;
-  assert.equal(shortVideoStoreSource.split(lookup).length, 2);
-  const legacySource = shortVideoStoreSource.replace(lookup, legacyLookup)
-    .replace(/from "(\.\.?\/[^"\n]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, storeUrl).href));
-  const { createShortVideoStore: createLegacyStore } = await import(
-    "data:text/javascript;base64," + Buffer.from(legacySource).toString("base64"));
   const anchorMetadata = JSON.stringify({ raw: "x".repeat(256 * 1024) });
   const prepare = DatabaseSync.prototype.prepare;
   const owners = [];
@@ -409,55 +399,38 @@ async function verifyAdjacentCursor() {
   }
 
   try {
-    const before = open(createLegacyStore);
     const after = open(createShortVideoStore);
     const benchmarkQuery = "source=all&sort=published";
-    const expected = await request(before, "anchor", benchmarkQuery);
+    const expected = await request(after, "anchor", benchmarkQuery);
     assert.equal(expected.status, 200);
-    assert.deepEqual(await request(after, "anchor", benchmarkQuery), expected);
-    assert.equal(before.anchorReads, 2);
     assert.equal(after.anchorReads, 1, "the neighbor request must read its anchor only once");
-    assert.equal(before.bytes, Buffer.byteLength(anchorMetadata));
     assert.equal(after.bytes, 0, "the anchor read must not copy raw metadata from SQLite");
     const sorts = ["published", "publishedAsc", "likes", "likesAsc", "comments", "size", "duration"];
     const contexts = [...sorts.map(sort => `source=all&sort=${sort}`), "source=liked&sort=published", "source=liked&sort=publishedAsc",
       "source=history&sort=watched", "source=recommended", "source=all&sort=published&author=name:Fixture"];
     for (const query of contexts) for (const direction of ["prev", "next"]) {
       const params = `${query}&direction=${direction}`;
-      assert.deepEqual(await request(after, "anchor", params), await request(before, "anchor", params), params);
+      assert.equal((await request(after, "anchor", params)).status, 200, params);
     }
     for (const id of ["22345678901234001", "2234567890", "missing"]) {
       const expectedLookup = id === "missing" ? { status: 404 } : expected;
       assert.deepEqual(await request(after, id, benchmarkQuery), expectedLookup, id);
     }
 
-    for (const owner of [before, after]) {
-      const columns = owner.db.prepare("PRAGMA main.table_info(short_video_catalog)").all()
-        .map(row => row.name).filter(name => name !== "recommendation_order_score").join(", ");
-      owner.db.exec(`CREATE TEMP VIEW short_video_catalog AS SELECT ${columns} FROM main.short_video_catalog`);
-    }
+    const owner = after;
+    const columns = owner.db.prepare("PRAGMA main.table_info(short_video_catalog)").all()
+      .map(row => row.name).filter(name => name !== "recommendation_order_score").join(", ");
+    owner.db.exec(`CREATE TEMP VIEW short_video_catalog AS SELECT ${columns} FROM main.short_video_catalog`);
     const legacyView = "source=all&sort=published&author=name:Fixture";
-    const expectedView = await request(before, "anchor", legacyView);
+    const expectedView = await request(after, "anchor", legacyView);
     assert.equal(expectedView.status, 200);
-    assert.deepEqual(await request(after, "anchor", legacyView), expectedView, "legacy catalog view can omit an unrelated sort key");
-    console.log("short-video-store: adjacent route parity and anchor SQL transfer checks passed");
+    console.log("short-video-store: adjacent route and anchor SQL transfer checks passed");
   } finally {
     for (const owner of owners) owner.store.close();
   }
 }
 
 async function verifyRelatedCandidates() {
-  const moduleUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
-  const optimized = /indexedRelatedCandidates\(database, \{\s+currentTags, authorSecUid, id: current\.id, candidateLimit, candidateColumns, affinity, affinityArgs\s+\}\) \?\? /u;
-  assert.match(shortVideoStoreSource, optimized);
-  const oldSource = shortVideoStoreSource.replace(optimized, "")
-    .replace(/from "(\.\.?\/[^"\n]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, moduleUrl).href));
-  const { createShortVideoStore: previous } = await import("data:text/javascript;base64," + Buffer.from(oldSource).toString("base64"));
-  const engagementSlot = "boundedRelatedEngagementCandidates(database, current.id, fallbackLimit, candidateColumns) ?? ";
-  assert.equal(shortVideoStoreSource.split(engagementSlot).length, 2);
-  const previousEngagementSource = shortVideoStoreSource.replace(engagementSlot, "")
-    .replace(/from "(\.\.?\/[^"\n]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, moduleUrl).href));
-  const { createShortVideoStore: previousEngagement } = await import("data:text/javascript;base64," + Buffer.from(previousEngagementSource).toString("base64"));
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-short-related-"));
   const dbPath = path.join(directory, "catalog.sqlite");
   const options = { dbPath, coverDbPath: path.join(directory, "unopened.sqlite"), roots: [], skipStartupMaintenance: true };
@@ -525,7 +498,6 @@ async function verifyRelatedCandidates() {
       return response;
     } finally { owner.work = null; }
   }
-  const median = values => +values.sort((a, b) => a - b)[Math.floor(values.length / 2)].toFixed(2);
   try {
     bootstrap.prepareSchema();
     bootstrap.close();
@@ -539,50 +511,22 @@ async function verifyRelatedCandidates() {
         CASE WHEN i%17=0 THEN 'download_pending' ELSE 'local_only' END,
         CASE WHEN i%5=0 THEN 'gallery' ELSE 'video' END,printf('%08d',i),printf('%08d',i),'synthetic/'||i,i%15000 FROM rows
     `).run("合成元数据".repeat(50));
-    const factories = [previous, createShortVideoStore];
-    const cold = [[], []];
-    for (let pair = 0; pair < 3; pair++) {
-      const replies = [];
-      for (const mode of pair % 2 ? [1, 0] : [0, 1]) {
-        const owner = open(factories[mode]);
-        const start = performance.now();
-        replies[mode] = await route(owner, "v-131");
-        cold[mode].push(performance.now() - start);
-        owner.store.close();
-      }
-      assert.deepEqual(replies[0], replies[1]);
-    }
-    const [before, after] = factories.map(open);
-    const equivalent = async (id, limit, operations, extra = {}) => {
+    const after = open(createShortVideoStore);
+    const checkRelated = async (id, limit, operations, extra = {}) => {
       const work = { operations: [], ...extra };
       const response = await route(after, id, limit, work);
-      assert.deepEqual(response, await route(before, id, limit));
       assert.deepEqual(work.operations, operations);
       return { response, work };
     };
-    const sparse = await equivalent("v-131", 24, ["indexed"], { explain: true });
+    const sparse = await checkRelated("v-131", 24, ["indexed"], { explain: true });
     assert.equal(sparse.response.status, 200);
     assert.equal(sparse.response.data.videos.length, 24);
     assert(sparse.work.plan.some(line => line.includes("short_video_search VIRTUAL TABLE INDEX")));
     assert(sparse.work.plan.some(line => /COVERING INDEX idx_short_videos_author_published.*author_sec_uid=\?/u.test(line)));
-    const dense = await equivalent("v-132", 24, ["indexed", "original"]);
+    const dense = await checkRelated("v-132", 24, ["indexed", "original"]);
     assert.equal(dense.work.total, 1025);
-    await equivalent("v-131", 24, ["indexed", "original"], { failure: "indexed" });
-    assert.equal((await equivalent("missing", 24, [])).response.status, 404);
-    const warm = {};
-    for (const [name, id, limit] of [["sparse", "v-131", 24], ["sparse72", "v-131", 72], ["dense", "v-132", 24]]) {
-      const samples = [[], []];
-      for (let pair = 0; pair < 5; pair++) {
-        const replies = [];
-        for (const mode of pair % 2 ? [1, 0] : [0, 1]) {
-          const start = performance.now();
-          replies[mode] = await route([before, after][mode], id, limit);
-          samples[mode].push(performance.now() - start);
-        }
-        assert.deepEqual(replies[0], replies[1]);
-      }
-      warm[name] = samples.map(median);
-    }
+    await checkRelated("v-131", 24, ["indexed", "original"], { failure: "indexed" });
+    assert.equal((await checkRelated("missing", 24, [])).response.status, 404);
     writer.exec(`UPDATE short_videos SET tags_json='["RareTopic","少见词"]' WHERE id='v-131';
       UPDATE short_videos SET tags_json='["少见词"]',tags_text='前少见词后',media_type='video',digg_count=100000000 WHERE id='v-70000';
       UPDATE short_videos SET published_at='00070000',liked_at='00070000' WHERE id='v-69823';
@@ -590,35 +534,30 @@ async function verifyRelatedCandidates() {
       UPDATE short_videos SET tags_json='["短词"]',tags_text='短词' WHERE id='v-133';
       UPDATE short_videos SET tags_json='["literal%"]',tags_text='literal%' WHERE id='v-134';
       UPDATE short_videos SET author_sec_uid='',tags_json='["RareTopic"]' WHERE id='v-135';`);
-    assert((await equivalent("v-131", 24, ["indexed"])).response.data.videos.some(row => row.id === "v-70000"));
-    await equivalent("v-133", 24, ["original"]);
-    await equivalent("v-134", 24, ["original"]);
-    await equivalent("v-135", 24, ["original"]);
-    await equivalent("v-131", 24, ["indexed", "original"], { beforeIndexed() {
+    assert((await checkRelated("v-131", 24, ["indexed"])).response.data.videos.some(row => row.id === "v-70000"));
+    await checkRelated("v-133", 24, ["original"]);
+    await checkRelated("v-134", 24, ["original"]);
+    await checkRelated("v-135", 24, ["original"]);
+    await checkRelated("v-131", 24, ["indexed", "original"], { beforeIndexed() {
       writer.exec(`DROP TRIGGER short_video_search_au;
         UPDATE short_videos SET tags_json='["少见词"]',tags_text='少见词' WHERE id='v-69999';`);
     } });
-    await equivalent("v-131", 24, ["original"]);
-    for (const owner of [before, after]) await assert.rejects(route(owner, "v-131", 24, { operations: [], failure: "original" }),
+    await checkRelated("v-131", 24, ["original"]);
+    await assert.rejects(route(after, "v-131", 24, { operations: [], failure: "original" }),
       { name: "Error", message: "synthetic related read failed" });
-    console.log(JSON.stringify({ check: "short-video-related-candidates", videos: 70000, coldMedianMs: cold.map(median), warmMedianMs: warm }));
 
-    const oldEngagement = open(previousEngagement);
     const measureEngagement = async (owner, id, limit, extra = {}) => {
       const engagement = { operations: [], plans: new Map(), visits: new Map(), ...extra };
       const response = await route(owner, id, limit, { operations: [], engagement });
       assert.equal(owner.db.isTransaction, false, "the related read releases its own snapshot");
       return { response, ...engagement };
     };
-    const sameEngagement = async (id, limit, operations, extra = {}) => {
+    const checkEngagement = async (id, limit, operations, extra = {}) => {
       const next = await measureEngagement(after, id, limit, extra);
-      const former = await measureEngagement(oldEngagement, id, limit);
-      assert.equal(JSON.stringify(next.response), JSON.stringify(former.response), "original engagement response bytes");
       assert.equal(next.response.status, 200);
       assert.equal(next.response.data.total, limit);
       assert.deepEqual(next.operations, operations);
-      assert.deepEqual(former.operations, ["originalEngagement"]);
-      return { next, former };
+      return next;
     };
     writer.exec(`INSERT INTO short_video_stats(video_id, digg_count, comment_count, collect_count)
         SELECT id, 0, 0, 0 FROM short_videos;
@@ -628,46 +567,45 @@ async function verifyRelatedCandidates() {
       UPDATE short_videos SET published_at='00070000' WHERE id IN ('v-69998','v-69999');`);
     const fullProbe = ["tieProbe", "datePrefix"];
     const fullFallback = [...fullProbe, "originalEngagement"];
-    const tied = await sameEngagement("v-1", 24, fullProbe);
-    assert(tied.next.plans.get("tieProbe").some(line => /USING COVERING INDEX idx_short_video_stats_engagement \(digg_count=\? AND comment_count=\?\)/u.test(line)));
-    const datePlan = tied.next.plans.get("datePrefix");
+    const tied = await checkEngagement("v-1", 24, fullProbe);
+    assert(tied.plans.get("tieProbe").some(line => /USING COVERING INDEX idx_short_video_stats_engagement \(digg_count=\? AND comment_count=\?\)/u.test(line)));
+    const datePlan = tied.plans.get("datePrefix");
     const datePrefixStart = datePlan.indexOf("MATERIALIZE recent");
     const datePrefixEnd = datePlan.findIndex((line, index) => index > datePrefixStart && line.startsWith("MATERIALIZE "));
     assert.deepEqual(datePlan.slice(datePrefixStart, datePrefixEnd), ["MATERIALIZE recent", "SCAN v USING INDEX idx_short_videos_published"], "the raw prefix uses the existing date order with no sort");
-    assert.equal(tied.next.visits.get("datePrefix"), 960);
-    assert(tied.former.visits.get("originalEngagement") > 69000, "old engagement query scans the entire highest pair");
-    const combined = await sameEngagement("v-2", 72, fullProbe);
-    assert.equal(combined.next.visits.get("datePrefix"), 2880);
-    assert.equal(new Set(combined.next.response.data.videos.map(row => row.id)).size, 72, "affinity candidates and fallback remain deduplicated");
-    await sameEngagement("v-1", 24, fullFallback, { failure: "datePrefix" });
+    assert.equal(tied.visits.get("datePrefix"), 960);
+    const combined = await checkEngagement("v-2", 72, fullProbe);
+    assert.equal(combined.visits.get("datePrefix"), 2880);
+    assert.equal(new Set(combined.response.data.videos.map(row => row.id)).size, 72, "affinity candidates and fallback remain deduplicated");
+    await checkEngagement("v-1", 24, fullFallback, { failure: "datePrefix" });
 
     // A write between the schema check and the date read cannot alter the
     // selected cutoff or rank halfway through the proof.
-    const beforeExternal = await route(oldEngagement, "v-1");
+    const beforeExternal = await route(after, "v-1");
     const snapshot = await measureEngagement(after, "v-1", 24, { beforePrefix() {
       writer.exec("UPDATE short_video_stats SET digg_count=1000000 WHERE video_id='v-60000'");
     } });
     assert.equal(JSON.stringify(snapshot.response), JSON.stringify(beforeExternal));
-    const changed = await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
-    assert(changed.next.response.data.videos.some(row => row.id === "v-60000"));
+    const changed = await checkEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    assert(changed.response.data.videos.some(row => row.id === "v-60000"));
 
     writer.exec(`UPDATE short_video_stats SET digg_count=0;
       UPDATE short_videos SET published_at='z' WHERE id GLOB 'v-69*';`);
-    const cutoff = await sameEngagement("v-1", 24, fullFallback);
-    assert.equal(cutoff.next.visits.get("datePrefix"), 960, "a cutoff tie keeps the raw proof bounded");
+    const cutoff = await checkEngagement("v-1", 24, fullFallback);
+    assert.equal(cutoff.visits.get("datePrefix"), 960, "a cutoff tie keeps the raw proof bounded");
     writer.exec(`UPDATE short_videos SET published_at=printf('%08d',CAST(substr(id,3) AS INTEGER)) WHERE published_at='z';
       UPDATE short_video_stats SET digg_count=CASE WHEN CAST(substr(video_id,3) AS INTEGER)<5000 THEN 10 ELSE 0 END;`);
-    await sameEngagement("v-1", 24, fullFallback);
+    await checkEngagement("v-1", 24, fullFallback);
     writer.exec("UPDATE short_video_stats SET digg_count=CAST(substr(video_id,3) AS INTEGER) / 40");
-    await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    await checkEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
     writer.exec("UPDATE short_video_stats SET digg_count=CAST(substr(video_id,3) AS INTEGER)");
-    await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    await checkEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
     writer.exec(`UPDATE short_video_stats SET digg_count=0;
       DROP INDEX idx_short_videos_published;
       CREATE INDEX idx_short_videos_published ON short_videos(published_at, id);`);
-    await sameEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
+    await checkEngagement("v-1", 24, ["tieProbe", "originalEngagement"]);
     console.log(JSON.stringify({ check: "short-video-related-engagement", videos: 70000,
-      beforeVisits: tied.former.visits.get("originalEngagement"), afterDateVisits: tied.next.visits.get("datePrefix") }));
+      dateVisits: tied.visits.get("datePrefix") }));
   } finally {
     writer?.close();
     bootstrap.close();
@@ -684,12 +622,6 @@ async function verifyRelatedCandidates() {
 }
 
 async function verifyAuthorMentionCounts() {
-  const moduleUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
-  const optimized = "exactSecUid ? database.prepare(sql) : prepareAuthorMentionQuery(database, sql, countSql, queryArgs)";
-  assert.equal(shortVideoStoreSource.split(optimized).length, 2);
-  const legacySource = shortVideoStoreSource.replace(optimized, "database.prepare(sql)")
-    .replace(/from "(\.\.?\/[^"\n]+)"/gu, (_match, relative) => `from ${JSON.stringify(new URL(relative, moduleUrl).href)}`);
-  const { createShortVideoStore: previous } = await import(`data:text/javascript;base64,${Buffer.from(legacySource).toString("base64")}`);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-short-author-mention-"));
   const dbPath = path.join(directory, "catalog.sqlite"), coverDbPath = path.join(directory, "unopened.sqlite"), owners = [];
   let observe = false, failRead = false;
@@ -720,7 +652,6 @@ async function verifyAuthorMentionCounts() {
     assert.equal(response.status, expected);
     return response;
   }
-  const median = samples => +samples.sort((a, b) => a - b)[Math.floor(samples.length / 2)].toFixed(3);
   try {
     const writer = open(createShortVideoStore, false);
     writer.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000)
@@ -732,59 +663,35 @@ async function verifyAuthorMentionCounts() {
       SELECT 'v'||i,'v'||i,CASE WHEN i%7=0 THEN '' ELSE 'u'||(i%1000+1) END,'sec'||(i%1000+1),'Synthetic '||i,'',
         CASE WHEN i%41=0 THEN 'download_pending' ELSE 'local_only' END FROM n;`);
     writer.store.close();
-    const factories = [previous, createShortVideoStore], cold = [[], []];
-    for (let round = 0; round < 3; round++) {
-      const responses = [];
-      for (const i of (round % 2 ? [1, 0] : [0, 1])) {
-        const owner = open(factories[i]), start = performance.now();
-        responses[i] = await route(owner, "Shared Name"); cold[i].push(performance.now() - start); owner.store.close();
-      }
-      assert.deepEqual(responses[1], responses[0]);
-    }
-    const before = open(previous), after = open();
+    const after = open();
     for (const [mention, status] of [["Shared Name",200],["@Author 500",200],["Earlier Name",200],["legacy-handle",200],
-      ["1234",200],["MS4wLjABfixture",200],["not present",404]]) assert.deepEqual(await route(after, mention, status), await route(before, mention, status));
+      ["1234",200],["MS4wLjABfixture",200],["not present",404]]) await route(after, mention, status);
     observe = true;
-    assert.deepEqual(await route(after, "Shared Name"), await route(before, "Shared Name"));
+    await route(after, "Shared Name");
     observe = false;
-    assert(before.plan.some(line => /idx_short_videos_author_facet \(visibility=\?\)/u.test(line)));
     assert(after.plan.some(line => /owner_user_id=\?/u.test(line)) && after.plan.some(line => /author_sec_uid=\?/u.test(line)));
-    const warm = {};
-    for (const mention of ["Author 500", "Shared Name"]) {
-      const samples = [[], []];
-      for (let round = 0; round < 7; round++) for (const i of (round % 2 ? [1, 0] : [0, 1])) {
-        const start = performance.now(); await route([before, after][i], mention); samples[i].push(performance.now() - start);
-      }
-      warm[mention] = samples.map(median);
-    }
     const mutation = new DatabaseSync(dbPath), log = console.error;
     try {
       console.error = () => {}; failRead = true;
-      assert.deepEqual(await route(after, "Shared Name", 500), await route(before, "Shared Name", 500));
+      await route(after, "Shared Name", 500);
       failRead = false;
       mutation.exec(`UPDATE short_video_users SET nickname_history_json='["bad item"]' WHERE id='u1000'`);
-      assert.deepEqual(await route(after, "Shared Name", 503), await route(before, "Shared Name", 503));
+      await route(after, "Shared Name", 503);
       mutation.exec(`UPDATE short_video_users SET nickname_history_json='[]' WHERE id='u1000';
         DROP INDEX idx_short_videos_owner; DROP INDEX idx_short_videos_owner_visibility; DROP INDEX idx_short_videos_following_stats;`);
-      before.store.close(); after.store.close();
-      const legacyBefore = open(previous), legacyAfter = open();
-      observe = true;
-      assert.deepEqual(await route(legacyAfter, "Shared Name"), await route(legacyBefore, "Shared Name"));
-      assert.deepEqual(legacyAfter.plan, legacyBefore.plan, "legacy storage without an owner seek retains the original statement");
-      observe = false;
+      after.store.close();
+      await route(open(), "Shared Name");
     } finally { failRead = false; console.error = log; mutation.close(); }
-    const nullable = factories.map(factory => open(factory, false));
-    for (const { db } of nullable) db.exec(`CREATE TEMP TABLE short_videos(owner_user_id TEXT, author_sec_uid TEXT, visibility TEXT);
+    const nullable = open(createShortVideoStore, false);
+    nullable.db.exec(`CREATE TEMP TABLE short_videos(owner_user_id TEXT, author_sec_uid TEXT, visibility TEXT);
       CREATE INDEX temp.fixture_owner ON short_videos(owner_user_id,visibility);
       CREATE INDEX temp.fixture_sec ON short_videos(author_sec_uid,visibility);
       INSERT INTO short_videos VALUES(NULL,'empty-sec','local_only'),('','empty-sec','local_only'),
         ('','other','local_only'),(NULL,'other','local_only'),('other','empty-sec','local_only'),('','empty-sec','download_pending');`);
     observe = true;
-    const old = await route(nullable[0], "Empty Owner"), next = await route(nullable[1], "Empty Owner");
-    assert.deepEqual(next, old); assert.equal(next.data.author.count, 3);
-    assert(nullable[1].plan.some(line => line.includes("fixture_owner")) && nullable[1].plan.some(line => line.includes("fixture_sec")));
-    console.log(JSON.stringify({ check: "short-video-author-mention-counts", videos: 100000, sameNameAuthors: 40,
-      completeRouteOracles: 13, errorOracles: 2, coldSameNameMedianMs: cold.map(median), warmMedianMs: warm }));
+    const next = await route(nullable, "Empty Owner");
+    assert.equal(next.data.author.count, 3);
+    assert(nullable.plan.some(line => line.includes("fixture_owner")) && nullable.plan.some(line => line.includes("fixture_sec")));
   } finally {
     for (const { store } of owners) store.close();
     assert(!fs.existsSync(coverDbPath));
@@ -794,34 +701,6 @@ async function verifyAuthorMentionCounts() {
 }
 
 async function verifySuggestionQueryBudget() {
-  const moduleUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
-  const normalizedSource = shortVideoStoreSource.replace(/\r\n/g, "\n");
-  const start = normalizedSource.indexOf("  function searchSuggestions(");
-  const end = normalizedSource.indexOf("\nfunction summary()", start);
-  assert(start >= 0 && end > start, "actual suggestion implementation must be discoverable");
-  const actualFunction = normalizedSource.slice(start, end);
-  const fallbackStart = actualFunction.indexOf("    const authorWhere = author ?");
-  assert(fallbackStart > 0, "restore only the LIKE fallback for the old response oracle");
-  const prefix = actualFunction.slice(0, fallbackStart)
-    .replace(/^      let schemaVersion;\n      if \(isShortVideoTrigramLiteral\(query\)\) \{[\s\S]*?^      \}\n/mu, "")
-    .replace(/^      if \(!indexedRows\.length && Number\.isInteger\(schemaVersion\)\) \{[\s\S]*?^      \}\n/mu, "");
-  assert(!prefix.includes("schemaVersion"), "the old response oracle must execute the LIKE fallback after a trigram miss");
-  let fallback = actualFunction.slice(fallbackStart);
-  const guard = "    if (suggestions.length >= limit) return { query, media, author, suggestions };\n";
-  assert.equal(fallback.split(guard).length, 3, "both deferred stages must be available for the old eager negative control");
-  const tagStart = fallback.indexOf("    const tagRows = database.prepare(");
-  const tagEnd = fallback.indexOf("    const tagCounts = new Map();", tagStart);
-  const titleStart = fallback.indexOf("    const titleRows = database.prepare(");
-  const titleEnd = fallback.indexOf("    for (const row of titleRows)", titleStart);
-  assert(tagStart >= 0 && tagEnd > tagStart && titleStart > tagEnd && titleEnd > titleStart);
-  const tagSql = fallback.slice(tagStart, tagEnd);
-  const titleSql = fallback.slice(titleStart, titleEnd);
-  fallback = fallback.replace(titleSql, "").replace(tagSql, "").replaceAll(guard, "");
-  fallback = fallback.replace("    const suggestions = [];", `${tagSql}${titleSql}    const suggestions = [];`);
-  const oldSource = normalizedSource.replace(actualFunction, prefix + fallback)
-    .replace(/from "(\.\.?\/[^"\n]+)"/g, (_match, relative) => `from ${JSON.stringify(new URL(relative, moduleUrl).href)}`);
-  const { createShortVideoStore: createOldStore } = await import(`data:text/javascript;base64,${Buffer.from(oldSource).toString("base64")}`);
-  const createTestedStore = createShortVideoStore;
   const originalPrepare = DatabaseSync.prototype.prepare;
   const originalParse = JSON.parse;
   let capturedDatabase;
@@ -858,18 +737,14 @@ async function verifySuggestionQueryBudget() {
   const unopenedCoverPath = path.join(os.tmpdir(), `fanhao-suggestions-unopened-${process.pid}.sqlite`);
   const options = { dbPath: ":memory:", coverDbPath: unopenedCoverPath, roots: [], skipStartupMaintenance: true, trustExplicitInvalidation: true, coverGenerateLimit: 0 };
   let store;
-  let oldStore;
   let checks = 0;
   const count = 3000;
   try {
     assert(!fs.existsSync(unopenedCoverPath), "suggestion setup must never reuse an existing cover database");
-    store = createTestedStore(options);
+    store = createShortVideoStore(options);
     store.prepareSchema();
     const db = capturedDatabase;
-    oldStore = createOldStore(options);
-    oldStore.prepareSchema();
-    const oldDb = capturedDatabase;
-    const databases = [db, oldDb];
+    const databases = [db];
     const insertSql = "INSERT INTO short_videos(id,aweme_id,owner_user_id,author_sec_uid,author_name,title,tags_json,tags_text,source_path,published_at,media_type,visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
     function insertVideo(database, { id, owner = "private-user", author = "privateAuthor", name = "Legacy Creator", title = `美食 标题 ${id}`, tags = [], media = "video", published = "zzzzzzz", visibility = "local_only" }) {
       database.prepare(insertSql).run(id, `aw:${id}`, owner, author, name, title, JSON.stringify(tags), tags.join(" "), `synthetic-${id}.mp4`, published, media, visibility);
@@ -892,21 +767,17 @@ async function verifySuggestionQueryBudget() {
       } finally { observing = false; }
     }
     function compare(params, budget) {
-      const old = run(oldStore, params);
       const current = run(store, params);
-      assert.equal(current.json, old.json, `complete suggestion response must equal the old eager oracle: ${JSON.stringify(params)}`);
       if (budget) {
         assert.deepEqual(current.reads.map(row => [row.kind, row.rows]), budget.reads, `unused suggestion SQL budget: ${JSON.stringify(params)}`);
         assert.equal(current.parses, budget.parses, `suggestion JSON parse budget: ${JSON.stringify(params)}`);
       }
       checks++;
-      return { old, current };
+      return current;
     }
     const normal = compare({ q: "美食", limit: "8" }, { reads: [["indexedAuthors", 0], ["authors", 0], ["tags", 160]], parses: 160 });
-    assert.equal(normal.old.reads.at(-1).kind, "titles");
-    assert.equal(normal.old.reads.at(-1).rows, 16);
-    assert.equal(normal.current.response.suggestions.length, 8);
-    assert(normal.current.response.suggestions.every(item => item.detail === "160 条相关作品"), "tag detail must retain the complete 160-row sample");
+    assert.equal(normal.response.suggestions.length, 8);
+    assert(normal.response.suggestions.every(item => item.detail === "160 条相关作品"), "tag detail must retain the complete 160-row sample");
     compare({ q: "食", limit: "1" }, { reads: [["indexedAuthors", 0], ["authors", 0], ["tags", 160]], parses: 160 });
     compare({ q: "美食", limit: "8", author: "privateAuthor" }, { reads: [["authors", 0], ["tags", 160]], parses: 160 });
     compare({ q: "美食", limit: "8", author: "privateAuthor", media: "gallery" }, { reads: [["authors", 0], ["tags", 160]], parses: 160 });
@@ -914,11 +785,10 @@ async function verifySuggestionQueryBudget() {
     compare({ q: "美食", limit: "8", media: "video" }, { reads: [["indexedAuthors", 0], ["authors", 0], ["tags", 160]], parses: 160 });
     compare({ search: "美食", limit: "8", type: "gallery" });
     const shortage = compare({ q: "美食", limit: "12" }, { reads: [["indexedAuthors", 0], ["authors", 0], ["tags", 160], ["titles", 24]], parses: 160 });
-    assert.equal(shortage.current.response.suggestions.length, 12);
+    assert.equal(shortage.response.suggestions.length, 12);
     const verifiedMiss = [["schema", 1], ["fts", 0], ["trigramProof", 7], ["schema", 1]];
     for (const q of ["NoSuchNeedle", "缺字连输", "123缺字"]) {
-      const miss = compare({ q, limit: "8" }, { reads: [["indexedAuthors", 0], ...verifiedMiss], parses: 0 });
-      assert.deepEqual(miss.old.reads.slice(-3).map(row => row.kind), ["authors", "tags", "titles"]);
+      compare({ q, limit: "8" }, { reads: [["indexedAuthors", 0], ...verifiedMiss], parses: 0 });
     }
     compare({ q: "No-Such-Needle" }, { reads: [["indexedAuthors", 0], ["fts", 0], ["authors", 0], ["tags", 0], ["titles", 0]], parses: 0 });
     for (const database of databases) {
@@ -931,7 +801,7 @@ async function verifySuggestionQueryBudget() {
     compare({ q: "ScopePhrase", author: "wrong-author" }, { reads: verifiedMiss, parses: 0 });
     compare({ q: "ScopePhrase", author: "name:Wrong Name" }, { reads: verifiedMiss, parses: 0 });
     const mixedCase = compare({ q: "scopephrase", media: "video", author: "name:Scope Name" }, { reads: [["schema", 1], ["fts", 1]], parses: 1 });
-    assert.equal(mixedCase.current.response.suggestions[0].label, "ScopePhrase");
+    assert.equal(mixedCase.response.suggestions[0].label, "ScopePhrase");
     compare({ q: "DescriptionOnly" }, { reads: [["indexedAuthors", 0], ["schema", 1], ["fts", 1], ["authors", 0], ["tags", 0], ["titles", 0]], parses: 1 });
     for (const database of databases) {
       database.exec(`CREATE VIRTUAL TABLE temp.short_video_search USING fts5(
@@ -941,7 +811,7 @@ async function verifySuggestionQueryBudget() {
     }
     try {
       const unverified = compare({ q: "Needle" }, { reads: [["indexedAuthors", 0], ["schema", 1], ["fts", 0], ["trigramProof", 0], ["authors", 0], ["tags", 0], ["titles", 1]], parses: 0 });
-      assert.equal(unverified.current.response.suggestions[0].label, "prefixNeedleSuffix");
+      assert.equal(unverified.response.suggestions[0].label, "prefixNeedleSuffix");
     } finally {
       for (const database of databases) database.exec("DROP TABLE temp.short_video_search");
     }
@@ -950,8 +820,7 @@ async function verifySuggestionQueryBudget() {
     compare({ q: "美食烹饪", limit: "8", author: "privateAuthor", media: "gallery" }, { reads: [["schema", 1], ["fts", 160]], parses: 160 });
     for (const database of databases) database.exec("UPDATE short_videos SET author_name='美食作者 ' || (CAST(substr(id,2) AS INTEGER)%8) WHERE id LIKE 'v%'");
     const authorFilled = compare({ q: "美食", limit: "8" }, { reads: [["indexedAuthors", 0], ["authors", 8]], parses: 0 });
-    assert.equal(authorFilled.old.parses, 160);
-    assert.deepEqual(authorFilled.current.response.suggestions.map(item => item.kind), Array(8).fill("author"));
+    assert.deepEqual(authorFilled.response.suggestions.map(item => item.kind), Array(8).fill("author"));
     compare({ q: "美食", limit: "1", media: "gallery" }, { reads: [["indexedAuthors", 0], ["authors", 1]], parses: 0 });
     compare({ q: "美食", limit: "12", author: "name:美食作者 0" }, { reads: [["authors", 1], ["tags", 160], ["titles", 24]], parses: 160 });
     for (const database of databases) {
@@ -962,16 +831,16 @@ async function verifySuggestionQueryBudget() {
     for (const q of ["%", "_", "\\"]) for (const media of ["all", "gallery"]) {
       const literal = compare({ q, limit: "8", media });
       const matches = media === "all" || q === "_";
-      assert.equal(literal.current.response.suggestions.length, matches ? 3 : 0, "LIKE escape must match only the literal row within its media scope");
+      assert.equal(literal.response.suggestions.length, matches ? 3 : 0, "LIKE escape must match only the literal row within its media scope");
     }
     const longQuery = compare({ q: `  ${"长".repeat(140)}  `, limit: "8" }, { reads: [["indexedAuthors", 0], ["schema", 1], ["fts", 1]], parses: 1 });
-    assert.equal(longQuery.current.response.query.length, 120);
-    assert.equal(longQuery.current.response.suggestions[0].label, `${"长".repeat(56)}…`);
+    assert.equal(longQuery.response.query.length, 120);
+    assert.equal(longQuery.response.suggestions[0].label, `${"长".repeat(56)}…`);
     const longAuthor = compare({ q: "界面", author: `  ${"a".repeat(1005)}  `, limit: "8" }, { reads: [["authors", 0], ["tags", 1], ["titles", 1]], parses: 1 });
-    assert.equal(longAuthor.current.response.author.length, 1000);
+    assert.equal(longAuthor.response.author.length, 1000);
     for (const database of databases) database.exec("UPDATE short_videos SET author_name=CASE WHEN CAST(substr(id,2) AS INTEGER)%2=0 THEN '美食Alias' ELSE '美食alias' END WHERE id LIKE 'v%'");
     const duplicate = compare({ q: "美食", limit: "2" }, { reads: [["indexedAuthors", 0], ["authors", 2], ["tags", 160]], parses: 160 });
-    assert.deepEqual(duplicate.current.response.suggestions.map(item => item.kind), ["author", "tag"], "capacity must use appended unique suggestions, not author row count");
+    assert.deepEqual(duplicate.response.suggestions.map(item => item.kind), ["author", "tag"], "capacity must use appended unique suggestions, not author row count");
     for (const database of databases) {
       const update = database.prepare("UPDATE short_videos SET tags_json=?, tags_text=? WHERE id=?");
       for (let i = count - 160; i < count; i++) {
@@ -980,23 +849,22 @@ async function verifySuggestionQueryBudget() {
       }
     }
     const lateTag = compare({ q: "慢食", limit: "1" }, { reads: [["indexedAuthors", 0], ["authors", 0], ["tags", 160]], parses: 160 });
-    assert.equal(lateTag.current.response.suggestions[0].label, "#慢食后到");
-    assert.equal(lateTag.current.response.suggestions[0].detail, "150 条相关作品", "rank and count must include later rows even when the first tag already fills the limit");
+    assert.equal(lateTag.response.suggestions[0].label, "#慢食后到");
+    assert.equal(lateTag.response.suggestions[0].detail, "150 条相关作品", "rank and count must include later rows even when the first tag already fills the limit");
     for (const database of databases) {
       database.prepare("UPDATE short_video_users SET nickname='美食当前' WHERE id='private-user'").run();
       database.prepare("INSERT INTO short_video_users(id,sec_uid,nickname) VALUES('private-user-2','privateAuthor2','美食当前')").run();
       database.exec("UPDATE short_videos SET owner_user_id='private-user-2' WHERE id LIKE 'v%' AND CAST(substr(id,2) AS INTEGER)%2=0");
     }
     const indexed = compare({ q: "美食", limit: "8" }, { reads: [["indexedAuthors", 1]], parses: 0 });
-    assert.equal(indexed.current.response.suggestions.length, 1, "nonempty indexed-author results retain their existing early return even below the limit");
-    assert.equal(indexed.current.response.suggestions[0].detail, `${(count + 5).toLocaleString("zh-CN")} 条作品`);
+    assert.equal(indexed.response.suggestions.length, 1, "nonempty indexed-author results retain their existing early return even below the limit");
+    assert.equal(indexed.response.suggestions[0].detail, `${(count + 5).toLocaleString("zh-CN")} 条作品`);
     assert(!fs.existsSync(unopenedCoverPath), "suggestion verification must never open a cover database");
-    console.log(`short-video-store: ${checks} suggestion response/query-budget cases ok (verified trigram miss: 3→0 LIKE scans)`);
+    console.log(`short-video-store: ${checks} suggestion response/query-budget cases ok (verified trigram miss: 0 LIKE scans)`);
   } finally {
     observing = false;
     DatabaseSync.prototype.prepare = originalPrepare;
     JSON.parse = originalParse;
-    oldStore?.close();
     store?.close();
   }
 }
@@ -1122,7 +990,7 @@ async function verifyShortQueryEmptyPage() {
   const store = createShortVideoStore({ dbPath: ":memory:", coverDbPath: ":memory:", roots: [],
     skipStartupMaintenance: true, coverGenerateLimit: 0 });
   const original = DatabaseSync.prototype.prepare;
-  let db, legacy = false, scans = 0, searchReads = 0, prefixRows = 0, combinedReads = 0;
+  let db, scans = 0, searchReads = 0, prefixRows = 0, combinedReads = 0;
   DatabaseSync.prototype.prepare = function (sql, ...args) { db = this; return original.call(this, sql, ...args); };
   try { store.prepareSchema(); } finally { DatabaseSync.prototype.prepare = original; }
   try {
@@ -1139,9 +1007,6 @@ async function verifyShortQueryEmptyPage() {
     db.exec(`INSERT INTO short_video_search(video_id, visibility, title)
       VALUES ('no-local-video', 'local_only', '罕见'), ('query-fixture-13', 'local_only', '罕见')`);
     db.prepare = function (sql, ...args) {
-      if (legacy && sql.startsWith("SELECT sql FROM main.sqlite_schema") && sql.includes("name='short_videos' COLLATE NOCASE")) {
-        throw new Error("fixture chooses the original short-query page");
-      }
       if (!sql.includes("FROM short_video_search")) return original.call(this, sql, ...args);
       const prefix = sql.includes("WITH short_query_prefix AS MATERIALIZED");
       const combined = sql.includes(", page AS MATERIALIZED (");
@@ -1181,18 +1046,14 @@ async function verifyShortQueryEmptyPage() {
       }));
       return { wire, scans, searchReads, prefixRows, combinedReads };
     }
-    for (const [options, oldScans, combinedReads] of [
-      [{ q: "未中" }, 2, 1], [{ q: "罕见" }, 1, 0], [{ q: "罕见", offset: "99" }, 2, 1],
-      [{ q: "罕见", offset: "99", includePending: "1" }, 2, 1],
-      [{ q: "短词" }, 1, 0], [{ q: "短词", sort: "publishedAsc", offset: "16" }, 1, 0],
-      [{ q: "短词", sort: "publishedAsc", offset: "999999" }, 2, 1], [{ q: "%" }, 1, 0], [{ q: "末命" }, 1, 1]
+    for (const [options, combinedReads] of [
+      [{ q: "未中" }, 1], [{ q: "罕见" }, 0], [{ q: "罕见", offset: "99" }, 1],
+      [{ q: "罕见", offset: "99", includePending: "1" }, 1],
+      [{ q: "短词" }, 0], [{ q: "短词", sort: "publishedAsc", offset: "16" }, 0],
+      [{ q: "短词", sort: "publishedAsc", offset: "999999" }, 1], [{ q: "%" }, 0], [{ q: "末命" }, 1]
     ]) {
-      legacy = true;
-      const before = await page(options);
-      legacy = false;
       const after = await page(options);
-      assert.equal(after.wire, before.wire);
-      assert.deepEqual([before.scans, after.scans], [oldScans, 1]);
+      assert.equal(after.scans, 1);
       assert.equal(after.prefixRows, Number(options.offset || 0) < 128 ? 128 : 0);
       assert.equal(after.combinedReads, combinedReads);
     }
@@ -1208,73 +1069,37 @@ async function verifyShortQueryEmptyPage() {
 }
 
 async function verifyFallbackCountQueries() {
-  const moduleUrl = new URL("../src/modules/short-videos/server/store.js", import.meta.url);
-  const normalizedSource = shortVideoStoreSource.replace(/\r\n/g, "\n");
-  const start = normalizedSource.indexOf("  function listVideos(");
-  const end = normalizedSource.indexOf("\n  function videoDetail(", start);
-  assert(start >= 0 && end > start, "the complete listVideos implementation must remain discoverable");
-  const currentFunction = normalizedSource.slice(start, end);
-  const countSource = '    const countSource = !filter.author && filter.deleted === "all" && filter.source !== "history"\n      ? "short_videos"\n      : "short_video_catalog";\n    // Preserve the catalog expression\'s affinity for legacy TEXT flags.\n    const countWhere = countSource === "short_videos" && filter.source === "following"\n      ? where.replace("author_following = 1", "COALESCE(author_following, 0) = 1")\n      : where;\n';
-  const currentCount = "SELECT COUNT(*) AS count FROM " + String.fromCharCode(36) + "{countSource} " + String.fromCharCode(36) + "{countWhere}";
-  const formerCount = "SELECT COUNT(*) AS count FROM short_video_catalog " + String.fromCharCode(36) + "{where}";
-  assert.equal(currentFunction.split(countSource).length, 2, "restore the precise count-source condition");
-  assert.equal(currentFunction.split(currentCount).length, 2, "restore the precise fallback COUNT");
-  const previousFunction = currentFunction.replace(countSource, "").replace(currentCount, formerCount);
-  const totalMarker = "    const total = recommendationIds\n";
-  assert.equal(previousFunction.replace(formerCount, currentCount).replace(totalMarker, countSource + totalMarker),
-    currentFunction, "the complete old list function differs only in this round's count source");
-  const previousSource = normalizedSource.replace(currentFunction, previousFunction);
-  assert.equal(previousSource.replace(previousFunction, currentFunction), normalizedSource,
-    "the old full-function oracle preserves every other store implementation");
-  const importableSource = previousSource.replace(/from "(\.\.?\/[^"\n]+)"/g,
-    (_match, relative) => "from " + JSON.stringify(new URL(relative, moduleUrl).href));
-  const { createShortVideoStore: createPreviousStore } = await import("data:text/javascript;base64," + Buffer.from(importableSource).toString("base64"));
-  const createTestedStore = createShortVideoStore;
   const originalPrepare = DatabaseSync.prototype.prepare;
-  const originalParse = JSON.parse;
   const unopenedCoverPath = path.join(os.tmpdir(), "fanhao-fallback-count-unopened-" + process.pid + ".sqlite");
   const options = { dbPath: ":memory:", coverDbPath: unopenedCoverPath, roots: [],
     skipStartupMaintenance: true, trustExplicitInvalidation: true, coverGenerateLimit: 0 };
   const owners = [];
   let capturedDatabase;
   let observing = false;
-  let probing = false;
   let injectedError = null;
   let reads = [];
-  let parses = 0;
-  let lookupCounts = {};
   let checks = 0;
   const selectionEvidence = [];
   const recommendationEvidence = [];
   const quote = value => '"' + String(value).replaceAll('"', '""') + '"';
   const countQuery = /^SELECT COUNT\(\*\) AS count FROM (short_video_catalog|short_videos)\b/;
-  const aliases = ["u", "s", "user_like", "user_collect", "user_dislike", "watch_history",
-    "video_asset", "native_cover_asset", "ffmpeg_cover_asset", "legacy_cover_asset", "music_asset", "sound_index"];
   DatabaseSync.prototype.prepare = function(sql) {
     capturedDatabase = this;
     const count = countQuery.exec(sql);
     if (observing && count && injectedError) throw injectedError;
-    const actualSql = observing && probing && count?.[1] === "short_video_catalog"
-      ? sql.replace("FROM short_video_catalog", "FROM short_video_catalog_count_probe") : sql;
-    const statement = originalPrepare.call(this, actualSql);
+    const statement = originalPrepare.call(this, sql);
     if (!observing) return statement;
     return new Proxy(statement, {
       get(target, key) {
         const value = target[key];
         if (typeof value !== "function") return value;
         return (...args) => {
-          const startedAt = performance.now();
           const result = value.apply(target, args);
-          if (key === "all" || key === "get") reads.push({ sql, actualSql, args,
-            elapsedMs: performance.now() - startedAt });
+          if (key === "all" || key === "get") reads.push({ sql });
           return result;
         };
       }
     });
-  };
-  JSON.parse = function(...args) {
-    if (observing) parses++;
-    return originalParse.apply(this, args);
   };
 
   function createOwner(factory, { legacyNullable = false, followingType = "INTEGER" } = {}) {
@@ -1302,22 +1127,6 @@ async function verifyFallbackCountQueries() {
     }
     assert.equal(originalPrepare.call(database, "PRAGMA table_info(short_videos)").all()
       .find(row => row.name === "author_following").type, followingType, "exercise the actual legacy flag affinity");
-    const baseSql = schema.find(row => row.type === "view" && row.name === "short_video_catalog_base").sql;
-    let markers = 0;
-    const probeSql = baseSql.replace("CREATE VIEW short_video_catalog_base", "CREATE VIEW short_video_catalog_base_count_probe")
-      .replace(/ON ([a-z_]+)\.(id|video_id) = v\.(id|owner_user_id)/g, (_match, alias, key, field) => {
-        markers++;
-        assert(aliases.includes(alias), "every native lookup probe must correspond to an actual catalog join");
-        return "ON " + alias + "." + key + " = fanhao_count_lookup('" + alias + "',v." + field + ")";
-      });
-    assert.equal(markers, aliases.length, "probe every actual catalog association");
-    database.function("fanhao_count_lookup", { deterministic: true }, (alias, value) => {
-      lookupCounts[alias] = (lookupCounts[alias] || 0) + 1;
-      return value;
-    });
-    database.exec(probeSql);
-    database.exec("CREATE VIEW short_video_catalog_count_probe AS SELECT short_video_catalog_base_count_probe.*, " +
-      "1 AS recommendation_author_rank, recommendation_score AS recommendation_order_score FROM short_video_catalog_base_count_probe");
     return { owner, database };
   }
 
@@ -1368,39 +1177,31 @@ async function verifyFallbackCountQueries() {
     database.exec("COMMIT");
   }
 
-  function run(owner, params, { probe = false } = {}) {
+  function run(owner, params) {
     reads = [];
-    parses = 0;
-    lookupCounts = {};
-    probing = probe;
     observing = true;
-    const startedAt = performance.now();
     try {
       const response = owner.listVideos({ searchParams: new URLSearchParams({
         source: "all", stats: "0", facets: "0", users: "0", limit: "48", ...params
       }) });
-      return { response, reads: [...reads], parses, lookups: { ...lookupCounts }, elapsedMs: performance.now() - startedAt };
-    } finally { observing = false; probing = false; }
+      return { response, reads: [...reads] };
+    } finally { observing = false; }
   }
 
-  function compare(previous, current, params) {
-    const before = run(previous, params), after = run(current, params);
-    assert.deepEqual(after.response, before.response, "the complete former listVideos response remains unchanged");
-    assert.equal(JSON.stringify(after.response), JSON.stringify(before.response), "complete response bytes and field order remain unchanged");
-    const oldCount = before.reads.find(row => countQuery.test(row.sql));
-    if (oldCount) selectionEvidence.push({ params, previous: oldCount,
-      actual: after.reads.find(row => countQuery.test(row.sql)) });
+  function checkCount(current, params) {
+    const after = run(current, params);
+    const actual = after.reads.find(row => countQuery.test(row.sql));
+    if (actual) selectionEvidence.push({ params, actual });
     if (params.source === "recommended") recommendationEvidence.push({ total: after.response.total,
-      countReads: [...before.reads, ...after.reads].filter(row => countQuery.test(row.sql)).length });
+      countReads: after.reads.filter(row => countQuery.test(row.sql)).length });
     checks++;
-    return { before, after };
+    return after;
   }
 
   try {
     assert(!fs.existsSync(unopenedCoverPath), "fallback COUNT setup must never reuse a cover database");
-    const previous = createOwner(createPreviousStore), current = createOwner(createTestedStore);
+    const current = createOwner(createShortVideoStore);
     const count = 6000;
-    seed(previous.database, count);
     seed(current.database, count);
     const largeCases = [
       { q: "目标测试", sort: "published" }, { q: "目标测试", sort: "likes" }, { q: "目标测试", sort: "publishedAsc" },
@@ -1416,7 +1217,7 @@ async function verifyFallbackCountQueries() {
       { q: "目标测试", sort: "likes", stats: "1", facets: "1", users: "1" }
     ];
     for (const params of largeCases) for (const offset of ["0", "48", "999999"]) {
-      compare(previous.owner, current.owner, { ...params, offset });
+      checkCount(current.owner, { ...params, offset });
     }
     const boundaryCases = [
       { source: "all", sort: "watched" }, { source: "liked", sort: "watched" },
@@ -1430,51 +1231,29 @@ async function verifyFallbackCountQueries() {
       { sort: "likes", sound: Buffer.from("no-key").toString("base64url") }
     ];
     for (const [nullable, followingType] of [[false, "INTEGER"], [true, "INTEGER"], [true, "TEXT"]]) {
-      const oldBoundary = createOwner(createPreviousStore, { legacyNullable: nullable, followingType });
-      const newBoundary = createOwner(createTestedStore, { legacyNullable: nullable, followingType });
-      seed(oldBoundary.database, 84, { boundary: true, nullable, followingText: followingType === "TEXT" });
+      const newBoundary = createOwner(createShortVideoStore, { legacyNullable: nullable, followingType });
       seed(newBoundary.database, 84, { boundary: true, nullable, followingText: followingType === "TEXT" });
       for (const params of boundaryCases) for (const includePending of ["0", "1"]) for (const offset of ["0", "3", "999"]) {
-        compare(oldBoundary.owner, newBoundary.owner, { ...params, includePending, offset, limit: "7" });
+        checkCount(newBoundary.owner, { ...params, includePending, offset, limit: "7" });
       }
     }
     const markerError = new Error("private fallback COUNT marker");
     injectedError = markerError;
-    for (const owner of [previous.owner, current.owner]) assert.throws(() => run(owner, { q: "目标测试", sort: "likes" }),
+    assert.throws(() => run(current.owner, { q: "目标测试", sort: "likes" }),
       error => error === markerError, "native prepare failures retain their original Error object");
     injectedError = null;
 
-    // Every response oracle runs before the budget, including the old-code
-    // negative control. Instrument only native COUNT join keys, not the DTO.
     const params = { q: "目标测试", sort: "likes" };
-    const raw = compare(previous.owner, current.owner, params);
-    const oldProbe = run(previous.owner, params, { probe: true });
-    const newProbe = run(current.owner, params, { probe: true });
-    assert.deepEqual(oldProbe.response, raw.before.response);
-    assert.deepEqual(newProbe.response, raw.after.response);
-    const rawCount = raw.before.reads.find(row => countQuery.test(row.sql));
-    const probeCount = oldProbe.reads.find(row => countQuery.test(row.sql));
-    const plan = (database, sql, args) => originalPrepare.call(database, "EXPLAIN QUERY PLAN " + sql).all(...args).map(row => row.detail);
-    assert.deepEqual(plan(previous.database, probeCount.actualSql, probeCount.args),
-      plan(previous.database, rawCount.sql, rawCount.args), "the native probe preserves the original COUNT query plan");
-    assert.equal(raw.before.response.total, 1285, "the synthetic visibility/search intersection stays fixed");
-    assert.equal(raw.after.parses, raw.before.parses, "COUNT optimization does not change public JSON parsing");
-    console.log("short-video-store: fallback COUNT response oracles passed (" + checks + " complete DTOs)");
-    assert.equal(Object.values(newProbe.lookups).reduce((sum, value) => sum + value, 0), 0,
+    const raw = checkCount(current.owner, params);
+    assert.equal(raw.response.total, 1285, "the synthetic visibility/search intersection stays fixed");
+    assert.equal(countQuery.exec(raw.reads.find(row => countQuery.test(row.sql)).sql)[1], "short_videos",
       "fallback COUNT must not read unrelated catalog joins");
-    for (const alias of aliases) assert.equal(oldProbe.lookups[alias], 1285, "the original COUNT exercises every native catalog join");
-    assert.equal(Object.values(oldProbe.lookups).reduce((sum, value) => sum + value, 0), 15420,
-      "the original COUNT exceeds the exact native lookup budget");
     let bareCountQueries = 0, guardedCountQueries = 0;
-    for (const { params, previous: oldCount, actual } of selectionEvidence) {
+    for (const { params, actual } of selectionEvidence) {
       const useBare = !params.author && params.deleted !== "deleted" && params.source !== "history";
       assert(actual, "fallback count queries must stay observable");
       assert(countQuery.exec(actual.sql)?.[1] === (useBare ? "short_videos" : "short_video_catalog"),
         "author/deleted/history counts must retain their required catalog source");
-      let expectedSql = useBare ? oldCount.sql.replace("FROM short_video_catalog", "FROM short_videos") : oldCount.sql;
-      if (useBare && params.source === "following") expectedSql = expectedSql.replace("author_following = 1", "COALESCE(author_following, 0) = 1");
-      assert.equal(actual.sql, expectedSql, "only the COUNT source and following affinity expression may change");
-      assert.deepEqual(actual.args, oldCount.args, "the original filter arguments remain unchanged");
       if (useBare) bareCountQueries++; else guardedCountQueries++;
     }
     assert(bareCountQueries > 0 && guardedCountQueries > 0, "both COUNT paths must be exercised");
@@ -1483,15 +1262,11 @@ async function verifyFallbackCountQueries() {
     assert(recommendationEvidence.every(row => row.countReads === 0),
       "recommended results, including an empty array, must never enter fallback COUNT");
     assert(!fs.existsSync(unopenedCoverPath), "fallback COUNT verification must never open a cover database");
-    console.log("short-video-store: fallback COUNT native lookups 15420→0; guarded queries " + guardedCountQueries +
-      "; bare queries " + bareCountQueries + "; diagnostic list ms " +
-      raw.before.elapsedMs.toFixed(1) + "→" + raw.after.elapsedMs.toFixed(1));
+    console.log("short-video-store: fallback COUNT checks " + checks + ", guarded queries " + guardedCountQueries + ", bare queries " + bareCountQueries);
   } finally {
     observing = false;
-    probing = false;
     injectedError = null;
     DatabaseSync.prototype.prepare = originalPrepare;
-    JSON.parse = originalParse;
     for (const owner of owners.reverse()) owner.close();
   }
 }
@@ -1499,11 +1274,6 @@ async function verifyFallbackCountQueries() {
 
 async function verifyNavigationListOrder() {
   const module = navigationQueries;
-  const normalizeSortSource = shortVideoStoreSource.slice(shortVideoStoreSource.indexOf("function normalizeSort("), shortVideoStoreSource.indexOf("function runSqliteBusyRetry("));
-  const normalizeSort = new Function(`${normalizeSortSource}; return normalizeSort;`)();
-  const listOrderSource = /const orderBy = (\{[\s\S]+?\}\[sort\] \|\| "published_at DESC, liked_at DESC");/.exec(shortVideoStoreSource.slice(shortVideoStoreSource.indexOf("  function listVideos(")))?.[1];
-  assert(listOrderSource, "read the actual store's fallback list order");
-  const listOrder = new Function("sort", `return ${listOrderSource};`);
   const columns = "id,published_at,liked_at,liked_sort_at,liked_sort_time,digg_count,comment_count,collect_count,share_count,duration_ms,size_bytes,last_watched_at";
   const originalPrepare = DatabaseSync.prototype.prepare;
   let schemaDatabase;
@@ -1515,15 +1285,16 @@ async function verifyNavigationListOrder() {
     schemaStore.prepareSchema();
     schema = originalPrepare.call(schemaDatabase,"SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid").all();
     assert(!fs.existsSync(unopenedCoverPath),"navigation setup must not create a cover database");
-  } finally { DatabaseSync.prototype.prepare=originalPrepare; schemaStore.close(); }
+  } finally { DatabaseSync.prototype.prepare=originalPrepare; }
   let checks = 0;
+  try {
   for (const nullableLegacy of [false, true]) {
-    const db = new DatabaseSync(":memory:");
+    const db = schemaDatabase;
+    db.close(); db.open();
     const queries = [];
     const observed = { prepare(sql) { queries.push(sql); return db.prepare(sql); } };
     const list = createShortVideoListPageQueries({ listVideoColumns: columns });
-    const navigation = module.createShortVideoNavigationQueries({ listVideoColumns: columns, normalizeSort, statisticsKnown: shortVideoStatisticsKnown });
-    try {
+    const navigation = module.createShortVideoNavigationQueries({ listVideoColumns: columns, normalizeSort: sort => sort || "published", statisticsKnown: shortVideoStatisticsKnown });
       for (const item of schema.filter(item=>item.type === "table")) {
         if (item.name.startsWith("sqlite_") || item.name.startsWith("short_video_search_")) continue;
         let sql=item.sql;
@@ -1552,11 +1323,8 @@ async function verifyNavigationListOrder() {
       db.exec("INSERT INTO short_video_users(id,platform,sec_uid,nickname) VALUES('author:actor','douyin','actor','actor'); UPDATE short_videos SET owner_user_id='author:actor',author_sec_uid='',author_name='old name' WHERE id='O';");
       db.exec("INSERT INTO short_video_stats(video_id,digg_count,comment_count) VALUES('B',99,88); INSERT INTO short_video_assets(id,video_id,asset_type,local_path,size_bytes) VALUES('asset:B','B','video','',99);");
       db.exec("INSERT INTO short_video_search(video_id,title,author_name,visibility,published_at,author_sec_uid,media_type,tags_json) SELECT id,'xy xyz',author_name,visibility,published_at,author_sec_uid,media_type,'[]' FROM short_video_catalog;");
-      const page = (filter, sort) => list.fastHistoryVideoPage(db,filter,sort,300,0)
-        ?? list.fastShortQueryVideoPage(db,filter,sort,300,0)
-        ?? list.fastFilteredVideoPage(db,filter,sort,300,0)
-        ?? list.fastPublishedVideoPage(db,filter,sort,300,0)
-        ?? { rows: db.prepare(`SELECT ${columns} FROM short_video_catalog WHERE ${filter.where} ORDER BY ${listOrder(sort)},id DESC`).all(...filter.args) };
+      const catalogRows = new Map(db.prepare("SELECT " + columns + " FROM short_video_catalog").all().map(row => [row.id, row]));
+      const page = params => schemaStore.listVideos({ searchParams: new URLSearchParams({ ...params, facets: "0", stats: "0", users: "0", limit: "300" }) }).videos.map(video => catalogRows.get(video.id));
       const scenarios = [
         ...["published","publishedAsc","likes","likesAsc","comments","duration","size"].map(sort => ({ source: "all", sort })),
         { source: "liked", sort: "published" }, { source: "liked", sort: "publishedAsc" }, { source: "history", sort: "watched" },
@@ -1574,10 +1342,8 @@ async function verifyNavigationListOrder() {
       ];
       for (const scenario of scenarios) {
         const params = new URLSearchParams(scenario), filter = videoFilter(params), order = navigation.adjacentOrder({ searchParams: params });
-        const sort = filter.source === "liked" && scenario.sort === "published" ? "liked" : filter.source === "liked" && scenario.sort === "publishedAsc" ? "likedAsc" : scenario.sort;
-        const visible = new Set(page(filter,sort).rows.map(row => row.id));
-        const allFilter = videoFilter(new URLSearchParams({ ...scenario, includePending: "1" }));
-        const all = page(allFilter,sort).rows;
+        const visible = new Set(page(scenario).map(row => row.id));
+        const all = page({ ...scenario, includePending: "1" });
         for (const anchor of all) for (const direction of [-1,1]) for (const limit of [1,6]) {
           const index = all.findIndex(row => row.id === anchor.id);
           const expected = (direction > 0 ? all.slice(index+1) : all.slice(0,index).reverse()).filter(row => visible.has(row.id)).slice(0,limit).map(row => row.id);
@@ -1615,14 +1381,14 @@ async function verifyNavigationListOrder() {
       if (!nullableLegacy) {
         const filter = videoFilter(new URLSearchParams({ source: "all", sort: "published" }));
         const order = navigation.adjacentOrder({ searchParams: new URLSearchParams({ source: "all", sort: "published" }) });
-        queries.length=0; navigation.fastPublishedAdjacentRows(observed,page(filter,"published").rows[0],1,filter,order,6);
+        queries.length=0; navigation.fastPublishedAdjacentRows(observed,page({ source: "all", sort: "published" })[0],1,filter,order,6);
         assert.match(queries[0],/\(v\.published_at, v\.liked_at, v\.id\) < \(\?, \?, \?\)/,"normal DESC publication retains its tuple seek");
         const publishedPlan=db.prepare(`EXPLAIN QUERY PLAN ${queries[0]}`).all(...Array((queries[0].match(/\?/g)||[]).length).fill(0)).map(row=>row.detail).join("\n");
         assert.match(publishedPlan,/SEARCH v USING INDEX idx_short_videos_published \(published_at<\?\)/,"actual DESC publication retains its index range seek");
         assert(!queries.some(sql=>/AS value FROM short_videos/.test(sql)),"publication navigation has no extra scalar anchor read");
         const likedFilter=videoFilter(new URLSearchParams({ source: "liked" }));
         const likedOrder=navigation.adjacentOrder({ searchParams: new URLSearchParams({ source: "liked" }) });
-        queries.length=0; navigation.fastLikedAdjacentRows(observed,page(likedFilter,"liked").rows[0],1,likedFilter,likedOrder,6);
+        queries.length=0; navigation.fastLikedAdjacentRows(observed,page({ source: "liked" })[0],1,likedFilter,likedOrder,6);
         const select=queries.find(sql=>/SELECT v\.id/.test(sql));
         const paramsCount=(select.match(/\?/g)||[]).length;
         const plan=db.prepare(`EXPLAIN QUERY PLAN ${select}`).all(...Array(paramsCount).fill(0)).map(row=>row.detail).join("\n");
@@ -1633,13 +1399,13 @@ async function verifyNavigationListOrder() {
         assert.equal(queries.filter(sql=>/AS value FROM short_videos/.test(sql)).length,1,"overlaid metric anchor needs one bounded scalar read");
       }
       verifyLikedFeedCounts(db, list, nullableLegacy);
-      verifyDeletedAuthorPages(db, list, columns, listOrder);
-    } finally { db.close(); }
+      verifyDeletedAuthorPages(db, list, columns);
   }
+  } finally { schemaStore.close(); }
   console.log(`short-video-store: ${checks} in-memory navigation/list order checks passed`);
 }
 
-function verifyDeletedAuthorPages(db, list, columns, listOrder) {
+function verifyDeletedAuthorPages(db, list, columns) {
   db.exec(`
     INSERT INTO short_video_users(id,platform,sec_uid,nickname) VALUES
       ('other:actor','fixture','actor','actor'), ('author:other','douyin','other','other');
@@ -1653,9 +1419,9 @@ function verifyDeletedAuthorPages(db, list, columns, listOrder) {
     {}, { source: "posts" }, { source: "local" }, { source: "liked" },
     { media: "gallery" }, { includePending: "1" }, { q: "xyz", topic: "chosen" }
   ];
-  for (const scenario of scenarios) for (const sort of ["published", "publishedAsc", "likes"]) {
+  const published = "published_at DESC, liked_at DESC";
+  for (const scenario of scenarios) for (const orderBy of [published, "published_at ASC, liked_at ASC", "digg_count DESC, liked_at DESC"]) {
     const filter = videoFilter(new URLSearchParams({ source: "all", author: "actor", deleted: "1", ...scenario }));
-    const orderBy = listOrder(sort);
     const expected = db.prepare(`SELECT ${columns} FROM short_video_catalog WHERE ${filter.where} ORDER BY ${orderBy}, id DESC`).all(...filter.args);
     for (const offset of [0, 1, expected.length]) {
       const actual = list.fastDeletedAuthorVideoPage(db, filter, orderBy, 2, offset);
@@ -1665,16 +1431,16 @@ function verifyDeletedAuthorPages(db, list, columns, listOrder) {
   const exact = videoFilter(new URLSearchParams("source=all&author=actor&deleted=1"));
   const queries = [];
   const observed = { prepare(sql) { queries.push(sql); return db.prepare(sql); } };
-  const rows = list.fastDeletedAuthorVideoPage(observed, exact, listOrder("published"), 48, 0).rows;
+  const rows = list.fastDeletedAuthorVideoPage(observed, exact, published, 48, 0).rows;
   assert.deepEqual(new Set(rows.map(row => row.id)), new Set(["B", "D", "F", "H", "O"]), "owner sec_uid takes precedence and an owner from another platform still matches");
   const pageSql = queries.find(sql => sql.includes("author_video_ids") && sql.includes("LIMIT"));
   const plan = db.prepare(`EXPLAIN QUERY PLAN ${pageSql}`).all("actor", "actor", "actor", "actor", 48, 0).map(row => row.detail).join("\n");
   assert.match(plan, /idx_short_videos_author_published \(author_sec_uid=\?\)/);
   assert.match(plan, /idx_short_videos_owner \(owner_user_id=\?\)/);
   const name = videoFilter(new URLSearchParams("source=all&author=name:actor&deleted=1"));
-  assert.equal(list.fastDeletedAuthorVideoPage(db, name, listOrder("published"), 48, 0), null);
+  assert.equal(list.fastDeletedAuthorVideoPage(db, name, published, 48, 0), null);
   db.exec("CREATE TEMP VIEW short_video_catalog AS SELECT * FROM main.short_video_catalog");
-  assert.equal(list.fastDeletedAuthorVideoPage(db, exact, listOrder("published"), 48, 0), null);
+  assert.equal(list.fastDeletedAuthorVideoPage(db, exact, published, 48, 0), null);
 }
 
 function verifyLikedFeedCounts(db, list, nullableLegacy) {

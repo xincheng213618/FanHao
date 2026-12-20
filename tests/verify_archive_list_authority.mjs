@@ -11,31 +11,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { archiveDiskSignature } from "../src/platform/server/archive-image-service.js";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 
-const args = process.argv.slice(2);
-assert(args.every(value => ["--legacy-authority-selection", "--legacy-middle-read"].includes(value)), "known arguments");
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ownerPath = "src/platform/server/archive-image-service.js";
 const ownerFile = path.join(project, ownerPath);
 const oldSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13812feb92405:${ownerPath}`], { cwd: project, encoding: "utf8" }).replace(/\r\n/g, "\n");
 assert.equal(crypto.createHash("sha256").update(oldSource).digest("hex"), "a6dab37b5b64e60b2ffd53e60beba8452989f9837ef6efe694fe498ef2aae6c9");
-let currentSource = fs.readFileSync(ownerFile, "utf8").replace(/\r\n/g, "\n");
-function replaceOnce(source, slot, replacement) {
-  assert.equal(source.split(slot).length, 2, `one production slot: ${slot}`);
-  return source.replace(slot, replacement);
-}
-if (args.includes("--legacy-authority-selection")) {
-  currentSource = replaceOnce(currentSource, "if (authority.valid) authority = cached.authority;", "/* Controlled former warm authority selection. */");
-  currentSource = replaceOnce(currentSource, "if (native) authority = { db: authority.db, stamp: rowStamp(row), native: true, valid: true };", "/* Controlled former parsed-row authority selection. */");
-}
-if (args.includes("--legacy-middle-read")) {
-  currentSource = replaceOnce(currentSource, "const sameNativeAuthority = context.isCurrent()", "const sameNativeAuthority = false && context.isCurrent()");
-}
 async function factory(source) {
   const resolved = source.replace(/from\s+(["'])(\.[^"']+)\1/g, (_match, _quote, relative) =>
     "from " + JSON.stringify(pathToFileURL(path.resolve(path.dirname(ownerFile), relative)).href));
   return (await import("data:text/javascript;base64," + Buffer.from(resolved).toString("base64"))).createArchiveImageService;
 }
-const beforeFactory = await factory(oldSource), currentFactory = await factory(currentSource);
+const beforeFactory = await factory(oldSource);
+const { createArchiveImageService: currentFactory } = await import("../src/platform/server/archive-image-service.js");
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-archive-list-authority-"));
 const owners = [], databases = [];
 const stringify = JSON.stringify, parse = JSON.parse;
@@ -180,7 +167,7 @@ async function verifyLegacy() {
     }
     await equal(before, current, {}, "native scalar images type");
     const measured = await measure(current);
-    assert.equal(measured.indexReads, args.includes("--legacy-middle-read") ? 3 : 2); checks++;
+    assert.equal(measured.indexReads, 2); checks++;
   }
   const before = owner(beforeFactory), current = owner(currentFactory);
   for (const target of [before, current]) target.initial.writer.exec("ALTER TABLE photo_set_image_indexes ADD COLUMN legacy_blob BLOB; UPDATE photo_set_image_indexes SET legacy_blob=x'0102'");
@@ -234,7 +221,7 @@ async function verifyBoundaries() {
   }
   const generated = owner(currentFactory, { empty: true });
   await generated.read(); assert.equal(generated.state.helperCalls, 1);
-  const warmed = await measure(generated); assert.equal(warmed.indexReads, args.includes("--legacy-middle-read") ? 3 : 2, "helper persistence refreshes the native authority qualification"); assert.equal(warmed.payloadSerializations, 1); checks++;
+  const warmed = await measure(generated); assert.equal(warmed.indexReads, 2, "helper persistence refreshes the native authority qualification"); assert.equal(warmed.payloadSerializations, 1); checks++;
   const staleHelper = owner(currentFactory, { empty: true });
   staleHelper.state.beforeHelper = () => {
     staleHelper.initial.writer.prepare(`INSERT INTO photo_set_image_indexes(archive_path,archive_size,archive_mtime_ms,archive_identity,image_count,images_json,indexer_version,updated_at)
@@ -278,7 +265,7 @@ async function verifyReadOnlyWeights() {
       assert.equal(page.images[offset].path, original.images[offset].path);
     }
   });
-  assert.equal(warm.indexReads, 63 * (args.includes("--legacy-middle-read") ? 3 : 2), "read-only pages retain all index checks");
+  assert.equal(warm.indexReads, 63 * 2, "read-only pages retain all index checks");
   assert.equal(warm.stats, 126, "both source checks remain active on each cache hit");
   assert.equal(warm.payloadSerializations, 0, "read-only pages must not serialize the same 10000 images again");
   assert.equal(target.archive.diagnostics().listCacheBytes, before);

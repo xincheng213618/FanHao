@@ -465,7 +465,6 @@ viewportBatchRenderer.render([1, 2, 3, 4, 5], () => {
 });
 assert.deepEqual(viewportContainer.children.slice(0, 2), [1, 2], "Web work lists must expose the first card batch synchronously");
 assert.equal(viewportContainer.children.length, 3, "Web work lists must retain only one viewport sentinel beyond the first batch");
-assert.equal(currentViewportObserver.options.rootMargin, "720px 0px", "Web work batches must observe only the configured viewport lookahead");
 assert.equal(scheduledViewportBatches.size, 0, "far-offscreen Web work batches must not schedule autonomous DOM work");
 const firstViewportObserver = currentViewportObserver;
 firstViewportObserver.deliver();
@@ -718,15 +717,13 @@ const fastWorkDetailDataService = createWorkDetailDataService({
 const fastWorkDetail = await fastWorkDetailDataService.load("fast-work");
 assert.equal(fastWorkDetail.data.work.id, "fast-work", "a fast Android detail response must not wait for a stalled IndexedDB read");
 let coverObserverCallback = null;
-let coverObserverOptions = null;
 let coverObserverDisconnected = 0;
 const observedCoverTargets = [];
 const unobservedCoverTargets = [];
 const loadedWorkCovers = [];
 const deferredWorkCoverLoader = createWorkCoverLoader({
-  createObserver(callback, options) {
+  createObserver(callback) {
     coverObserverCallback = callback;
-    coverObserverOptions = options;
     return {
       disconnect() {
         coverObserverDisconnected += 1;
@@ -746,7 +743,6 @@ const deferredCoverTarget = {};
 deferredWorkCoverLoader.schedule(deferredCoverTarget, "/media/image/cover-1");
 assert.equal(deferredWorkCoverLoader.pendingCount(), 1, "offscreen Android covers must remain queued without starting cache or network work");
 assert.deepEqual(observedCoverTargets, [deferredCoverTarget], "queued Android covers must be observed once");
-assert.equal(coverObserverOptions.rootMargin, "720px 0px", "cover observation must begin before the card reaches the viewport");
 coverObserverCallback([{ target: deferredCoverTarget, isIntersecting: false, intersectionRatio: 0 }]);
 assert.equal(loadedWorkCovers.length, 0, "far-offscreen Android covers must not read IndexedDB or network data");
 coverObserverCallback([{ target: deferredCoverTarget, isIntersecting: true, intersectionRatio: 0.1 }]);

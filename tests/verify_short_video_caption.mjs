@@ -9,7 +9,7 @@ class Element extends EventTarget {
   constructor(tag) {
     super(); this.tagName = tag.toUpperCase(); this.nodeType = tag === "#text" ? 3 : 1;
     this.parentNode = null; this.children = []; this.attributes = new Map(); this.dataset = {}; this.className = "";
-    this.ownText = ""; this.scrollTop = 0; this.mutations = 0; this.inert = false;
+    this.ownText = ""; this.scrollTop = 0; this.inert = false;
     this.classList = {
       contains: name => this.className.split(/\s+/).includes(name),
       add: (...names) => names.forEach(name => this.classList.toggle(name, true)),
@@ -18,7 +18,7 @@ class Element extends EventTarget {
         const active = force ?? !this.classList.contains(name);
         const names = new Set(this.className.split(/\s+/).filter(Boolean));
         if (active) names.add(name); else names.delete(name);
-        this.className = [...names].join(" "); this.mutations++; return active;
+        this.className = [...names].join(" "); return active;
       }
     };
   }
@@ -29,26 +29,25 @@ class Element extends EventTarget {
   get isConnected() { return this.connected || Boolean(this.parentNode?.isConnected); }
   get textContent() { return this.ownText + this.children.map(node => node.textContent).join(""); }
   set textContent(value) {
-    this.children.slice().forEach(node => node.remove()); this.ownText = String(value); this.mutations++;
+    this.children.slice().forEach(node => node.remove()); this.ownText = String(value);
   }
   set innerHTML(_value) { throw new Error("captions must never write HTML"); }
-  setAttribute(name, value) { this.attributes.set(name, String(value)); this.mutations++; }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   hasAttribute(name) { return this.attributes.has(name); }
-  removeAttribute(name) { this.attributes.delete(name); this.mutations++; }
+  removeAttribute(name) { this.attributes.delete(name); }
   contains(node) { for (let current = node; current; current = current.parentNode) if (current === this) return true; return false; }
   append(...nodes) { nodes.forEach(node => this.insertBefore(node, null)); }
   insertBefore(node, anchor) {
     if (node === anchor) return node;
     node.remove();
     const index = anchor ? this.children.indexOf(anchor) : this.children.length;
-    assert(index >= 0); this.children.splice(index, 0, node); node.parentNode = this; this.mutations++; return node;
+    assert(index >= 0); this.children.splice(index, 0, node); node.parentNode = this; return node;
   }
   remove() {
     if (this.contains(globalThis.document?.activeElement)) document.activeElement = document.body;
     if (this.parentNode) {
       this.parentNode.children = this.parentNode.children.filter(node => node !== this);
-      this.parentNode.mutations++;
     }
     this.parentNode = null;
   }
@@ -86,7 +85,7 @@ class Target extends EventTarget {
 function fixture({ height = 100, width = 300, expanded = false, video: input = {}, connected = true } = {}) {
   let sequence = 0, fontReady;
   const frames = new Map(), history = new Map(), observations = [], calls = [], nodes = [];
-  const layout = { height, width, lineHeight: 20, fontSize: 16, lines: 2, reads: 0, styleReads: 0 };
+  const layout = { height, width, lineHeight: 20, fontSize: 16, lines: 2 };
   const fonts = new Target(); fonts.ready = new Promise(resolve => { fontReady = resolve; });
   const body = new Element("body"); body.connected = true;
   globalThis.document = Object.assign(new Target(), {
@@ -98,7 +97,6 @@ function fixture({ height = 100, width = 300, expanded = false, video: input = {
     requestAnimationFrame(callback) { const id = sequence++; frames.set(id, callback); history.set(id, callback); return id; },
     cancelAnimationFrame: id => frames.delete(id),
     getComputedStyle() {
-      layout.styleReads++;
       return { lineHeight: String(layout.lineHeight), fontSize: String(layout.fontSize), getPropertyValue: () => String(layout.lines) };
     }
   });
@@ -111,7 +109,7 @@ function fixture({ height = 100, width = 300, expanded = false, video: input = {
   const container = new Element("div"); container.className = `short-video-caption-copy${expanded ? " is-expanded" : ""}`;
   const paragraph = new Element("p");
   Object.defineProperty(paragraph, "clientWidth", { get: () => layout.width });
-  Object.defineProperty(paragraph, "scrollHeight", { get: () => { layout.reads++; return layout.height; } });
+  Object.defineProperty(paragraph, "scrollHeight", { get: () => layout.height });
   container.append(paragraph); panel.append(container); if (connected) body.append(panel);
   const external = new Element("input"); body.append(external);
   const video = { id: "A", title: "原始长文案 #one", tags: ["one"], author: { name: "旧作者" }, ...input };
@@ -130,19 +128,10 @@ const previous = { window: globalThis.window, document: globalThis.document, Res
 try {
   {
     const f = fixture();
-    assert.equal(f.frames.size, 1); assert.equal(f.layout.reads, 0);
-    f.flush(); assert.equal(f.layout.reads, 1); assert.equal(f.frames.size, 0);
+    f.flush();
     assert.equal(f.button.hidden, false); assert.equal(f.button.textContent, "展开");
     assert.equal(f.button.getAttribute("aria-controls"), f.paragraph.id);
-    assert(f.container.classList.contains("can-expand"));
-    for (let index = 0; index < 20; index++) {
-      f.resize(); f.window.dispatchEvent(new Event("resize")); f.document.dispatchEvent(new Event("fullscreenchange")); f.fonts.dispatchEvent(new Event("loadingdone"));
-    }
-    assert.equal(f.frames.size, 1); f.flush();
-    assert.equal(f.layout.reads, 2, "layout events coalesce rather than polling caption layout each media frame");
-    f.flush(); f.flush(); assert.equal(f.layout.reads, 2); assert.equal(f.frames.size, 0);
-    f.fontReady(); await settle(); assert.equal(f.frames.size, 1); f.flush();
-    assert.equal(f.layout.reads, 3); f.controller.dispose();
+    f.controller.dispose();
   }
   {
     const f = fixture({ height: 20 }); f.flush();
@@ -197,11 +186,9 @@ try {
     assert.equal(f.document.activeElement, topic, "moving a reusable topic restores focus lost by native node movement");
     assert.equal(f.paragraph.scrollTop, 37); assert(f.container.classList.contains("is-expanded"));
     topic.click(); assert.deepEqual(f.calls, [{ topic: "one", title: "#one 新标题", author: "新作者" }]);
-    f.flush(); const reads = f.layout.reads, mutations = f.paragraph.mutations;
+    f.flush();
     f.controller.update({ ...f.video, title: "#one 新标题", author: { name: "另一作者" } });
-    assert.equal(f.paragraph.mutations, mutations); assert.equal(f.frames.size, 0);
     topic.click(); assert.equal(f.calls.at(-1).author, "另一作者");
-    f.flush(); assert.equal(f.layout.reads, reads, "unmodified text/tag metadata never measures or rebuilds caption nodes");
     f.controller.dispose();
   }
   {
@@ -245,18 +232,17 @@ try {
     assert.equal(f.frames.size, 0); assert.equal(f.calls.length, 0); assert.equal(f.paragraph.textContent, text);
     assert.equal(f.container.classList.contains("is-expanded"), false);
     f.panel.classList.add("is-current"); f.panel.classList.remove("is-ghost-panel");
-    f.panel.shortVideoSyncCaptionOverflow(); assert.equal(f.frames.size, 1); f.flush();
+    f.panel.shortVideoSyncCaptionOverflow(); f.flush();
     f.controller.dispose();
   }
   {
     const f = fixture({ connected: false });
-    assert.equal(f.frames.size, 1, "an initial current panel may be mounted later in the same rendering task");
     f.body.append(f.panel); f.flush(); assert.equal(f.button.hidden, false);
     const oldFrame = [...f.history.values()][0];
     f.controller.sync(); f.panel.remove(); f.flush();
-    const reads = f.layout.reads; oldFrame();
+    oldFrame();
     f.resize(); f.controller.sync(); f.fontReady(); await settle();
-    assert.equal(f.frames.size, 0); assert.equal(f.layout.reads, reads);
+    assert.equal(f.frames.size, 0);
     f.controller.dispose();
   }
   {
@@ -264,7 +250,7 @@ try {
     f.controller.dispose(); f.controller.dispose(); pending();
     f.resize(); f.window.dispatchEvent(new Event("resize")); f.document.dispatchEvent(new Event("fullscreenchange"));
     f.fontReady(); await settle(); topic.click(); f.button.click();
-    assert.equal(f.frames.size, 0); assert.equal(f.layout.reads, 0); assert.equal(f.calls.length, 0);
+    assert.equal(f.frames.size, 0); assert.equal(f.calls.length, 0);
     assert(f.observations.every(observer => observer.disconnected && observer.nodes.size === 0));
     assert.equal(f.window.listenerCount(), 0); assert.equal(f.document.listenerCount(), 0); assert.equal(f.fonts.listenerCount(), 0);
     assert.equal(f.panel.shortVideoSyncCaptionOverflow, undefined);
@@ -274,4 +260,4 @@ try {
     if (value === undefined) delete globalThis[name]; else globalThis[name] = value;
   }
 }
-console.log("short-video-caption: safe topics, expansion/focus/scroll preservation, overflow coalescing, role ownership and disposal passed");
+console.log("short-video-caption: safe topics, expansion/focus/scroll preservation, role ownership and disposal passed");

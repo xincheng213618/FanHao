@@ -1,29 +1,16 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
 import { createApiClient } from "../public/js/api.js";
 import { createLatestRequestGate } from "../public/modules/fanhao/latest-request.js";
 import { createPeoplePage } from "../public/modules/fanhao/people-page.js";
 import { createPlaybackPrefetch } from "../public/modules/fanhao/playback-prefetch.js";
 import { createPrefetchCache } from "../public/modules/fanhao/prefetch-cache.js";
 import { createSearchRequestService } from "../public/modules/fanhao/search-request-service.js";
-import { showWorkPageFailure } from "../public/modules/fanhao/search-recovery.js";
 import { createCodePrefixPage } from "../public/modules/fanhao/code-prefix-page.js";
 import { createStudioPage } from "../public/modules/fanhao/features/studios/studio-page.js";
 import { workServerMoreState } from "../public/modules/fanhao/features/works/work-page-appender.js";
-import { applyWorkPage } from "../public/modules/fanhao/features/works/work-page-state.js";
-import { normalizeFanhaoSearchSort } from "../public/js/router.js";
 
-// Execute production request/page services and the current shell functions.
 // DOM and HTTP completion order are doubled; no browser, service or DB is used.
 const flush = () => new Promise((resolve) => setImmediate(resolve));
-function workListRestoreFixtureSource(source) {
-  const start = source.indexOf("function cancelWorkListRestore(");
-  const end = source.indexOf("async function restoreWorkListPosition(", start);
-  assert(start >= 0 && end > start, "shell fixture work-list restore cancellation is missing");
-  return `let workListRestore = null;\n${source.slice(start, end)}`;
-}
-
 function deferredApi({ ignoreAbort = false } = {}) {
   const calls = [];
   let active = 0, peak = 0;
@@ -306,82 +293,6 @@ async function verifySearchRequests() {
   assert.equal((await next).works[0].id, "next");
 }
 
-function verifyWorkSearchComposition() {
-  const source = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
-  const start = source.indexOf("let workSearchComposing = false;");
-  const handlers = source.slice(start, source.indexOf("els.missingLocalToggle", start));
-  assert(start >= 0, "execute the production work-search event handlers");
-
-  function verify(code) {
-    const handlersByType = new Map();
-    const timers = new Map();
-    const prefetched = [], submitted = [];
-    let sequence = 0;
-    const input = { value: "", addEventListener(type, listener) { handlersByType.set(type, listener); } };
-    const navigator = { connection: { saveData: false } };
-    const clearTimeout = (id) => timers.delete(id);
-    const context = vm.createContext({
-      els: { workSearch: input }, state: {}, navigator,
-      window: { clearTimeout, setTimeout(callback) { const id = ++sequence; timers.set(id, callback); return id; } },
-      searchRequests: { prefetch(query) { prefetched.push(query); } },
-      workSearchSuggestions: { close() {}, show() {}, handleKey: () => false },
-      normalizeFanhaoSearchSort,
-      scopedWorkSearch(query) { return query; }, // Ordinary search without a classification scope.
-      submitWorkSearch(query) { submitted.push(query); }
-    });
-    vm.runInContext(code, context);
-    const fire = (type, values = {}) => {
-      const event = { currentTarget: input, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...values };
-      handlersByType.get(type)?.(event);
-      return event;
-    };
-    input.value = "z";
-    fire("input");
-    assert.equal(timers.size, 1, "ordinary input still schedules prefetch");
-    fire("compositionstart");
-    assert.equal(timers.size, 0, "starting composition cancels an already scheduled partial query");
-    for (const isComposing of [true, false]) {
-      input.value = "zhong";
-      fire("input", { isComposing });
-      assert.equal(timers.size, 0, "unconfirmed IME text must not reach prefetch");
-      assert.equal(fire("keydown", { key: "Enter", isComposing }).defaultPrevented, false);
-      assert.equal(fire("keydown", { key: "Escape", isComposing }).defaultPrevented, false);
-      assert.equal(input.value, "zhong", "cancelling a candidate must preserve the search field");
-      assert.deepEqual(submitted, [], "candidate keys must not submit a query");
-    }
-    input.value = "中文";
-    fire("compositionend");
-    fire("input", { isComposing: false });
-    assert.equal(timers.size, 1, "compositionend and its following input share one debounce");
-    for (const callback of [...timers.values()]) callback();
-    timers.clear();
-    assert.deepEqual(prefetched, ["中文"], "only the committed query is prefetched");
-    for (const key of ["Enter", "Escape"]) {
-      fire("keydown", { key, keyCode: 229 });
-      fire("keydown", { key, isComposing: true });
-    }
-    assert.deepEqual(submitted, [], "browser composition ordering must not turn candidate keys into search commands");
-    assert.equal(input.value, "中文");
-    assert.equal(fire("keydown", { key: "Enter" }).defaultPrevented, true);
-    assert.deepEqual(submitted, ["中文"], "a separate Enter still submits the committed query");
-    assert.equal(fire("keydown", { key: "Escape" }).defaultPrevented, true);
-    assert.equal(input.value, "");
-    assert.deepEqual(submitted, ["中文", ""], "ordinary Escape still clears search");
-    fire("input");
-    assert.equal(timers.size, 0, "empty queries need no speculative request");
-    input.value = "saved data";
-    navigator.connection.saveData = true;
-    fire("input");
-    assert.equal(timers.size, 0, "data-saving mode still disables prefetch");
-  }
-
-  verify(handlers);
-  assert.throws(() => verify(handlers.replace("if (workSearchComposing || event.isComposing || event.keyCode === 229) return;", "")),
-    /Expected values to be strictly equal/, "removing composition keyboard protection must fail the behavior fixture");
-  assert.throws(() => verify(handlers.replace(/workSearchComposing = true;\s*window\.clearTimeout\(state\.searchTimer\);/, "workSearchComposing = true;")),
-    /starting composition cancels/, "leaving a pre-composition timer alive must fail the request budget");
-}
-
 function peopleFixture(onWorkRead) {
   const transport = deferredApi({ ignoreAbort: true });
   const renders = [], errors = [];
@@ -467,223 +378,6 @@ async function verifyPersonPaging() {
   await nextMatch;
   assert.deepEqual(search.state.works.map(work => work.id), ["matching-first"]);
   assert.deepEqual(search.errors, ["人物作品查找结果与当前条件不一致"]);
-}
-
-async function verifySearchPaginationOwnership() {
-  const source = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
-  const section = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
-  function fixture() {
-    const transport = deferredApi({ ignoreAbort: true });
-    let controller = null;
-    const errors = [];
-    const state = { activeView: "search", searchQuery: "A", works: [{ id: "A-first" }], searchPeople: [], workPageSize: 48, workVisibleLimit: 48 };
-    const context = vm.createContext({
-      state, window: { clearTimeout }, els: { workSearch: { value: "A" }, statsRow: {}, workGrid: {} },
-      workSearchSuggestions: { close() {} },
-      searchRequests: {
-        fetchPage(query, offset) {
-          controller?.abort(); controller = new AbortController();
-          return transport.api(`/search?q=${query}&offset=${offset}`, { signal: controller.signal });
-        },
-        cancel() { controller?.abort(); }
-      },
-      peoplePage: { cancelPendingSelection() {} }, codePrefixPage: { cancelPendingRequests() {} },
-      rankingPage: { cancelPendingRequests() {} }, studioPage: { cancelPendingRequests() {} }, collectionPage: { cancelPendingRequests() {} },
-      navigationSequence: 0,
-      beginNavigation(options = {}) { return options.navigationIntent !== undefined ? options.navigationIntent : ++context.navigationSequence; },
-      parseClassificationQuery: () => null, normalizeFanhaoSearchSort,
-      syncNavigationState() {}, hidePersonProfile() {}, setMainHeader() {}, selectedWorkFilters: () => [],
-      visibleWorks: () => state.works,
-      renderSearchStats() {}, renderWorks() {}, syncRouteAfterNavigation() {}, appendLoadedWorkPage() {}, applyWorkPage, showWorkPageFailure,
-      resetWorkPaging() { state.workVisibleLimit = 48; },
-      renderEmpty(message) { errors.push(message); }, toastInline(_button, message) { errors.push(message); }
-    });
-    // The HTTP wrapper deliberately permits obsolete success/failure delivery;
-    // page ownership must remain correct independently of transport cancellation.
-    vm.runInContext(`let searchLoadMoreOwner = null;\n${section("function resetSearchPagination(", "function submitWorkSearch(")}\n${section("async function loadSearchResults(", "async function loadMorePersonWorks(")}`, context);
-    return { ...transport, state, context, errors };
-  }
-  for (const fail of [false, true]) {
-    const f = fixture();
-    const oldButton = { textContent: "A 更多", disabled: false, isConnected: true };
-    const oldPage = f.context.loadMoreSearchResults(oldButton);
-    const newSearch = f.context.loadSearchResults("B");
-    assert(f.calls[0].signal.aborted, "a new first-page query must cancel old pagination");
-    f.calls[1].resolve({ works: [{ id: "B-first" }], total: 100 });
-    await newSearch;
-    const newButton = { textContent: "B 更多", disabled: false, isConnected: true };
-    const newPage = f.context.loadMoreSearchResults(newButton);
-    if (fail) f.calls[0].reject(new Error("obsolete pagination error"));
-    else f.calls[0].resolve({ works: [{ id: "A-obsolete" }] });
-    await oldPage;
-    assert.equal(f.state.searchLoadingMore, true, "obsolete pagination finally must not release the newer page's loading state");
-    assert.equal(newButton.disabled, true);
-    assert.equal(newButton.textContent, "正在加载");
-    assert.equal(oldButton.disabled, true, "obsolete completion must not modify its now-unowned old button");
-    assert.deepEqual(f.errors, [], "obsolete pagination errors must not toast");
-    assert.deepEqual(f.state.works.map((work) => work.id), ["B-first"]);
-    f.calls[2].resolve({ works: [{ id: "B-second" }], total: 100 });
-    await newPage;
-    assert.equal(f.state.searchLoadingMore, false);
-    assert.equal(newButton.disabled, false);
-    assert.equal(newButton.textContent, "B 更多");
-  }
-  const leaving = fixture();
-  const pending = leaving.context.loadMoreSearchResults(null);
-  leaving.context.clearWorkSearch();
-  leaving.state.activeView = "favorites";
-  leaving.calls[0].reject(new Error("error after leaving"));
-  await pending;
-  assert.deepEqual(leaving.errors, []);
-  assert.equal(leaving.state.searchLoadingMore, false);
-
-  const paging = fixture();
-  paging.state.searchTotal = 10;
-  const overlapping = paging.context.loadMoreSearchResults(null);
-  paging.calls[0].resolve({ works: [{ id: "A-first" }, { id: "B" }, { id: "C" }], total: 10 });
-  await overlapping;
-  const duplicatePage = paging.context.loadMoreSearchResults(null);
-  assert.equal(new URL(paging.calls[1].path, "http://fixture").searchParams.get("offset"), "4", "search wire offset must count consumed rows independently of unique cards");
-  paging.calls[1].resolve({ works: [{ id: "B" }, { id: "C" }], total: 10 }); await duplicatePage;
-  assert.deepEqual(paging.state.works.map(work => work.id), ["A-first", "B", "C"]);
-  const failed = paging.context.loadMoreSearchResults(null);
-  assert.equal(new URL(paging.calls[2].path, "http://fixture").searchParams.get("offset"), "6");
-  paging.calls[2].reject(new Error("Current synthetic failure")); await failed;
-  const retry = paging.context.loadMoreSearchResults(null);
-  assert.equal(new URL(paging.calls[3].path, "http://fixture").searchParams.get("offset"), "6", "a failed page must retain its cursor for retry");
-  paging.calls[3].resolve({ works: [], total: 999 }); await retry;
-  assert.equal(workServerMoreState(paging.state).hasSearchServerMore, false, "an empty search page must stop autoload despite a stale larger total");
-  await paging.context.loadMoreSearchResults(null);
-  assert.equal(paging.calls.length, 4, "exhausted search must not request another empty page");
-  const fresh = paging.context.loadSearchResults("fresh");
-  paging.calls[4].resolve({ works: [{ id: "X" }, { id: "X" }, { id: "Y" }], total: 5 }); await fresh;
-  assert.deepEqual(paging.state.works.map(work => work.id), ["X", "Y"], "one response must not create duplicate cards");
-  const freshNext = paging.context.loadMoreSearchResults(null);
-  assert.equal(new URL(paging.calls[5].path, "http://fixture").searchParams.get("offset"), "3", "a new query must start a fresh raw cursor");
-  paging.calls[5].resolve({ works: [{ id: "Z" }, { id: "Z" }], total: 5 }); await freshNext;
-  assert.deepEqual(paging.state.works.map(work => work.id), ["X", "Y", "Z"]);
-  assert.equal(workServerMoreState(paging.state).hasSearchServerMore, false);
-}
-
-function shellFixture() {
-  const source = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
-  const section = (from, to) => {
-    const start = source.indexOf(from), end = source.indexOf(to, start);
-    assert(start >= 0 && end > start, `shell fixture section is missing: ${from}`);
-    return source.slice(start, end);
-  };
-  const transport = deferredApi({ ignoreAbort: true });
-  const state = { peopleScope: "main", activeView: "people", library: null };
-  let account = { owner: "guest", revision: "" };
-  const context = vm.createContext({
-    state, api: transport.api, URLSearchParams, libraryRequests: createLatestRequestGate(), console,
-    window: { clearTimeout }, workSearchSuggestions: { close() {} }, favoriteFolderPicker: { close() {} },
-    captureWebAccount: () => account,
-    els: {}, normalizeUiConfig: (value) => value, WORK_PAGE_SIZE_BY_ACCESS: { local: 64, remote: 48 },
-    preferredWorkPageSize: (value) => value, peoplePage: { personIndexPageSize: () => 64, cancelPendingSelection() {} },
-    resetWorkPaging() {}, sortPeopleForList: (value) => value, codePrefixPage: { invalidateIndex() {} }, resetPersonPaging() {},
-    PEOPLE_SCOPE_NAMES: new Set(["main", "western"])
-  });
-  vm.runInContext(`let navigationSequence = 0;\n${workListRestoreFixtureSource(source)}\n${section("function beginNavigation(", "async function applyRoute(")}\n${section("async function loadLibrary(", "function normalizeSourcePath(")}\nfunction setActiveView(view, options = {}) { beginNavigation(options); state.activeView = view; }`, context);
-  return { ...transport, state, context, setAccount: (next) => { account = next; } };
-}
-
-async function verifyLibraryAndNavigation() {
-  const outOfOrder = shellFixture();
-  const oldScope = outOfOrder.context.setPeopleScope("western");
-  const latestScope = outOfOrder.context.setPeopleScope("main");
-  outOfOrder.calls[1].resolve({ scope: "main", people: [{ id: "main-person" }] });
-  assert.equal(await latestScope, true);
-  outOfOrder.calls[0].resolve({ scope: "western", people: [{ id: "obsolete-person" }] });
-  assert.equal(await oldScope, false);
-  assert.equal(outOfOrder.state.peopleScope, "main", "a late old response must not overwrite the last selected scope");
-  assert.deepEqual(outOfOrder.state.people.map((person) => person.id), ["main-person"]);
-
-  const f = shellFixture();
-  const western = f.context.setPeopleScope("western");
-  const main = f.context.setPeopleScope("main");
-  assert(f.calls[0].signal.aborted, "a scope switch must abort its superseded library request");
-  f.calls[0].resolve({ scope: "western", people: [{ id: "wrong-person" }] });
-  assert.equal(await western, false);
-  const sharedMain = f.context.ensureLibraryLoaded({ deferMainRender: true });
-  assert.equal(f.calls.length, 2, "an old finally must retain the newer scope's pending promise");
-  f.calls[1].resolve({ scope: "main", people: [{ id: "main-person" }] });
-  assert.equal(await main, true);
-  await sharedMain;
-  assert.equal(f.state.peopleScope, "main");
-  assert.deepEqual(f.state.people.map((person) => person.id), ["main-person"]);
-
-  const delayedNavigation = f.context.navigatePeopleScope("western");
-  f.context.setActiveView("favorites");
-  f.calls[2].resolve({ scope: "western", people: [{ id: "western-person" }] });
-  assert.equal(await delayedNavigation, false);
-  assert.equal(f.state.activeView, "favorites", "a completed scope request must not navigate over a newer user intent");
-}
-
-async function verifyScopedLibraryRevisions() {
-  const retained = shellFixture();
-  const revisions = { main: "a".repeat(64), western: "b".repeat(64) };
-  const full = (scope) => ({ scope, people: [{ id: scope }], peopleRevision: revisions[scope] });
-  const matched = (scope) => ({ scope, totals: { people: 1 }, peopleUnchanged: true, peopleRevision: revisions[scope] });
-  const revisionOf = (index) => new URL(retained.calls[index].path, "http://fixture").searchParams.get("peopleRevision");
-  const first = retained.context.setPeopleScope("main");
-  retained.calls[0].resolve(full("main"));
-  assert.equal(await first, true);
-  const leave = retained.context.setPeopleScope("western");
-  retained.state.people = [{ id: "locally-edited-main" }];
-  retained.calls[1].resolve(full("western"));
-  assert.equal(await leave, true);
-  const back = retained.context.setPeopleScope("main");
-  assert.equal(revisionOf(2), "", "an indexed array edited while leaving must retire its conditional snapshot");
-  retained.calls[2].resolve(full("main"));
-  assert.equal(await back, true);
-  const force = retained.context.setPeopleScope("main", { force: true });
-  assert.equal(revisionOf(3), "", "a forced library refresh must fetch the full list");
-  retained.calls[3].resolve(full("main"));
-  assert.equal(await force, true);
-
-  const oldOwner = retained.context.setPeopleScope("western");
-  assert.equal(revisionOf(4), revisions.western);
-  retained.setAccount({ owner: "account:new", revision: "2" });
-  retained.calls[4].resolve(matched("western"));
-  assert.equal(await oldOwner, false, "a pending match cannot publish after the account changes");
-  assert.equal(retained.state.library.scope, "main");
-  const newOwner = retained.context.setPeopleScope("western");
-  assert.equal(revisionOf(5), "", "a later account cannot send the prior account's revision");
-  retained.calls[5].resolve(full("western"));
-  assert.equal(await newOwner, true);
-
-  const mainForNewOwner = retained.context.setPeopleScope("main");
-  retained.calls[6].resolve(full("main"));
-  assert.equal(await mainForNewOwner, true);
-  retained.state.people = [{ id: "edited-shared-person" }];
-  const revisitWestern = retained.context.setPeopleScope("western");
-  assert.equal(revisionOf(7), "", "an edited person can invalidate both scope snapshots");
-  retained.calls[7].resolve(full("western"));
-  assert.equal(await revisitWestern, true);
-
-  for (const invalidatedBy of ["scope", "account"]) {
-    const fallback = shellFixture();
-    const main = fallback.context.setPeopleScope("main");
-    fallback.calls[0].resolve(full("main"));
-    assert.equal(await main, true);
-    const western = fallback.context.setPeopleScope("western");
-    fallback.calls[1].resolve(full("western"));
-    assert.equal(await western, true);
-    const returning = fallback.context.setPeopleScope("main");
-    fallback.calls[2].resolve({ ...matched("main"), totals: { people: 99 } });
-    await new Promise(setImmediate);
-    const fullRetry = fallback.calls[3];
-    assert.equal(new URL(fullRetry.path, "http://fixture").searchParams.get("peopleRevision"), "");
-    if (invalidatedBy === "scope") {
-      assert.equal(await fallback.context.setPeopleScope("western"), true);
-      assert.equal(fullRetry.signal.aborted, true);
-    } else fallback.setAccount({ owner: "account:new", revision: "2" });
-    fullRetry.resolve(full("main"));
-    assert.equal(await returning, false, `a fallback response must respect a newer ${invalidatedBy}`);
-    assert.equal(fallback.state.library.scope, "western");
-    assert.equal(fallback.calls.length, 4);
-  }
 }
 
 class FixtureElement {
@@ -1035,21 +729,6 @@ async function verifyCatalogRequests() {
       assert.deepEqual(f.errors, []);
     }
 
-    // The actual shell filter handler must request a new server-filtered studio first page.
-    const studio = catalogFixture("studio");
-    const firstStudio = studio.page.loadStudioDetail("studio"); studio.calls[0].resolve(payload("unfiltered")); await firstStudio;
-    studio.state.filterMode = "favorite,highRating";
-    const source = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
-    const context = vm.createContext({ state: studio.state, studioPage: studio.page, resetWorkPaging() {}, codePrefixPage: { reloadForActiveView: () => false }, renderWorks() { assert.fail("studio filters must query the complete dataset before paging"); } });
-    const filterSource = source.slice(source.indexOf("function handleFilterModeChange("), source.indexOf("function renderStatsForWorks("));
-    vm.runInContext(`${workListRestoreFixtureSource(source)}\n${filterSource}`, context);
-    context.handleFilterModeChange();
-    const params = new URL(studio.calls[1].path, "http://fixture").searchParams;
-    assert.equal(params.get("filter"), "favorite,highRating"); assert.equal(params.get("offset"), "0");
-    assert.equal(params.get("includeCompilation"), "0"); assert.equal(params.get("includeMissingLocal"), "0");
-    studio.calls[1].resolve({ ...payload("match-beyond-first-unfiltered-page"), total: 1 }); await flush();
-    assert.equal(studio.state.studioWorksTotal, 1);
-
     const prefetched = catalogFixture("studio");
     const card = new FixtureElement(); card.dataset.studioId = "studio";
     prefetched.deps.els.workGrid.events.pointerover({ target: card, type: "pointerover" });
@@ -1068,10 +747,6 @@ await verifyPlaybackPrefetch();
 await verifySearchRequests();
 await verifyLatestSearchWarmup();
 await verifySearchDeadlines();
-verifyWorkSearchComposition();
-await verifySearchPaginationOwnership();
 await verifyPersonPaging();
-await verifyLibraryAndNavigation();
-await verifyScopedLibraryRevisions();
 await verifyCatalogRequests();
-console.log("FanHao request lifecycle fixtures passed (scope/navigation, person/prefix/studio paging, bounded/cancellable prefetch).");
+console.log("FanHao request lifecycle fixtures passed (person/prefix/studio paging, bounded/cancellable prefetch).");

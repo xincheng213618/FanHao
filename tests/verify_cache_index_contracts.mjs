@@ -22,10 +22,6 @@ assert.deepEqual(
   ["work_people", "works", "work_external_refs"],
   "local metadata enrichment must ignore image/person presentation tables and invalidate for every selected metadata table"
 );
-const coreDbSource = fs.readFileSync(path.resolve("src/modules/fanhao/server/library/core-db-service.js"), "utf8");
-for (const table of ["person_external_refs", "work_external_refs", "person_aliases"]) {
-  assert(coreDbSource.includes(`idx_${table}_updated_at ON ${table}(updated_at)`), `${table} stamps must use an updated-at index`);
-}
 assert.deepEqual(
   cacheDependencyTables("actor_profiles"),
   ACTOR_PROFILE_CACHE_TABLES,

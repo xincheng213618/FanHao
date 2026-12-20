@@ -1,16 +1,8 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import { fixture as galleryFixture } from "./verify_short_video_gallery_metadata.mjs";
 
 // Exercise the actual gallery factory with deferred native audio requests. The
 // shared controlled DOM uses synthetic media, timers and frames only.
-const helpersFile = new URL("./verify_short_video_gallery_metadata.mjs", import.meta.url);
-let helpers = fs.readFileSync(helpersFile, "utf8");
-helpers = helpers.slice(0, helpers.indexOf("\n{\n  const f = fixture();"));
-helpers = helpers.replace("clearPlayerSoundBlocked() {}", 'clearPlayerSoundBlocked: stage => stage?.classList.remove("is-sound-blocked")');
-helpers = helpers.replace("markPlayerSoundBlocked() {}", 'markPlayerSoundBlocked: stage => stage?.classList.add("is-sound-blocked")');
-helpers = helpers.replace(/from "(\.\.\/public\/[^\"]+)"/g, (_, relative) => `from "${new URL(relative, helpersFile).href}"`);
-const loadFixture = async (source = helpers) => (await import(`data:text/javascript;base64,${Buffer.from(`${source}\nexport { fixture };`).toString("base64")}`)).fixture;
-const galleryFixture = await loadFixture();
 const settle = async () => { for (let index = 0; index < 16; index++) await Promise.resolve(); };
 const localSound = { localAvailable: true, previewUrl: "/fixture/background" };
 const denied = () => new DOMException("autoplay denied", "NotAllowedError");

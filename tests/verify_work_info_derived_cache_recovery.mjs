@@ -10,14 +10,12 @@ import { createWorkInfoCacheFixture, createWorkInfoDatabase, codeKey, looseCodeK
 // Real provider, presenter, composition and consumers over private SQLite.
 // The negative removes only these consumers' read-status dependency.
 const args = process.argv.slice(2);
-assert.ok(args.every(value => ["--legacy-derived", "--collections-only"].includes(value)));
-const legacy = args.includes("--legacy-derived");
 const owners = [], warnings = [], warn = console.warn;
 console.warn = (...values) => warnings.push(values);
 let comparisons = 0, cases = 0;
 try {
   if (!args.includes("--collections-only")) {
-    if (!legacy) await verifyCoverStateRoutes();
+    await verifyCoverStateRoutes();
     for (const phase of ["prepare", "all"]) {
       for (const reader of [owner => codeSnapshot(owner), owner => owner.code.workCodeKeys(owner.works[0]),
         owner => [...owner.code.keySetForWorks(owner.works)]]) {
@@ -146,7 +144,7 @@ function equal(actual, expected, message) {
   assert.deepEqual(actual, expected, message);
   assert.equal(JSON.stringify(actual), JSON.stringify(expected), message); comparisons++;
 }
-function fixture({ count = 2, status = !legacy, readLooseCodeKey = looseCodeKey } = {}) {
+function fixture({ count = 2, status = true, readLooseCodeKey = looseCodeKey } = {}) {
   const owner = createWorkInfoCacheFixture({ count }); owners.push(owner);
   const readStatus = status ? owner.info.withReadStatus : undefined;
   owner.code = createWorkCodeIndexService({ getLibrary: () => owner.library, getStamp: () => owner.state.stamp,

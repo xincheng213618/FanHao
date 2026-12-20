@@ -90,6 +90,9 @@ function fixture() {
   };
 }
 
+export { fixture, pageFunction };
+
+if (import.meta.main) {
 const mediaState = player => ({ src: player.src, time: player.currentTime, paused: player.paused, muted: player.muted,
   plays: player.playCalls, pauses: player.pauseCalls, loads: player.loadCalls });
 {
@@ -185,3 +188,4 @@ const mediaState = player => ({ src: player.src, time: player.currentTime, pause
 }
 
 console.log("short-video-adjacent-visibility: hidden timer/frame invalidation, active playback preservation and fresh visible/promoted ownership passed");
+}

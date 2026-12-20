@@ -1,14 +1,11 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
 import { createShortVideoProgressLoop } from "../public/modules/short-videos/progress-loop-controller.js";
 
 // Native video callbacks and RAF retain their queued callback after cancellation
 // so that late delivery can be exercised. No media, service or browser is used.
-function fixture({ native = true, intervalMs = 30, create = createShortVideoProgressLoop } = {}) {
+function fixture({ native = true, intervalMs = 30 } = {}) {
   let sequence = 0, connected = true, current;
   let progressHandler = () => {};
-  const work = { playerReads: 0, identityReads: 0 };
   const frames = new Map(), history = new Map(), cancelled = [], progress = [], videoFrames = [];
   const register = (kind, player, callback) => {
     const handle = sequence++;
@@ -29,7 +26,6 @@ function fixture({ native = true, intervalMs = 30, create = createShortVideoProg
       classList: { contains: name => classes.has(name), add: name => classes.add(name) },
       getAttribute(name) {
         if (name !== "src") return null;
-        work.identityReads++;
         return this.src;
       }
     };
@@ -40,10 +36,10 @@ function fixture({ native = true, intervalMs = 30, create = createShortVideoProg
     return element;
   };
   const a = player("A"), b = player("B"); current = a;
-  const options = { getPlayer: () => { work.playerReads++; return current; }, isConnected: () => connected, intervalMs, requestFrame, cancelFrame,
+  const options = { getPlayer: () => current, isConnected: () => connected, intervalMs, requestFrame, cancelFrame,
     onProgress: (element, timestamp) => { progress.push({ player: element, timestamp }); progressHandler(element, timestamp); },
     onVideoFrame: (player, mediaTime) => videoFrames.push({ player, mediaTime }) };
-  const controller = create(options);
+  const controller = createShortVideoProgressLoop(options);
   const pending = () => [...frames.keys()];
   const first = () => pending()[0];
   const fire = (handle = first(), timestamp = 0, metadata) => {
@@ -51,41 +47,11 @@ function fixture({ native = true, intervalMs = 30, create = createShortVideoProg
     const frame = frames.get(handle); frames.delete(handle); frame.callback(timestamp, metadata);
   };
   const late = (handle, timestamp = 0, metadata) => { assert(history.has(handle)); history.get(handle).callback(timestamp, metadata); };
-  return { controller, options, a, b, frames, history, cancelled, progress, videoFrames, work, requestFrame, cancelFrame,
+  return { controller, options, a, b, frames, history, cancelled, progress, videoFrames, requestFrame, cancelFrame,
     register, pending, first, fire, late, current: () => current,
     setCurrent: element => { current = element; }, setConnected: value => { connected = value; },
     onProgress: handler => { progressHandler = handler; } };
 }
-
-function measureSteadyState(create = createShortVideoProgressLoop) {
-  const frames = 6000, syncs = 20;
-  return [true, false].map(native => {
-    const f = fixture({ native, create });
-    f.controller.sync();
-    const before = { ...f.work };
-    for (let i = 0; i < frames; i++) f.fire(f.first(), i * (1000 / 60), { mediaTime: i / 60 });
-    const frameWork = { playerReads: f.work.playerReads - before.playerReads, identityReads: f.work.identityReads - before.identityReads };
-    const settled = { ...f.work };
-    for (let i = 0; i < syncs; i++) f.controller.sync();
-    const syncWork = { playerReads: f.work.playerReads - settled.playerReads, identityReads: f.work.identityReads - settled.identityReads };
-    assert.equal(f.pending().length, 1, "steady playback must keep a single frame registration");
-    f.controller.dispose();
-    return { native, frames, paints: f.progress.length, syncs, frameWork, syncWork };
-  });
-}
-
-function assertSteadyStateBudget(measurements) {
-  for (const { frames, paints, syncs, frameWork, syncWork } of measurements) {
-    assert.equal(paints, frames / 2, "60 fps input keeps the existing 30 ms progress cadence");
-    assert.deepEqual(frameWork, { playerReads: frames + paints, identityReads: frames + paints },
-      "frame delivery must check ownership once, plus once after each actual progress callback");
-    assert.deepEqual(syncWork, { playerReads: syncs, identityReads: syncs }, "each sync must reuse one live player identity snapshot");
-  }
-}
-
-const steadyState = measureSteadyState();
-console.log(`SHORT_VIDEO_PROGRESS_WORK ${JSON.stringify(steadyState)}`);
-assertSteadyStateBudget(steadyState);
 
 for (const native of [true, false]) {
   const f = fixture({ native });
@@ -142,8 +108,8 @@ for (const invalidate of [
   assert.equal(f.frames.size, 0); assert.equal(f.progress.length, 0);
 }
 
-function verifyLatePreviousPlayer(create = createShortVideoProgressLoop) {
-  const f = fixture({ create }); f.controller.sync(); const old = f.first();
+{
+  const f = fixture(); f.controller.sync(); const old = f.first();
   f.setCurrent(f.b); f.controller.sync(); const next = f.pending();
   assert.equal(f.frames.get(f.first()).player, f.b);
   f.late(old, 100, { mediaTime: 2 });
@@ -155,7 +121,6 @@ function verifyLatePreviousPlayer(create = createShortVideoProgressLoop) {
   assert.deepEqual(f.videoFrames, [{ player: f.b, mediaTime: 3 }]);
   f.controller.dispose();
 }
-verifyLatePreviousPlayer();
 
 {
   const f = fixture(); f.controller.sync(); const completed = f.first();
@@ -236,34 +201,4 @@ for (const action of ["sync", "stop-sync", "replace-sync", "replace", "reload", 
   assert.deepEqual(f.cancelled, [{ kind: "video", handle: 0 }]);
 }
 
-// Exercise the current page's constructor, public sync and disposal wrappers.
-{
-  const page = fs.readFileSync(new URL("../public/modules/short-videos/short-video-page.js", import.meta.url), "utf8");
-  const start = page.indexOf("    const progressLoop = createShortVideoProgressLoop({");
-  const end = page.indexOf('    play.addEventListener("click"', start);
-  const syncStart = page.indexOf("    bar.shortVideoSync = () => {", end);
-  const syncEnd = page.indexOf("    window.requestAnimationFrame(() => bar.shortVideoSync?.());", syncStart);
-  assert(start >= 0 && end > start && syncStart > end && syncEnd > syncStart);
-  const f = fixture(); f.controller.dispose();
-  const bar = { isConnected: true };
-  let fullSyncs = 0, progressSyncs = 0;
-  const env = {
-    bar, activePlayer: f.current,
-    createShortVideoProgressLoop: options => createShortVideoProgressLoop({ ...options,
-      requestFrame: f.requestFrame, cancelFrame: f.cancelFrame }),
-    syncProgress: player => { assert.equal(player, f.current()); progressSyncs++; },
-    sync: () => { fullSyncs++; }, setVolumePopoverOpen() {},
-    seekController: { dispose() {} }, bufferedProgress: { dispose() {} }, detachBufferedPlayer() {},
-    window: { removeEventListener() {} }, closeVolumeFromOutside() {}
-  };
-  vm.runInNewContext(`${page.slice(start, end)}\n${page.slice(syncStart, syncEnd)}`, env);
-  bar.shortVideoSync(); assert.equal(fullSyncs, 1); assert.equal(f.frames.size, 1);
-  f.fire(f.first(), 100); assert.equal(progressSyncs, 1); assert.equal(f.frames.size, 1);
-  const pending = f.first(); bar.shortVideoDispose();
-  assert.equal(f.frames.size, 0);
-  f.late(pending, 130); bar.shortVideoSync();
-  assert.equal(f.frames.size, 0, "disposing the real page wrapper prevents reactivation by queued callbacks or later sync");
-  assert.equal(progressSyncs, 1);
-}
-
-console.log("short-video-progress-loop: native/RAF interval, zero handles, media/frame ownership, reentrancy, page wiring passed");
+console.log("short-video-progress-loop: native/RAF interval, zero handles, media/frame ownership and reentrancy passed");

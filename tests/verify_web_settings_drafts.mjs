@@ -13,7 +13,7 @@ const controllerUrl = "/modules/system/settings-controller.js";
 const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"]
   .filter(Boolean).find(value => fs.existsSync(value));
 
-export async function runWebSettingsFixture({ casePattern = "", sourceOverride = null } = {}) {
+export async function runWebSettingsFixture({ casePattern = "" } = {}) {
   assert(executablePath, "Chrome or Edge required for the private settings fixture");
   const faults = [], held = new Set(); let checks = 0;
   const server = createServer(async (req, res) => {
@@ -22,7 +22,6 @@ export async function runWebSettingsFixture({ casePattern = "", sourceOverride =
       const url = new URL(req.url, "http://fixture");
       if (url.pathname === "/") return send(res, harness(), "text/html");
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
-      if (url.pathname === controllerUrl && sourceOverride !== null) return send(res, sourceOverride, "text/javascript");
       const filename = path.resolve(publicRoot, `.${decodeURIComponent(url.pathname)}`);
       assert(filename.startsWith(publicRoot + path.sep), "static sources must stay inside public");
       send(res, await fs.promises.readFile(filename), filename.endsWith(".css") ? "text/css" : "text/javascript");
@@ -420,6 +419,5 @@ function send(res, body, type) { res.writeHead(200, { "Content-Type": `${type}; 
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const pattern = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-  const sourceFile = process.argv.find(value => value.startsWith("--source-file="))?.slice(14);
-  await runWebSettingsFixture({ casePattern: pattern, sourceOverride: sourceFile ? fs.readFileSync(sourceFile, "utf8") : null });
+  await runWebSettingsFixture({ casePattern: pattern });
 }

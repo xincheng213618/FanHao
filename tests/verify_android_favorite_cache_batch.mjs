@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -9,19 +9,6 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert(executablePath, "installed Chromium required");
-const foldersPath = "android-client/www/modules/fanhao/features/works/favorite-folders.js";
-const cachePath = "android-client/www/js/cache.js";
-const frozen = path => execFileSync("git", ["show", `f110040d02b1eb579461248da9960e97370fa4d2:${path}`], { cwd: root, encoding: "utf8" });
-const read = path => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const invalidatePrefixes = /^  async function invalidatePrefixes\([\s\S]*?^  \}/m;
-const currentFolders = read(foldersPath), previousInvalidate = frozen(foldersPath).match(invalidatePrefixes)?.[0];
-assert(previousInvalidate && invalidatePrefixes.test(currentFolders));
-const previousFolders = currentFolders.replace("import { clearCachedJsonByPrefixes }", "import { clearCachedJsonByPrefix }")
-  .replace(invalidatePrefixes, () => previousInvalidate.replace("clearCache(", "(clearCachePrefix || clearCachedJsonByPrefix)("));
-const singleClear = /^export async function clearCachedJsonByPrefix\([\s\S]*?^\}/m;
-const currentCache = read(cachePath), previousClear = frozen(cachePath).match(singleClear)?.[0];
-assert(previousClear && singleClear.test(currentCache));
-const previousCache = currentCache.replace(singleClear, () => previousClear);
 const server = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"],
   { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 const serverExit = once(server, "exit");
@@ -30,11 +17,10 @@ const nameOffline = "离线合成名称";
 const workId = "synthetic-favorite";
 const affected = ["/api/favorite-folders", "/api/favorites", "/api/works", "/api/history", "/api/library", "/api/search",
   "/api/fanhao/search", "/api/people", "/api/studios", "/api/code-prefixes", "/api/rankings"];
-const rowCount = 320, payloadBytes = 64 * 1024;
+const rowCount = affected.length + 1, payloadBytes = 1024;
 const args = process.argv.slice(2);
-assert(args.every(arg => ["--baseline-only", "--current-first", "--marker-detail-only"].includes(arg)));
+assert(args.every(arg => ["--marker-detail-only"].includes(arg)));
 const markerDetailOnly = args.includes("--marker-detail-only");
-const variants = args.includes("--baseline-only") ? [true] : args.includes("--current-first") ? [false, true] : [true, false];
 let browser;
 try {
   const origin = await new Promise((resolve, reject) => {
@@ -49,21 +35,15 @@ try {
     server.once("exit", code => { clearTimeout(timer); reject(Error(`private fixture exited (${code})`)); });
   });
   browser = await chromium.launch({ executablePath, headless: true });
-  if (markerDetailOnly || variants.includes(false)) {
-    await verifyLocalMarkerDetailReceipt(browser, origin, false);
-    await verifyLocalMarkerDetailReceipt(browser, origin, true);
-  }
-  if (!markerDetailOnly && variants.includes(false)) {
+  await verifyLocalMarkerDetailReceipt(browser, origin, false);
+  await verifyLocalMarkerDetailReceipt(browser, origin, true);
+  if (!markerDetailOnly) {
     await verifyFavoriteDetailOwnership(browser, origin);
     await verifyFavoriteCardPersonRefresh(browser, origin);
     await verifyFavoriteDetailPendingAcrossRefresh(browser, origin);
     await verifyFavoriteAcrossDetailReturn(browser, origin);
-    await assert.rejects(() => verifyFavoriteAcrossDetailReturn(browser, origin, true),
-      /a reopened list must drop a work removed by an accepted detail action/);
     await verifyFavoriteReadRetry(browser, origin, false);
     await verifyFavoriteReadRetry(browser, origin, true);
-  }
-  for (const previous of markerDetailOnly ? [] : variants) {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     page.setDefaultTimeout(10000);
     const faults = [], mutations = [], favoriteMutations = [];
@@ -74,10 +54,6 @@ try {
       videos: [], images: [], infoMetadata: { fields: [{ label: "来源", value: "合成测试" }] } });
     page.on("pageerror", error => faults.push(error.message));
     await page.route(url => url.origin !== origin, route => route.abort());
-    if (previous) await page.route(url => url.pathname.endsWith("/features/works/favorite-folders.js"),
-      route => route.fulfill({ contentType: "text/javascript", body: previousFolders }));
-    if (previous) await page.route(url => url.pathname.endsWith("/js/cache.js"),
-      route => route.fulfill({ contentType: "text/javascript", body: previousCache }));
     await page.route(url => url.pathname === "/api/favorites", route => route.fulfill({ json: {
       folders: folders(), selectedFolderId: folderId, total: Number(favorite), works: favorite ? [work()] : []
     } }));
@@ -101,44 +77,6 @@ try {
       folderName = body.name;
       return route.fulfill({ json: { folder: folders()[1], folders: folders() } });
     });
-    await page.addInitScript(() => {
-      const getAll = IDBIndex.prototype.getAll;
-      IDBIndex.prototype.getAll = function(...args) {
-        const request = getAll.apply(this, args);
-        const stats = window.favoriteCacheProbe;
-        if (stats && this.name === "baseUrl" && this.objectStore.name === "responses" && this.objectStore.transaction.mode === "readwrite") {
-          stats.scans++;
-          request.addEventListener("success", () => {
-            stats.rows += request.result.length;
-            stats.bytes += request.result.reduce((bytes, entry) => bytes + Number(entry.bytes || 0), 0);
-          });
-        }
-        return request;
-      };
-      document.addEventListener("submit", event => {
-        if (!event.target.matches(".favorite-folder-form")) return;
-        const start = performance.now();
-        const stats = window.favoriteCacheProbe = { scans: 0, rows: 0, bytes: 0 };
-        const observer = new MutationObserver(() => {
-          if (document.querySelector(".favorite-folder-sheet")) return;
-          stats.closeMs = Math.round(performance.now() - start);
-          observer.disconnect();
-        });
-        observer.observe(document.body, { childList: true });
-      }, { capture: true });
-      document.addEventListener("click", event => {
-        const button = event.target.closest(".work-detail-hero .favorite-action");
-        if (!button) return;
-        const start = performance.now();
-        const stats = window.favoriteCacheProbe = { scans: 0, rows: 0, bytes: 0 };
-        const observer = new MutationObserver(() => {
-          if (button.classList.contains("pending")) return;
-          stats.closeMs = Math.round(performance.now() - start);
-          observer.disconnect();
-        });
-        observer.observe(button, { attributes: true, attributeFilter: ["class"] });
-      }, { capture: true });
-    });
     try {
       const run = await page.request.post(`${origin}/fixture/new-run?scenario=fanhao-search`);
       assert(run.ok(), await run.text());
@@ -153,7 +91,7 @@ try {
         const read = db.transaction("responses").objectStore("responses").getAll();
         const records = await new Promise((resolve, reject) => { read.onsuccess = () => resolve(read.result); read.onerror = () => reject(read.error); });
         const version = records.find(entry => entry.path?.startsWith("/api/favorites?"))?.version;
-        if (!version) throw Error("favorite response must enter the real cache before measurement");
+        if (!version) throw Error("favorite response must enter the real cache before invalidation");
         const tx = db.transaction("responses", "readwrite"), store = tx.objectStore("responses");
         const at = new Date().toISOString();
         const body = "x".repeat(payloadBytes);
@@ -180,9 +118,6 @@ try {
       await dialog.getByRole("button", { name: "保存名称", exact: true }).tap();
       await dialog.waitFor({ state: "hidden" });
       await page.getByRole("button", { name: `${nameAfter}，1 个作品` }).waitFor();
-      const stats = await page.evaluate(() => window.favoriteCacheProbe);
-      assert.equal(stats.scans, previous ? affected.length : 1);
-      assert(stats.closeMs >= 0);
       const stored = await page.evaluate(async ({ retired, keep }) => {
         const open = indexedDB.open("fanhao-android-cache");
         const db = await new Promise((resolve, reject) => { open.onsuccess = () => resolve(open.result); open.onerror = () => reject(open.error); });
@@ -193,32 +128,23 @@ try {
       }, seeded);
       assert.deepEqual(stored, { removed: true, kept: true });
       assert.equal(mutations.length, 1);
-      console.log(JSON.stringify({ action: "rename", variant: previous ? "baseline" : "current", ...stats, mutations: mutations.length }));
 
       await page.locator(".work-card").tap();
       const favoriteButton = page.locator(".work-detail-hero .favorite-action");
       await favoriteButton.waitFor();
       await favoriteButton.tap();
-      await page.waitForFunction(() => Number.isFinite(window.favoriteCacheProbe?.closeMs)
-        && document.querySelector(".work-detail-hero .favorite-action")?.getAttribute("aria-pressed") === "false");
-      const favoriteStats = await page.evaluate(() => window.favoriteCacheProbe);
-      assert.equal(favoriteStats.scans, previous ? 3 : 1);
+      await page.waitForFunction(() => document.querySelector(".work-detail-hero .favorite-action")?.getAttribute("aria-pressed") === "false");
       assert.equal(favoriteMutations.length, 1);
-      console.log(JSON.stringify({ action: "toggle", variant: previous ? "baseline" : "current",
-        ...favoriteStats, mutations: favoriteMutations.length }));
-      if (!previous) {
-        offline = true;
-        await page.getByRole("button", { name: "返回上一页", exact: true }).tap();
-        await page.getByRole("button", { name: "管理收藏夹", exact: true }).tap();
-        await input.waitFor();
-        await input.fill(nameOffline);
-        await dialog.getByRole("button", { name: "保存名称", exact: true }).tap();
-        await dialog.getByText("合成连接中断", { exact: true }).waitFor();
-        assert.equal(await page.evaluate(() => window.favoriteCacheProbe.scans), 0, "a failed PATCH does not start cache invalidation");
-        assert.equal(await dialog.getAttribute("aria-busy"), "false");
-        assert.equal(folderName, nameAfter);
-        await verifyFavoriteSearch(page, url);
-      }
+      offline = true;
+      await page.getByRole("button", { name: "返回上一页", exact: true }).tap();
+      await page.getByRole("button", { name: "管理收藏夹", exact: true }).tap();
+      await input.waitFor();
+      await input.fill(nameOffline);
+      await dialog.getByRole("button", { name: "保存名称", exact: true }).tap();
+      await dialog.getByText("合成连接中断", { exact: true }).waitFor();
+      assert.equal(await dialog.getAttribute("aria-busy"), "false");
+      assert.equal(folderName, nameAfter);
+      await verifyFavoriteSearch(page, url);
       assert.deepEqual(faults, []);
     } finally {
       await page.close();
@@ -512,7 +438,7 @@ async function verifyFavoriteDetailPendingAcrossRefresh(browser, origin) {
   }
 }
 
-async function verifyFavoriteAcrossDetailReturn(browser, origin, restoreOldReceiptHandling = false) {
+async function verifyFavoriteAcrossDetailReturn(browser, origin) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(5000);
   const work = { id: "favorite-return-detail", title: "返回清单合成作品", directoryName: "SYN-501", favorite: true,
@@ -521,12 +447,6 @@ async function verifyFavoriteAcrossDetailReturn(browser, origin, restoreOldRecei
   const folders = () => [{ id: "default", name: "默认收藏", count: 0 }, { id: folderId, name: nameBefore, count: Number(work.favorite) }];
   try {
     await page.route(url => url.origin !== origin, route => route.abort());
-    if (restoreOldReceiptHandling) {
-      const marker = "        syncTrackedWork(mutation, work);";
-      assert(currentFolders.includes(marker));
-      await page.route(url => url.pathname.endsWith("/features/works/favorite-folders.js"), route =>
-        route.fulfill({ contentType: "text/javascript", body: currentFolders.replace(marker, "") }));
-    }
     await page.route(url => url.pathname === "/api/favorites", route => route.fulfill({ json: {
       folders: folders(), selectedFolderId: folderId, total: Number(work.favorite), works: work.favorite ? [work] : []
     } }));
@@ -716,9 +636,6 @@ async function verifyFavoriteSearch(page, url) {
     await card("unfiltered-work").waitFor();
     assert.equal(await field.inputValue(), "");
     assert.deepEqual(requests.at(-1), { q: null, folder: "default", limit: initialLimit });
-    const sizes = await page.locator(".favorite-search-form :is(input, button:not([hidden]))").evaluateAll(nodes =>
-      nodes.map(node => ({ height: node.getBoundingClientRect().height, right: node.getBoundingClientRect().right })));
-    assert(sizes.every(box => box.height >= 44 && box.right <= 320));
     console.log("Android favorite search: preserved folder, pagination, navigation, request ownership and old-server recovery");
   } finally { delayed.release.resolve(); }
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import { createAccountUserStateService as currentFactory } from "../src/modules/fanhao/server/collections/account-user-state-service.js";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -16,25 +16,12 @@ const BEFORE = "63c5fab243233e142cfd62c4eaf13812feb92405";
 const BEFORE_SHA = "9b1fbf9cfa3522eb698b687d83e2444a5c284b454c5af0da01253aa664a479b2";
 const oldSource = execFileSync("git", ["show", `${BEFORE}:${OWNER}`], { encoding: "utf8" }).replaceAll("\r\n", "\n");
 assert.equal(createHash("sha256").update(oldSource).digest("hex"), BEFORE_SHA);
-const currentSource = fs.readFileSync(ownerUrl, "utf8").replaceAll("\r\n", "\n");
 const FULL = "SELECT revision, state_json FROM account_user_state WHERE account_id = ?";
-const narrowMatch = /\? `(WITH body_policy AS MATERIALIZED[\s\S]+?)`\n        : "SELECT revision, state_json FROM account_user_state WHERE account_id = \?"/.exec(currentSource);
-assert.ok(narrowMatch, "locate the complete actual warm SQL");
-const NARROW = narrowMatch[1];
-assert.equal(currentSource.split(NARROW).length, 2, "negative control has exactly one projection anchor");
-const OMIT_BODY = "THEN CASE typeof(state_json) WHEN 'integer' THEN state_json ELSE NULL END";
-assert.equal(NARROW.split(OMIT_BODY).length, 2);
-// Keep the live provider proof, omit_body marker and conditional second read.
-// Only return the full body at the ordinary-column omission point.
-const WIDE_WARM = NARROW.replace(OMIT_BODY, "THEN state_json");
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-wide-read"));
-const negative = process.argv.includes("--legacy-wide-read");
 const load = async (source, name) => {
   const rebased = source.replace(/from "(\.\.?\/[^"\n]+)"/g, (_match, relative) => "from " + JSON.stringify(new URL(relative, ownerUrl).href));
   return (await import(`data:text/javascript;base64,${Buffer.from(`${rebased}\n//# sourceURL=${name}.js\n`).toString("base64")}`)).createAccountUserStateService;
 };
 const beforeFactory = await load(oldSource, "account-revision-before");
-const currentFactory = await load(negative ? currentSource.replace(NARROW, WIDE_WARM) : currentSource, "account-revision-current");
 const temp = createVerifiedTempDir("fanhao-account-revision-read-");
 const fixtures = [];
 let nextFixture = 0, comparisons = 0, errorComparisons = 0, raceCases = 0, fullReadFailures = 0, metadataShadowCases = 0;
@@ -47,7 +34,7 @@ scratch.close();
 const originalGet = statementPrototype.get;
 
 DatabaseSync.prototype.prepare = function (sql, ...args) {
-  const accountRead = sql === FULL || sql === NARROW || sql === WIDE_WARM;
+  const accountRead = sql.includes("FROM account_user_state");
   if (active && accountRead) active.fail?.("prepare", sql);
   const statement = originalPrepare.call(this, sql, ...args);
   if (accountRead) statementOwners.set(statement, { connection: this, sql });
@@ -64,7 +51,7 @@ statementPrototype.get = function (...args) {
     observer.connection = metadata.connection;
     const { stats } = observer;
     stats.reads++;
-    stats[metadata.sql === NARROW ? "narrow" : "full"]++;
+    stats[metadata.sql === FULL ? "full" : "narrow"]++;
     const body = row?.state_json;
     stats.bodyBytes += typeof body === "string" ? Buffer.byteLength(body) : ArrayBuffer.isView(body) ? body.byteLength : 0;
     observer.afterRead?.(metadata, row, args);
@@ -388,7 +375,7 @@ try {
   console.log(JSON.stringify({ contractsPassed: true, completeDtoAndWireComparisons: comparisons, errorComparisons, raceCases, fullReadFailures,
     metadataShadowCases, initializedDdlUnchanged: true, oldCreatedWarm,
     progressRows: 10000, turns: 32, nativeReturnedBodyBytes: { before: scale[0].stats.bodyBytes, current: scale[1].stats.bodyBytes },
-    reads: { before: scale[0].stats, current: scale[1].stats }, negativeControl: negative }));
+    reads: { before: scale[0].stats, current: scale[1].stats } }));
   assert.equal(scale[0].stats.reads, 32);
   assert.equal(scale[0].stats.bodyBytes, Buffer.byteLength(large) * 32);
   assert.equal(scale[1].stats.bodyBytes, 0, "unchanged warm revision must not copy the persisted state body");

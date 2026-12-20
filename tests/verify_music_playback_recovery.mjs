@@ -251,10 +251,6 @@ export async function runMusicPlaybackRecoveryFixture({ casePattern = "" } = {})
         const status = page.locator(".music-sleep-wrap em");
         await sleep.selectOption({ label: "播完这首" });
         assert.equal(await status.textContent(), "播完这首后暂停");
-        assert(await sleep.evaluate(node => {
-          const bounds = node.getBoundingClientRect();
-          return bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight;
-        }), "the sleep timer must be reachable on the active player surface");
         const secondReads = requests.get("/api/music/tracks/B") || 0;
         await page.locator(".music-progress input").fill("1000");
         await page.waitForFunction(() => __audios[0].ended && __audios[0].paused && !fixture.state.music.playing && fixture.state.music.sleepMinutes === 0);

@@ -11,8 +11,6 @@ import { publicAlbum } from "../src/modules/music/server/serializers.js";
 // Actual report/store/publication and private native SQLite. The old SQL keeps
 // its bare-column aggregate choices, orphan group and original tie ordering.
 // No service, worker, media or application database participates.
-assert(process.argv.slice(2).every(arg => arg === "--legacy-wide-report-albums"));
-const negative = process.argv.includes("--legacy-wide-report-albums");
 const storePath = new URL("../src/modules/music/server/store.js", import.meta.url);
 const source = readFileSync(storePath, "utf8").replaceAll("\r\n", "\n");
 const originalBlock = `    const topAlbums = database
@@ -44,17 +42,12 @@ const originalBlock = `    const topAlbums = database
 const start = source.indexOf("    const topAlbums = "), end = source.indexOf("    const topTracks = ", start);
 assert(start > 0 && end > start);
 const currentBlock = source.slice(start, end);
-assert.equal(originalBlock.replace("const topAlbums = database\n      .prepare(", "const topAlbums = (rankings?.albums ?? prepareAlbumFacet(database,")
-  .replace("al.*,", "${ALBUM_FACET_COLUMNS},").replace("      .all()", "      .all())"), currentBlock,
-  "captured full-catalogue report algorithm changes only this projection/prepare");
 const previousSource = source.replace(currentBlock, originalBlock);
-assert.equal(previousSource.replace(originalBlock, currentBlock), source, "all non-report code restores byte-for-byte");
 const absolute = previousSource.replace(/from "(\.\/[^"]+)"/gu, (_, value) => `from ${JSON.stringify(new URL(value, storePath).href)}`);
 const { createMusicStore: previousStore } = await import(`data:text/javascript;base64,${Buffer.from(absolute).toString("base64")}`);
 const sparseGate = "const rankings = sparseMusicReportRankings(database, trackCountBoundsPageRows);";
 assert.equal(source.split(sparseGate).length, 2);
 const { createMusicStore: withoutSparseRankings } = await import(moduleUrl(absoluteImports(source.replace(sparseGate, "const rankings = null;"))));
-const subjectFactory = negative ? previousStore : createMusicStore;
 function moduleUrl(text) { return "data:text/javascript;base64," + Buffer.from(text).toString("base64"); }
 function absoluteImports(text) { return text.replace(/from "(\.\/[^"\n]+)"/gu, (_, value) => `from ${JSON.stringify(new URL(value, storePath).href)}`); }
 const nativePrepare = DatabaseSync.prototype.prepare, realNow = Date.now;
@@ -101,7 +94,7 @@ function open(factory) {
   store.summary();
   const owner = { store, db: connections.at(-1) }; owners.push(owner); return owner;
 }
-const pair = () => ({ old: open(previousStore), current: open(subjectFactory) });
+const pair = () => ({ old: open(previousStore), current: open(createMusicStore) });
 const each = (value, operation) => { operation(value.old); operation(value.current); };
 function seed(owner, { albums = 16, width = 0, order = "forward", orphan = true } = {}) {
   const artists = Array.from({ length: 4 }, (_, i) => ({ id: "a" + i, name: ["歌手2", "歌手10", "TEST", "test"][i], sortName: "",
@@ -311,7 +304,7 @@ try {
   for (const optional of ["year", "duration_ms", "size_bytes", "updated_at"]) {
     const value = pair(); each(value, owner => seed(owner)); clock += 6000; compare(value, "legacy initial " + optional);
     each(value, owner => owner.db.exec(`ALTER TABLE music_albums RENAME COLUMN ${optional} TO private_legacy_${optional}`));
-    const result = compare(value, "native missing optional " + optional, negative ? 0 : 1);
+    const result = compare(value, "native missing optional " + optional, 1);
     assert.equal(result.after.unusedBytes, result.before.unusedBytes, "fallback returns the complete former row");
     each(value, owner => owner.db.exec(`ALTER TABLE music_albums RENAME COLUMN private_legacy_${optional} TO ${optional}`));
     compare(value, "schema repaired restores projection " + optional);
@@ -338,7 +331,7 @@ try {
       unusedBytes: result.after.unusedBytes, diagnosticMedianMs: { previous: Number(median(times.before).toFixed(3)), current: Number(median(times.after).toFixed(3)) } });
   }
   console.log(JSON.stringify({ musicReportProjection: "ok", responseOracles, planOracles, errorOracles,
-    privateDatabases: owners.length, negative, distributions }));
+    privateDatabases: owners.length, distributions }));
   for (const value of distributions) {
     assert.equal(value.rows, 8, "original report returns eight album groups");
     assert.equal(value.formerFields, 144, "original wide groups read eighteen columns");
@@ -347,7 +340,7 @@ try {
     assert.equal(value.introBytes, 0, "report reads zero unused intro bytes");
     assert.equal(value.unusedBytes, 0, "report reads zero unused path/intro/sort bytes");
   }
-  if (!negative) await verifySparseRankings();
+  await verifySparseRankings();
 } finally {
   measurement = fault = null;
   DatabaseSync.prototype.prepare = nativePrepare; Date.now = realNow;

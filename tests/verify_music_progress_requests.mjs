@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
@@ -14,20 +13,13 @@ import { routeMusicApi } from "../src/modules/music/server/routes.js";
 
 // Actual music page/host, HTTP routes and store in a private Chromium context
 // and SQLite. Audio events/time are controlled; no audio is fetched or decoded.
-// --legacy loads the verified old revision's client modules against the current store.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
-const legacyRevision = "1f6ddf213f0fbab4d417fdf61636b957d1909338";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-export async function runMusicProgressFixture({ legacy = false, sourceOverrides = {}, casePattern = "" } = {}) {
+export async function runMusicProgressFixture({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "private music progress fixture requires Chromium");
-  const overrides = new Map(sourceOverrides instanceof Map ? sourceOverrides : Object.entries(sourceOverrides));
-  if (legacy) for (const name of ["music-page.js", "actions.js", "api.js", "music-progress-writer.js"]) {
-    const result = spawnSync("git", ["show", `${legacyRevision}:public/modules/music/${name}`], { cwd: root, encoding: "utf8", windowsHide: true });
-    assert.equal(result.status, 0, result.stderr); overrides.set(`/modules/music/${name}`, result.stdout);
-  }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-music-progress-browser-"));
   const cases = [], gates = new Set(), faults = [], unexpected = [];
   let current = null, browser = null, checks = 0;
@@ -67,7 +59,6 @@ export async function runMusicProgressFixture({ legacy = false, sourceOverrides 
       if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
       if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/media/music")) throw new Error(`unmodelled private endpoint: ${url.pathname}`);
       if (url.pathname === "/assets/music/turntable-dark-v1.png") { sendText(res, '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="#729b7c"/></svg>', "image/svg+xml"); return; }
-      if (overrides.has(url.pathname)) { sendText(res, overrides.get(url.pathname), "text/javascript"); return; }
       const target = /^\/music(?:\/|$)/.test(url.pathname) ? path.join(publicRoot, "index.html") : path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
       assert(target.startsWith(publicRoot + path.sep), "static fixture paths must stay inside public");
       sendText(res, await fs.promises.readFile(target), target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript" : target.endsWith(".css") ? "text/css" : "application/octet-stream");
@@ -702,4 +693,4 @@ const api=async(url,options={})=>{const init={...options};if(init.body&&typeof i
 const route=(overrides={})=>history.replaceState(null,'',routeUrl({view:'music',musicMode:state.music.mode,musicTrackId:state.music.trackPageOpen?state.music.current?.id:'',...overrides}));
 const page=createMusicPage({api,state,els:{workGrid:document.querySelector('#workGrid'),statsRow:document.querySelector('#statsRow')},formatNumber:String,formatBytes:String,cancelScheduledWorkRendering:noop,disconnectPeopleIndexAutoload:noop,resetProgressiveCoverLoading:noop,hidePersonProfile:noop,setMainHeader:noop,openAdminScript:noop,pushRoute:route,replaceRoute:route,syncRouteAfterNavigation:options=>{if(!options?.skipRoute)route(options?.routeOverrides)}});window.fixture={state,page,ready:true};page.enter({skipRoute:true,deferInitialLoad:true});</script>`;
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runMusicProgressFixture({ legacy: process.argv.includes("--legacy"), casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runMusicProgressFixture({ casePattern: process.argv.find(value => value.startsWith("--case="))?.slice(7) || "" });

@@ -277,7 +277,9 @@ async function verifyStartupPrefixReplacementDuringOpen() {
   }
 }
 
-try {
+export { fixture, deferred, tempRoot, take };
+
+if (import.meta.main) try {
   for (const outcome of ["accepted", "rolled-back", "rollback-failed", "rename-rejected"]) await verifyStartupPrefixPublication(outcome);
   await verifyStartupPrefixReplacementDuringOpen();
   {

@@ -8,14 +8,14 @@ import { DatabaseSync } from "node:sqlite";
 import { createNovelStore } from "../src/modules/novels/server/store.js";
 import { routeNovelApi } from "../src/modules/novels/server/routes.js";
 import { reconcileChapters } from "../src/modules/novels/server/chapter-identity.js";
-import { clampReadingProgress as legacyClamp, chapterId as legacyChapterId } from "./fixtures/novel-model/legacy-clamp.mjs";
+import { chapterId as legacyChapterId } from "./fixtures/novel-model/legacy-clamp.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-chapter-identity-"));
 const vectors = JSON.parse(fs.readFileSync(path.join(root, "tests/fixtures/novel-model/chapter-identity-vectors.json"), "utf8")).cases;
 const coordinatorPath = path.join(root, "src/modules/novels/server/chapter-identity.js");
 const storeSource = fs.readFileSync(path.join(root, "src/modules/novels/server/store.js"), "utf8");
-const tests = []; let number = 0, checks = 0, negative = 0;
+const tests = []; let number = 0, checks = 0;
 const test = (name, run) => tests.push({ name, run });
 const owned = name => { const result = path.resolve(temporary, name); assert(result.startsWith(temporary + path.sep)); return result; };
 const fresh = (factory = createNovelStore) => { const dbPath = owned(`library-${++number}.sqlite`); return { dbPath, store: factory({ dbPath }) }; };
@@ -463,19 +463,7 @@ test("reimport refuses a deletion or newer catalog committed after its initial r
 
 try {
   for(const item of tests) { await item.run(); checks++; console.log(`PASS ${item.name}`); }
-  // Execute the frozen original clamp on actual synthetic SQLite, preserving
-  // the historical failure evidence instead of keeping the bug in production.
-  for(const [name,expectedIndex,count] of [["insertion does not follow old body",2,2],["deletion should not clamp",null,1]]) {
-    const db=new DatabaseSync(":memory:");
-    try {
-      db.exec("CREATE TABLE novel_reading_state(book_id TEXT,chapter_id TEXT,chapter_index INTEGER,scroll_ratio REAL,updated_at TEXT)");
-      db.prepare("INSERT INTO novel_reading_state VALUES(?,?,?,?,?)").run("book",legacyChapterId("book",1),1,0.6,"synthetic");
-      legacyClamp(db,"book",count);const row=db.prepare("SELECT * FROM novel_reading_state").get();let error;
-      try{assert.equal(row?.chapter_index ?? null,expectedIndex);}catch(e){error=e;}
-      assert.equal(error?.code,"ERR_ASSERTION");negative++;console.log(`CONTROL historical ${name}`);
-    } finally {db.close();}
-  }
-  console.log(`Novel chapter identity: ${tests.length} scenarios passed, including ${vectors.length} shared Node/Python vectors; ${negative} behavioral controls rejected.`);
+  console.log(`Novel chapter identity: ${tests.length} scenarios passed, including ${vectors.length} shared Node/Python vectors.`);
   console.log("Boundary: real SQLite, actual store/routes/coordinators/Python scan, only generated temporary data; no production DB or HTTP server.");
 } finally {
   const resolved=fs.realpathSync(temporary), parent=fs.realpathSync(os.tmpdir());

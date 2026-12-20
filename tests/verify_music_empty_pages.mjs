@@ -26,16 +26,12 @@ const previousFactory = await factoryFrom(previousSource);
 const totalCacheGate = "const reusableCount = !database.isTransaction;";
 assert.equal(source.split(totalCacheGate).length, 2);
 const withoutTotalCacheFactory = await factoryFrom(source.replace(totalCacheGate, "const reusableCount = false;"));
-const zeroOnlyFactory = await factoryFrom(source.replace(guard, "const emptyPage = total === 0;"));
 const unsafeFactory = await factoryFrom(source.replace(guard, "const emptyPage = total <= offset;"));
 const referenceProof = 'return ["artist_id", "album_id"].every(key => trackColumns.some(column => column.name === key && column.type.toUpperCase() === "TEXT"));';
 assert.equal(source.split(referenceProof).length, 2);
 const ddlOnlyFactory = await factoryFrom(source.replace(referenceProof, "return true;"));
 const unpinnedFactory = await factoryFrom(previousSource.replace('database.exec("SAVEPOINT music_track_page");', "")
   .replace('database.exec("RELEASE music_track_page");', ""));
-assert(process.argv.slice(2).every(arg => ["--legacy-empty-pages", "--legacy-zero-only"].includes(arg)));
-const factory = process.argv.includes("--legacy-empty-pages") ? previousFactory
-  : process.argv.includes("--legacy-zero-only") ? zeroOnlyFactory : createMusicStore;
 const savedPrepare = DatabaseSync.prototype.prepare, savedNow = Date.now;
 const owners = [];
 let opening = false, captured = null, measurement = null, fault = null, interleave = null, schemaOverride = null;
@@ -277,7 +273,7 @@ function open(create, dbPath = ":memory:") {
   return owner;
 }
 function pair(count, indexed = false) {
-  const result = { current: open(factory), previous: open(previousFactory) };
+  const result = { current: open(createMusicStore), previous: open(previousFactory) };
   for (const owner of [result.current, result.previous]) seed(owner, count, indexed);
   refresh(result);
   return result;
@@ -413,7 +409,7 @@ async function verifyCatalogueCountReuse({ current, previous: legacyPage }) {
 
 function verifyLegacyJoinMultiplication() {
   for (const table of ["music_track_state", "music_artists", "music_albums"]) for (const keyType of ["BLOB", "NOCASE-column-BINARY-primary-key"]) {
-    const current = open(factory), previous = open(previousFactory), unsafe = open(unsafeFactory);
+    const current = open(createMusicStore), previous = open(previousFactory), unsafe = open(unsafeFactory);
     for (const owner of [current, previous, unsafe]) {
       seed(owner, 1);
       owner.db.exec("UPDATE music_tracks SET id='1',artist_id='2',album_id='3'");
@@ -478,7 +474,7 @@ function verifySchemaFallback(pair) {
 
 function verifyNumericReferences() {
   for (const reference of ["artist_id", "album_id"]) for (const affinity of ["INTEGER", "NUMERIC", "REAL"]) {
-    const current = open(factory), previous = open(previousFactory), ddlOnly = open(ddlOnlyFactory);
+    const current = open(createMusicStore), previous = open(previousFactory), ddlOnly = open(ddlOnlyFactory);
     for (const owner of [current, previous, ddlOnly]) {
       seed(owner, 1);
       const columns = owner.db.prepare("PRAGMA table_info(music_tracks)").all();
@@ -534,7 +530,7 @@ function verifyErrors(pair) {
 async function verifyWalRaces() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-music-empty-pages-"));
   const dbPath = path.join(directory, "private.sqlite");
-  const current = open(factory, dbPath), previous = open(previousFactory, dbPath), unpinned = open(unpinnedFactory, dbPath);
+  const current = open(createMusicStore, dbPath), previous = open(previousFactory, dbPath), unpinned = open(unpinnedFactory, dbPath);
   const writer = new DatabaseSync(dbPath);
   try {
     seed({ db: writer }, 3);

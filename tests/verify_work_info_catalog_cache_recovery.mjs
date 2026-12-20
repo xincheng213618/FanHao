@@ -8,8 +8,6 @@ import { createWorkInfoCacheFixture, clampInteger, codeKey, looseCodeKey, parseJ
 // The real provider, presenter, code index and catalog SQL over private native
 // SQLite. Negatives remove only a catalog's optional status dependencies;
 // provider retry behavior and the ranking's existing SQL/cover fallback stay.
-const args = process.argv.slice(2);
-assert(args.every(value => ["--legacy-ranking-work-info-status", "--legacy-studio-work-info-status"].includes(value)));
 const owners = [], warnings = [], warn = console.warn;
 let cases = 0, comparisons = 0;
 console.warn = (...values) => warnings.push(values);
@@ -236,7 +234,7 @@ function equal(actual, expected, label) {
   assert.equal(JSON.stringify(actual), JSON.stringify(expected), label + " serialized"); comparisons++;
 }
 
-function fixture({ count = 2, rankingStatus = !args.includes("--legacy-ranking-work-info-status"), studioStatus = !args.includes("--legacy-studio-work-info-status"), sourceRead = false, limits = {} } = {}) {
+function fixture({ count = 2, rankingStatus = true, studioStatus = true, sourceRead = false, limits = {} } = {}) {
   const owner = createWorkInfoCacheFixture({ count }); owners.push(owner);
   owner.catalogCounts = { pages: 0, sorts: 0 };
   // Actual schema columns/relations from the shared native fixture. These

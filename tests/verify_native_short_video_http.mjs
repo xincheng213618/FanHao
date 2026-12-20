@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verificationJavaEnvironment } from "../android-client/scripts/verification-java.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,13 +8,8 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-native-http-"));
-const javaHome = String(process.env.JAVA_HOME || "").trim();
-const bundledJavaHome = "C:\\Program Files\\Android\\openjdk\\jdk-21.0.8";
-const javaExecutable = (name) => javaHome
-  ? path.join(javaHome, "bin", `${name}.exe`)
-  : fs.existsSync(path.join(bundledJavaHome, "bin", `${name}.exe`))
-    ? path.join(bundledJavaHome, "bin", `${name}.exe`)
-    : name;
+const javaHome = verificationJavaEnvironment().JAVA_HOME;
+const javaExecutable = name => javaHome ? path.join(javaHome, "bin", name) : name;
 
 try {
   const sources = [

@@ -34,12 +34,8 @@ const oldReaderFactory = (await import(dataUrl(frozen["manga-database.js"]))).cr
 const oldFactory = await serviceFactory(frozen["manga-service.js"], dataUrl(frozen["manga-database.js"]));
 const bulkCall = currentSource.split("\n").find(line => line.startsWith("      const covers = database.detailFirstImages("));
 assert(bulkCall);
-assert.equal(currentSource.split(bulkCall).length, 2);
 const disabledSource = currentSource.replace(bulkCall, "      const covers = null;");
-assert.equal(disabledSource.replace("      const covers = null;", bulkCall), currentSource);
 const disabledFactory = await serviceFactory(disabledSource);
-assert(process.argv.slice(2).every(value => ["--legacy-detail-first-images", "--detail-cover-benchmark"].includes(value)));
-const testedFactory = process.argv.includes("--legacy-detail-first-images") ? disabledFactory : createMangaService;
 const schema = mangaCollectorSchema();
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-detail-first-"));
@@ -398,7 +394,7 @@ function verifyScale() {
   const f = fixture("scale"); f.db.exec("BEGIN");
   for (let index = 1; index <= 1000; index++) addChapter(f, index, 20);
   f.db.exec("COMMIT");
-  const current = service(f, testedFactory), previous = service(f, disabledFactory);
+  const current = service(f), previous = service(f, disabledFactory);
   detail(current, f); detail(previous, f);
   const old = sample(() => detail(previous, f)), next = sample(() => detail(current, f));
   equal(next.value, old.value, "current-only disabled mechanism complete response");

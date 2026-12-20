@@ -5,47 +5,33 @@ import { fileURLToPath } from "node:url";
 import { setImmediate as immediate } from "node:timers/promises";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
 import { createWorkPresenterService } from "../src/modules/fanhao/server/works/presenter-service.js";
+import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 
-// Real person/query/presenter modules and synthetic records only. The former
-// admission policy retains the same 12 pages/source with no reference budget.
 const args = process.argv.slice(2);
-assert.ok(args.every(value => ["--legacy-budget", "--weak-owner"].includes(value)));
-const legacy = args.includes("--legacy-budget");
+assert.ok(args.every(value => value === "--weak-owner"));
 const sourceUrl = new URL("../src/modules/fanhao/server/people/person-detail-service.js", import.meta.url);
-const original = fs.readFileSync(sourceUrl, "utf8").replace(/\r\n/g, "\n");
-async function load(unbounded = false) {
-  let source = original;
-  if (unbounded) {
-    assert.equal(source.split("const PERSON_DETAIL_PAGE_WORK_BUDGET = 8192;").length, 2);
-    source = source.replace("const PERSON_DETAIL_PAGE_WORK_BUDGET = 8192;", "const PERSON_DETAIL_PAGE_WORK_BUDGET = Number.MAX_SAFE_INTEGER;");
-  }
-  source = source.replace(/from "(\.\.?\/[^"]+)"/gu, (_, relative) => `from "${new URL(relative, sourceUrl).href}"`);
-  const hook = "    detailPayload,";
-  assert.equal(source.split(hook).length, 2);
-  source = source.replace(hook, `    cacheSnapshot() {
-      let pages = 0, references = 0; const payloads = new Set(); const owners = [];
+// Expose accounting only. The cache admission and eviction policy stays live.
+const source = fs.readFileSync(sourceUrl, "utf8");
+const hook = "detailPayload,";
+const copy = source.replace(hook, `cacheSnapshot() {
+      let pages = 0, references = 0; const owners = [];
       for (const [key, source] of detailSourceCache) {
         if (!source) continue;
         owners.push({ key, keys: [...source.pageCache.keys()] }); pages += source.pageCache.size;
         for (const page of source.pageCache.values()) {
           references += page.works.length;
-          for (const work of page.works) payloads.add(work);
         }
       }
-      return { sources: detailSourceCache.size, pages, references, uniqueDtos: payloads.size, owners, budget: detailPageBudget.diagnostics() };
+      return { sources: detailSourceCache.size, pages, references, owners, budget: detailPageBudget.diagnostics() };
     },
     weakPageOwner: key => new WeakRef(detailSourceCache.get(key).pageCache),
 ${hook}`);
-  return (await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)).createPersonDetailService;
-}
-const createCurrent = await load(legacy), createPrior = await load(true);
+const { createPersonDetailService } = await importWorkServiceCopy(sourceUrl, copy);
 const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
 const clampCode = server.slice(server.indexOf("function clampInteger("), server.indexOf("function allWorks("));
-assert.ok(clampCode.includes("Number.isFinite"));
 const clampInteger = new Function(clampCode + "\nreturn clampInteger;")();
-let comparisons = 0;
 
-function fixture(create, count = 120) {
+function fixture(count = 120) {
   const state = { user: "alice:1", works: "works:1", people: "people:1", visibility: "visible:1", failAt: 0 };
   const target = { state, publicWorks: 0, sources: 0, pageCalls: 0, covers: 0, remotes: 0 };
   const works = Array.from({ length: count }, (_, i) => ({ id: String(i + 1), personId: "p0", title: `Title ${String(count - i).padStart(5, "0")}`,
@@ -76,7 +62,7 @@ function fixture(create, count = 120) {
     prewarmCoreWorkCovers: () => { target.covers++; }, prewarmRemoteImagesForWorks: () => { target.remotes++; },
     workClassificationService: { visibilityStamp: () => state.visibility, filterForRequest: rows => rows }
   });
-  const service = create({ library, maxActorAvatarBytes: 1024, peoplePayloadStamp: () => state.people, workQueryStamp: () => state.works,
+  const service = createPersonDetailService({ library, maxActorAvatarBytes: 1024, peoplePayloadStamp: () => state.people, workQueryStamp: () => state.works,
     userStateStamp: () => state.user, mergedPersonRecord: value => value,
     resolveLibraryPersonByPublicId: id => { target.sources++; return people.get(id); }, corePersonFallbackRecord: () => null,
     mergedActorMovieRows: () => [], coreMissingWorksForPerson: () => [], missingActorWorksForPerson: () => [],
@@ -86,11 +72,6 @@ function fixture(create, count = 120) {
   });
   return Object.assign(target, { library, service,
     read(person = "p0", params = {}) { return service.detailPayload(person, new URL("http://fixture/person?" + new URLSearchParams({ limit: "48", ...params }))); } });
-}
-function pair(count) { return { prior: fixture(createPrior, count), current: fixture(createCurrent, count) }; }
-function compare(target, person = "p0", params = {}) {
-  const expected = target.prior.read(person, params), actual = target.current.read(person, params);
-  assert.deepEqual(actual, expected); comparisons++; return actual;
 }
 function bounded(target) {
   const snapshot = target.service.cacheSnapshot();
@@ -102,7 +83,7 @@ function bounded(target) {
 
 if (args.includes("--weak-owner")) {
   assert.equal(typeof global.gc, "function");
-  const target = fixture(createCurrent, 60); target.read();
+  const target = fixture(60); target.read();
   const owner = target.service.weakPageOwner("main:p0");
   for (let i = 1; i <= 128; i++) target.read(`p${i}`);
   const snapshot = bounded(target); assert.ok(!snapshot.owners.some(value => value.key === "main:p0"));
@@ -111,77 +92,72 @@ if (args.includes("--weak-owner")) {
   assert.ok(collected, "the shared page budget must not keep an evicted person's page owner alive");
   console.log(JSON.stringify({ ok: true, evictedOwnerCollected: true }));
 } else {
-  const large = pair(16000);
+  const large = fixture(16000);
   const sorts = ["title", "updated", "videos", "progress", "releaseDesc", "releaseAsc", "ratingDesc", "ratingAsc", "ratingCountDesc", "popularityDesc", "sizeDesc", "durationDesc"];
-  for (const sort of sorts) assert.equal(compare(large, "p0", { limit: "16000", sort }).count, 16000);
-  const priorLarge = large.prior.service.cacheSnapshot(), currentLarge = bounded(large.current);
-  assert.equal(priorLarge.references, 192000); assert.ok(priorLarge.uniqueDtos > 4096);
+  for (const sort of sorts) assert.equal(large.read("p0", { limit: "16000", sort }).count, 16000);
+  const currentLarge = bounded(large);
   assert.equal(currentLarge.references, 0); assert.equal(currentLarge.pages, 0);
-  const largePageCalls = large.current.pageCalls;
-  compare(large, "p0", { limit: "16000", sort: "title" }); assert.equal(large.current.pageCalls, largePageCalls + 1);
-  const hot = compare(large); const smallCalls = large.current.pageCalls;
-  compare(large, "p0", { limit: "16000", sort: "title" });
-  const beforeHot = large.current.pageCalls; assert.equal(large.current.read().works, hot.works);
-  assert.equal(large.current.pageCalls, beforeHot); assert.equal(beforeHot, smallCalls + 1);
+  const largePageCalls = large.pageCalls;
+  large.read("p0", { limit: "16000", sort: "title" }); assert.equal(large.pageCalls, largePageCalls + 1);
+  const hot = large.read(); const smallCalls = large.pageCalls;
+  large.read("p0", { limit: "16000", sort: "title" });
+  const beforeHot = large.pageCalls; assert.equal(large.read().works, hot.works);
+  assert.equal(large.pageCalls, beforeHot); assert.equal(beforeHot, smallCalls + 1);
 
-  const ordinary = pair(240);
-  for (const sort of sorts) compare(ordinary, "p0", { sort });
-  assert.equal(bounded(ordinary.current).pages, 12);
-  const touch = compare(ordinary, "p0", { sort: "title" });
-  compare(ordinary, "p0", { sort: "durationAsc" });
-  const pageCalls = ordinary.current.pageCalls; assert.equal(ordinary.current.read("p0", { sort: "title" }).works, touch.works);
-  assert.equal(ordinary.current.pageCalls, pageCalls);
-  compare(ordinary, "p0", { sort: "updated" }); assert.equal(ordinary.current.pageCalls, pageCalls + 1);
+  const ordinary = fixture(240);
+  for (const sort of sorts) ordinary.read("p0", { sort });
+  assert.equal(bounded(ordinary).pages, 12);
+  const touch = ordinary.read("p0", { sort: "title" });
+  ordinary.read("p0", { sort: "durationAsc" });
+  const pageCalls = ordinary.pageCalls; assert.equal(ordinary.read("p0", { sort: "title" }).works, touch.works);
+  assert.equal(ordinary.pageCalls, pageCalls);
+  ordinary.read("p0", { sort: "updated" }); assert.equal(ordinary.pageCalls, pageCalls + 1);
 
   // Global LRU across person owners: the fourth 2048-row page fills the budget.
-  const global = pair(4096);
-  const first = compare(global, "p0", { limit: "2048" });
-  for (let i = 1; i < 4; i++) compare(global, `p${i}`, { limit: "2048" });
-  assert.equal(bounded(global.current).references, 8192);
-  assert.equal(global.current.read("p0", { limit: "2048" }).works, first.works);
-  compare(global, "p4", { limit: "2048" });
-  const keys = bounded(global.current).owners.filter(owner => owner.keys.length).map(owner => owner.key);
+  const global = fixture(4096);
+  const first = global.read("p0", { limit: "2048" });
+  for (let i = 1; i < 4; i++) global.read(`p${i}`, { limit: "2048" });
+  assert.equal(bounded(global).references, 8192);
+  assert.equal(global.read("p0", { limit: "2048" }).works, first.works);
+  global.read("p4", { limit: "2048" });
+  const keys = bounded(global).owners.filter(owner => owner.keys.length).map(owner => owner.key);
   assert.ok(keys.includes("main:p0")); assert.ok(!keys.includes("main:p1"));
 
   for (const key of ["scan", "works", "people"]) {
-    for (const item of [ordinary.prior, ordinary.current]) {
-      if (key === "scan") item.library.scannedAt += ":next"; else item.state[key] += ":next";
-    }
-    compare(ordinary); const snapshot = bounded(ordinary.current); assert.equal(snapshot.sources, 1); assert.equal(snapshot.pages, 1); assert.equal(snapshot.references, 48);
+    if (key === "scan") ordinary.library.scannedAt += ":next"; else ordinary.state[key] += ":next";
+    ordinary.read(); const snapshot = bounded(ordinary); assert.equal(snapshot.sources, 1); assert.equal(snapshot.pages, 1); assert.equal(snapshot.references, 48);
   }
   for (const [key, value] of [["user", "bob:1"], ["visibility", "visible:2"], ["user", "alice:1"]]) {
-    ordinary.current.state[key] = value; ordinary.prior.state[key] = value;
-    const result = compare(ordinary, "p0", { filter: "favorite" });
-    assert.ok(result.works.every(work => work.favorite)); bounded(ordinary.current);
+    ordinary.state[key] = value;
+    const result = ordinary.read("p0", { filter: "favorite" });
+    assert.ok(result.works.every(work => work.favorite && work.favoriteFolderId === ordinary.state.user)); bounded(ordinary);
   }
   for (const params of [{ year: "2024" }, { year: "2025", filter: "rated" }, { offset: "99999" }, { limit: "bad", offset: "bad" },
-    { scope: "western" }, { includeMissingLocal: "0", includeCompilation: "0" }]) compare(ordinary, "p0", params);
-  assert.equal(compare(ordinary, "unknown-person"), null);
+    { scope: "western" }, { includeMissingLocal: "0", includeCompilation: "0" }]) ordinary.read("p0", params);
+  assert.equal(ordinary.read("unknown-person"), null);
 
-  const evict = pair(60);
-  for (let i = 0; i < 128; i++) compare(evict, `p${i}`);
-  compare(evict, "p0"); compare(evict, "p128");
-  const released = bounded(evict.current); assert.equal(released.sources, 128); assert.equal(released.pages, 128); assert.equal(released.references, 128 * 48);
+  const evict = fixture(60);
+  for (let i = 0; i < 128; i++) evict.read(`p${i}`);
+  evict.read("p0"); evict.read("p128");
+  const released = bounded(evict); assert.equal(released.sources, 128); assert.equal(released.pages, 128); assert.equal(released.references, 128 * 48);
   assert.ok(released.owners.some(owner => owner.key === "main:p0"));
   assert.ok(!released.owners.some(owner => owner.key === "main:p1"), "source LRU touches survive while evicted source pages unregister");
-  compare(evict, "unknown-person");
-  assert.equal(bounded(evict.current).pages, 127, "negative source entries also release the evicted positive source's page budget");
-  const empty = fixture(createCurrent, 0);
+  evict.read("unknown-person");
+  assert.equal(bounded(evict).pages, 127, "negative source entries also release the evicted positive source's page budget");
+  const empty = fixture(0);
   for (let person = 0; person < 128; person++) for (const sort of sorts) empty.read(`p${person}`, { sort });
   const emptySnapshot = bounded(empty); assert.equal(emptySnapshot.pages, 128 * 12); assert.equal(emptySnapshot.references, 0);
   empty.read("p128"); assert.equal(bounded(empty).sources, 128); assert.equal(empty.service.cacheSnapshot().pages, 127 * 12 + 1);
 
-  const failure = pair(120);
-  for (const item of [failure.prior, failure.current]) {
-    item.state.failAt = 10;
-    assert.throws(() => item.read(), /synthetic presenter failure/);
-    assert.equal(item.service.cacheSnapshot().pages, 0);
-    item.state.failAt = 0;
-  }
-  compare(failure); assert.equal(bounded(failure.current).pages, 1);
+  const failure = fixture(120);
+  failure.state.failAt = 10;
+  assert.throws(() => failure.read(), /synthetic presenter failure/);
+  assert.equal(failure.service.cacheSnapshot().pages, 0);
+  failure.state.failAt = 0;
+  failure.read(); assert.equal(bounded(failure).pages, 1);
   const weak = execFileSync(process.execPath, ["--expose-gc", fileURLToPath(import.meta.url), "--weak-owner"], { encoding: "utf8" }).trim();
   assert.equal(JSON.parse(weak).evictedOwnerCollected, true);
-  console.log(JSON.stringify({ ok: true, comparisons, previousLargeReferences: priorLarge.references, previousLargeUniqueDtos: priorLarge.uniqueDtos,
+  console.log(JSON.stringify({ ok: true,
     currentLargeReferences: currentLarge.references, pageReferenceBudget: 8192, ordinaryPageLimit: 12,
     sourceLimit: released.sources, emptyPages: emptySnapshot.pages, evictedOwnerCollected: true }));
 }

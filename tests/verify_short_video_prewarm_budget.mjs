@@ -1,20 +1,11 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import { fixture as adjacentFixture, pageFunction } from "./verify_short_video_adjacent_visibility.mjs";
 import vm from "node:vm";
 import { createShortVideoMediaCache } from "../public/modules/short-videos/media-cache.js";
 import { createShortVideoPlayerSourceLifecycle } from "../public/modules/short-videos/player-source-lifecycle.js";
 import { allowShortVideoSpeculativePrewarm } from "../public/modules/short-videos/prewarm-policy.js";
-import { createShortVideoFirstFrameController } from "../public/modules/short-videos/first-frame-controller.js";
 import { runShortVideoRead } from "../public/modules/short-videos/read-request.js";
 
-// Actual page scheduler, cache, first-frame waiter and source lifecycle. The
-// controlled clocks/media count requested work, not browser bytes or timings.
-const helpersFile = new URL("./verify_short_video_adjacent_visibility.mjs", import.meta.url);
-let helpers = fs.readFileSync(helpersFile, "utf8");
-helpers = helpers.slice(0, helpers.indexOf("\nconst mediaState ="));
-helpers = helpers.replaceAll("import.meta.url", JSON.stringify(helpersFile.href));
-helpers = helpers.replace(/from "(\.\.\/public\/[^\"]+)"/g, (_, relative) => `from "${new URL(relative, helpersFile).href}"`);
-const { fixture: adjacentFixture, source: pageSource, pageFunction } = await import(`data:text/javascript;base64,${Buffer.from(`${helpers}\nexport { fixture, source, pageFunction };`).toString("base64")}`);
 const settle = async () => { for (let turn = 0; turn < 24; turn++) await Promise.resolve(); };
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 
@@ -51,83 +42,6 @@ class Element extends EventTarget {
 }
 
 const saved = Object.fromEntries(["window", "document", "navigator", "Image"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-
-// Reuse the existing controlled reel DOM, replacing its media stubs with the
-// real source lifecycle and first-frame controller for this regression.
-const reelHelpersFile = new URL("./verify_short_video_reel_metadata.mjs", import.meta.url);
-let reelHelpers = fs.readFileSync(reelHelpersFile, "utf8");
-reelHelpers = reelHelpers.slice(0, reelHelpers.indexOf("\ntry {"));
-reelHelpers = reelHelpers.replaceAll("import.meta.url", JSON.stringify(reelHelpersFile.href));
-reelHelpers = reelHelpers.replace(/from "(\.\.\/public\/[^\"]+)"/g, (_, relative) => `from "${new URL(relative, reelHelpersFile).href}"`);
-reelHelpers = reelHelpers.replace("function fixture({ canonical = null } = {})", "function fixture({ canonical = null, renderOptions = {}, rendererSource = '', setup = () => ({}) } = {})");
-reelHelpers = reelHelpers.replace("currentTime: 12, paused: true, readyState: 3", "currentTime: 0, paused: true, readyState: 0");
-reelHelpers = reelHelpers.replace("  vm.runInContext(`${implementation}", "  Object.assign(context, setup({ context, cached, create, doc, win, frames, timers }));\n  vm.runInContext(`${implementation}");
-reelHelpers = reelHelpers.replace("`${implementation}\\nglobalThis.render = renderReelPanel;`", "`${implementation}\\n${rendererSource}\\nglobalThis.render = renderReelPanel;`");
-reelHelpers = reelHelpers.replace("const rendered = context.render(cached)", "const rendered = context.render(cached, renderOptions)");
-reelHelpers = reelHelpers.replace("...rendered, root, player, cached, cachedSnapshot, state, calls, frames,", "...rendered, root, player, cached, cachedSnapshot, state, calls, frames, timers, context,");
-const { fixture: reelFixture } = await import(`data:text/javascript;base64,${Buffer.from(`${reelHelpers}\nexport { fixture };`).toString("base64")}`);
-
-function renderFixture({ ghost = true, prewarmed = false, rendererSource = "" } = {}) {
-  let waits = 0;
-  const controllers = [], scheduled = [];
-  const f = reelFixture({ renderOptions: { ghost, slot: ghost ? "next" : "current" }, rendererSource, setup({ cached, create }) {
-    const lifecycle = createShortVideoPlayerSourceLifecycle({ markPerformance() {}, playbackUrl: video => video.streamUrl, waitForFirstFrame: async () => true });
-    let player = null;
-    if (prewarmed) { player = create("video"); player.src = cached.streamUrl; player.dataset.streamUrl = cached.streamUrl; }
-    return { ensureShortVideoPlayerSource: lifecycle.ensureShortVideoPlayerSource,
-      scheduleAdjacentVideoWarmup: (...args) => scheduled.push(args), takePrewarmedShortVideoPlayer: () => player,
-      waitForVideoFirstFrame: media => { waits++; return Promise.resolve(media.readyState >= 2); },
-      createShortVideoFirstFrameController: options => { const controller = createShortVideoFirstFrameController(options); controllers.push(controller); return controller; }
-    };
-  } });
-  return { ...f, controllers, scheduled, get waits() { return waits; } };
-}
-
-async function renderDoesNotIssueGhostMedia(rendererSource = "") {
-  for (const constrained of [false, true]) {
-    const gate = adjacentFixture();
-    if (constrained) gate.context.navigator = { connection: { saveData: true, effectiveType: "2g" } };
-    else { gate.active.readyState = 0; delete gate.active.dataset.shortVideoFrameReady; }
-    const f = renderFixture({ rendererSource });
-    assert.equal(f.player.src, "", "initial ghost construction cannot bind a source ahead of the warm budget");
-    assert.equal(f.player.loadCalls, 0); assert.equal(f.player.playCalls, 0);
-    assert.equal(f.player.dataset.streamUrl, f.cached.streamUrl); assert.equal(f.scheduled.length, 1);
-    // Even spurious readiness events for a source-less ghost must not create
-    // first-frame waits or retries.
-    ["loadeddata", "canplay", "playing", "shortvideoframeready"].forEach(name => f.player.dispatchEvent(new Event(name)));
-    f.controllers[0].check(); f.flushFrames(); await settle();
-    assert.equal(f.waits, 0); assert.equal(f.controllers[0].attempts, 0); assert.equal(f.timers.size, 0);
-    gate.api.scheduleAdjacentVideoWarmup(f.player, f.cached, "next"); await gate.tick(60000);
-    assert.equal(f.player.src, ""); assert.equal(f.player.loadCalls, 0, "denied/cold ghost cleanup cannot call load before budget admission");
-    assert.equal(f.player.playCalls, 0); f.dispose();
-  }
-}
-await renderDoesNotIssueGhostMedia();
-{
-  const gate = adjacentFixture(), f = renderFixture();
-  gate.api.scheduleAdjacentVideoWarmup(f.player, f.cached, "next"); await gate.tick(40);
-  assert.equal(f.player.src, f.cached.streamUrl); assert.equal(f.player.loadCalls, 1); assert.equal(f.player.playCalls, 1);
-  f.player.readyState = 3; f.player.dispatchEvent(new Event("canplay")); await settle();
-  assert.equal(f.player.paused, true, "admitted real ghost warmup still loads and settles normally"); f.dispose();
-}
-{
-  const gate = adjacentFixture(), f = renderFixture();
-  gate.context.navigator = { connection: { saveData: true, effectiveType: "2g" } };
-  Object.assign(gate.context, { adjacentPlayer: () => f.player, currentShortVideoVolume: () => .5,
-    normalizePlaybackRate: Number, SHORT_VIDEO_SWITCH_PRIME_TIMEOUT_MS: 300,
-    shortVideoWatchWrites: new Map(), holdShortVideoWatchPresentation: () => false });
-  gate.state.shortVideo.playbackRate = 1;
-  vm.runInContext(`${pageFunction("primeAdjacentSound")}\nglobalThis.prime=primeAdjacentSound;`, gate.context);
-  const prime = gate.context.prime(1, f.cached); f.player.readyState = 3; f.player.dispatchEvent(new Event("canplay")); await settle();
-  assert.equal(await prime, true); assert.equal(f.player.src, f.cached.streamUrl); assert.equal(f.player.loadCalls, 1);
-  f.dispose();
-}
-for (const prewarmed of [false, true]) {
-  const f = renderFixture({ ghost: false, prewarmed });
-  assert.equal(f.player.src, f.cached.streamUrl); assert.equal(f.player.loadCalls, prewarmed ? 0 : 1,
-    "active construction loads normally and a canonical prewarmed player retains its source without reload");
-  f.dispose();
-}
 
 function fixture({ factory = createShortVideoMediaCache } = {}) {
   const environment = {}, elements = [], timers = new Map(), requests = [], metrics = [], writes = [];

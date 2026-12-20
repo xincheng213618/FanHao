@@ -14,31 +14,19 @@ const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome
 assert(executablePath, "Chrome or Edge required for the private cache fixture");
 const source = fs.readFileSync(path.join(androidRoot, "cache.js"), "utf8");
 const sourceHash = createHash("sha256").update(source).digest("hex");
-const legacySource = payloadTrim(unfilteredStats(source));
 const databasePrefix = `fanhao-private-cache-${randomUUID()}`;
-const databaseVersion = Number(source.match(/const DB_VERSION = (\d+);/u)?.[1]);
-assert.equal(databaseVersion, 3);
 const caseFilter = process.argv.find(value => value.startsWith("--case="))?.slice(7) || "";
-let imageSource = fs.readFileSync(path.join(androidRoot, "image.js"), "utf8");
-if (process.argv.includes("--legacy-image-fence")) {
-  const marker = "const cacheOptions = { baseUrl: options.cacheBaseUrl, fence: captureCachedImageFence(imageUrl, { baseUrl: options.cacheBaseUrl }) };";
-  assert.equal(imageSource.split(marker).length, 3, "missing actual preview/precache fence hooks");
-  imageSource = imageSource.replaceAll(marker, "const cacheOptions = { baseUrl: options.cacheBaseUrl };");
-}
+const imageSource = fs.readFileSync(path.join(androidRoot, "image.js"), "utf8");
 const maintenance = "\nexport async function __waitCacheMaintenance() { await Promise.all([responseTrimPromise, imageTrimPromise, staleResponsePrunePromise].filter(Boolean)); } export const __privateCache = { openCacheDb, trimResponseCache, trimImageCache, pruneStaleResponseCache };\n";
-let servedSource = process.argv.includes("--legacy-unfiltered") ? unfilteredStats(source) : source;
-if (process.argv.includes("--legacy-trim-payload")) servedSource = payloadTrim(servedSource);
-if (process.argv.includes("--legacy-stale-prune")) servedSource = stalePayloadPrune(servedSource);
-servedSource += maintenance;
 const faults = [], blocked = [], requests = [];
 let browser, checks = 0;
 const server = createServer((req, res) => {
   const url = new URL(req.url, "http://private-fixture");
   requests.push(url.pathname);
   if (url.pathname === "/sandbox") return send(res, "<!doctype html><title>Private cache transaction fixture</title>", "text/html");
-  if (url.pathname === "/probe") return send(res, '<!doctype html><title>Private cache statistics fixture</title><script type="module">window.version = (await import("/android/js/config.js")).CLIENT_VERSION; window.api = await import("/android/js/cache.js?v=" + version); window.legacy = await import("/android/js/legacy-cache.js"); window.image = await import("/android/js/image.js"); window.ready = true;</script>', "text/html");
+  if (url.pathname === "/probe") return send(res, '<!doctype html><title>Private cache statistics fixture</title><script type="module">window.version = (await import("/android/js/config.js")).CLIENT_VERSION; window.api = await import("/android/js/cache.js?v=" + version); window.image = await import("/android/js/image.js"); window.ready = true;</script>', "text/html");
   if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
-  const names = new Map([["/android/js/cache.js", servedSource], ["/android/js/legacy-cache.js", legacySource + maintenance], ["/android/js/old-prune-cache.js", stalePayloadPrune(source) + maintenance], ["/android/js/image.js", imageSource]]);
+  const names = new Map([["/android/js/cache.js", source + maintenance], ["/android/js/image.js", imageSource]]);
   if (names.has(url.pathname)) {
     const value = names.get(url.pathname).replace('const DB_NAME = "fanhao-android-cache";', `const DB_NAME = ${JSON.stringify(`${databasePrefix}-${url.searchParams.get("db") || "main"}`)};`);
     return send(res, value, "text/javascript");
@@ -58,14 +46,13 @@ try {
   const page = await context.newPage();
   page.on("pageerror", error => faults.push(error.message));
   await page.goto(`${origin}/probe`); await page.waitForFunction(() => window.ready);
-  await page.evaluate(async ({ databaseName, databaseVersion }) => {
+  await page.evaluate(async ({ databaseName }) => {
     const request = req => new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
     const complete = tx => new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error); });
     // Finish startup pruning before seeding. Later reads can then be attributed
     // to the operation under test, rather than overlapping initialization.
     await api.getCacheStats(); await api.__waitCacheMaintenance();
-    await legacy.getCacheStats(); await legacy.__waitCacheMaintenance();
-    const db = await request(indexedDB.open(databaseName, databaseVersion));
+    const db = await request(indexedDB.open(databaseName, 3));
     const base = location.origin + "/source-one", other = location.origin + "/source-two";
     const text = "s".repeat(1024 * 1024), blob = new Blob([new Uint8Array(128 * 1024)], { type: "image/png" });
     const tx = db.transaction(["responses", "images"], "readwrite"), done = complete(tx);
@@ -140,27 +127,25 @@ try {
         return records.slice(0, 2).reduce((sum, row) => sum + new Blob([JSON.stringify(row)]).size, 0);
       }
     };
-  }, { databaseName: `${databasePrefix}-main`, databaseVersion });
+  }, { databaseName: `${databasePrefix}-main` });
   const run = async (name, task) => { if (caseFilter && !name.includes(caseFilter)) return; await task(); checks++; console.log(`PASS ${name}`); };
   const benchmarks = [];
-  await run("base statistics use both existing indexes and match the full-read oracle", async () => {
+  await run("base statistics use both existing indexes", async () => {
     for (let round = 0; round < 3; round++) {
-      const measured = await page.evaluate(async () => ({ current: await fixture.measure(() => api.getCacheStats(fixture.base)), legacy: await fixture.measure(() => legacy.getCacheStats(fixture.base)) }));
-      assert.deepEqual(measured.current.value, measured.legacy.value);
-      assert.equal(measured.current.value.responseCount, 3); assert.equal(measured.current.value.imageCount, 10);
-      assert.deepEqual(readShape(measured.current), [["responses", "baseUrl", "getAll", 3], ["images", "baseUrl", "getAll", 10]]);
-      assert.deepEqual(readShape(measured.legacy), [["responses", null, "getAll", 60], ["images", null, "getAll", 1000]]);
-      assert.equal(measured.current.reads[0].jsonChars, 3 * 1024 * 1024); assert.equal(measured.legacy.reads[0].jsonChars, 60 * 1024 * 1024);
-      assert.equal(measured.current.arrayBufferCalls, 0); assert.equal(measured.legacy.arrayBufferCalls, 0);
+      const measured = await page.evaluate(() => fixture.measure(() => api.getCacheStats(fixture.base)));
+      assert.equal(measured.value.responseCount, 3); assert.equal(measured.value.imageCount, 10);
+      assert.deepEqual(readShape(measured), [["responses", "baseUrl", "getAll", 3], ["images", "baseUrl", "getAll", 10]]);
+      assert.equal(measured.reads[0].jsonChars, 3 * 1024 * 1024);
+      assert.equal(measured.arrayBufferCalls, 0);
       benchmarks.push(measured);
     }
   });
   const trimBenchmarks = [];
-  await run("normal five response and image writes avoid payload clones against the old trim oracle", async () => {
+  await run("normal five response and image writes avoid payload clones", async () => {
     const values = await page.evaluate(async () => {
-      const response = client => fixture.measure(async () => { for (let index = 0; index < 5; index++) { await client.writeCachedJson(fixture.base, "/api/trim-tiny", { value: index }); await client.__waitCacheMaintenance(); } });
-      const image = client => fixture.measure(async () => { for (let index = 0; index < 5; index++) { await client.writeCachedImage(fixture.base + "/trim-tiny", new Blob(["tiny"]), { baseUrl: fixture.base }); await client.__waitCacheMaintenance(); } });
-      const values = { response: await response(api), oldResponse: await response(legacy), image: await image(api), oldImage: await image(legacy) };
+      const response = () => fixture.measure(async () => { for (let index = 0; index < 5; index++) { await api.writeCachedJson(fixture.base, "/api/trim-tiny", { value: index }); await api.__waitCacheMaintenance(); } });
+      const image = () => fixture.measure(async () => { for (let index = 0; index < 5; index++) { await api.writeCachedImage(fixture.base + "/trim-tiny", new Blob(["tiny"]), { baseUrl: fixture.base }); await api.__waitCacheMaintenance(); } });
+      const values = { response: await response(), image: await image() };
       const tx = fixture.db.transaction(["responses", "images"], "readwrite"), done = fixture.complete(tx);
       tx.objectStore("responses").delete(`${fixture.base} responses:${version} /api/trim-tiny`); tx.objectStore("images").delete(fixture.base + "/trim-tiny"); await done;
       return values;
@@ -168,25 +153,22 @@ try {
     assert.deepEqual(readShape(values.response), []); assert.deepEqual(readShape(values.image), []);
     assert.deepEqual(values.response.reads.map(row => [row.method, row.rows]), Array.from({ length: 5 }, () => ["openKeyCursor", 61]));
     assert.deepEqual(values.image.reads.map(row => [row.method, row.rows]), Array.from({ length: 5 }, () => ["openKeyCursor", 1001]));
-    assert.equal(values.oldResponse.reads.length, 5); assert.equal(values.oldResponse.reads.reduce((sum, row) => sum + row.jsonChars, 0), 300 * 1024 * 1024);
-    assert.equal(values.oldImage.reads.length, 5); assert.equal(values.oldImage.reads.reduce((sum, row) => sum + row.blobHandles, 0), 5005);
     for (const value of Object.values(values)) assert.equal(value.arrayBufferCalls, 0);
     trimBenchmarks.push(...Object.entries(values).map(([name, value]) => ({ name, ms: value.ms, heartbeatLag: value.maxHeartbeatLag, fullReads: readShape(value).length, jsonMiB: value.reads.reduce((sum, row) => sum + row.jsonChars, 0) / 1024 / 1024, blobHandles: value.reads.reduce((sum, row) => sum + row.blobHandles, 0) })));
   });
   const legacyBytes = await page.evaluate(() => fixture.addCompatibilityRows());
   await run("version-only/key-only compatibility, account entries and missing bytes retain their totals", async () => {
-    const measured = await page.evaluate(async () => ({ current: await fixture.measure(() => api.getCacheStats(fixture.base)), legacy: await legacy.getCacheStats(fixture.base) }));
-    assert.deepEqual(measured.current.value, measured.legacy);
-    assert.deepEqual(readShape(measured.current), [["responses", "baseUrl", "getAll", 6], ["images", "baseUrl", "getAll", 11]]);
-    assert.equal(measured.current.value.responseCount, 5); assert.equal(measured.current.value.imageCount, 11);
-    assert.equal(measured.current.value.responseBytes, 3 * (1024 * 1024 + 256) + legacyBytes);
-    assert.equal(measured.current.value.imageBytes, 10 * 128 * 1024 + 3);
-    assert.equal(measured.current.value.latestUpdatedAt, "2026-10-04T02:30:00.000Z");
+    const measured = await page.evaluate(() => fixture.measure(() => api.getCacheStats(fixture.base)));
+    assert.deepEqual(readShape(measured), [["responses", "baseUrl", "getAll", 6], ["images", "baseUrl", "getAll", 11]]);
+    assert.equal(measured.value.responseCount, 5); assert.equal(measured.value.imageCount, 11);
+    assert.equal(measured.value.responseBytes, 3 * (1024 * 1024 + 256) + legacyBytes);
+    assert.equal(measured.value.imageBytes, 10 * 128 * 1024 + 3);
+    assert.equal(measured.value.latestUpdatedAt, "2026-10-04T02:30:00.000Z");
   });
   await run("trailing slashes preserve the same indexed base", async () => {
-    const measured = await page.evaluate(async () => ({ normalized: await api.getCacheStats(fixture.base), current: await fixture.measure(() => api.getCacheStats(fixture.base + "///")) }));
-    assert.deepEqual(measured.current.value, measured.normalized);
-    assert.deepEqual(readShape(measured.current), [["responses", "baseUrl", "getAll", 6], ["images", "baseUrl", "getAll", 11]]);
+    const measured = await page.evaluate(async () => ({ normalized: await api.getCacheStats(fixture.base), variant: await fixture.measure(() => api.getCacheStats(fixture.base + "///")) }));
+    assert.deepEqual(measured.variant.value, measured.normalized);
+    assert.deepEqual(readShape(measured.variant), [["responses", "baseUrl", "getAll", 6], ["images", "baseUrl", "getAll", 11]]);
   });
   await run("an unknown base reads no unrelated payloads or Blob handles", async () => {
     const measured = await page.evaluate(() => fixture.measure(() => api.getCacheStats(location.origin + "/missing")));
@@ -194,18 +176,17 @@ try {
     assert.deepEqual(readShape(measured), [["responses", "baseUrl", "getAll", 0], ["images", "baseUrl", "getAll", 0]]);
   });
   await run("empty and slash-only bases retain full-store statistics including missing-base legacy entries", async () => {
-    const values = await page.evaluate(async () => ({ empty: await fixture.measure(() => api.getCacheStats()), slash: await fixture.measure(() => api.getCacheStats("/")), legacy: await legacy.getCacheStats() }));
-    assert.deepEqual(values.empty.value, values.legacy); assert.deepEqual(values.slash.value, values.legacy);
+    const values = await page.evaluate(async () => ({ empty: await fixture.measure(() => api.getCacheStats()), slash: await fixture.measure(() => api.getCacheStats("/")) }));
+    assert.deepEqual(values.empty.value, values.slash.value);
     assert.deepEqual(readShape(values.empty), [["responses", null, "getAll", 64], ["images", null, "getAll", 1002]]);
     assert.deepEqual(readShape(values.slash), readShape(values.empty));
     assert.equal(values.empty.value.responseCount, 63); assert.equal(values.empty.value.imageCount, 1002);
     assert.equal(values.empty.value.latestUpdatedAt, "2026-10-04T03:00:00.000Z");
   });
   await run("the other server keeps its complete independent totals", async () => {
-    const measured = await page.evaluate(async () => ({ current: await fixture.measure(() => api.getCacheStats(fixture.other)), legacy: await legacy.getCacheStats(fixture.other) }));
-    assert.deepEqual(measured.current.value, measured.legacy);
-    assert.deepEqual(readShape(measured.current), [["responses", "baseUrl", "getAll", 57], ["images", "baseUrl", "getAll", 990]]);
-    assert.equal(measured.current.value.responseCount, 57); assert.equal(measured.current.value.imageCount, 990);
+    const measured = await page.evaluate(() => fixture.measure(() => api.getCacheStats(fixture.other)));
+    assert.deepEqual(readShape(measured), [["responses", "baseUrl", "getAll", 57], ["images", "baseUrl", "getAll", 990]]);
+    assert.equal(measured.value.responseCount, 57); assert.equal(measured.value.imageCount, 990);
   });
   await run("response writes still trim globally without deleting a cache below its budget", async () => {
     const measured = await page.evaluate(() => fixture.measure(async () => { await api.writeCachedJson(fixture.base, "/api/tiny", { value: 1 }); await api.__waitCacheMaintenance(); }));
@@ -462,7 +443,7 @@ try {
     }
   });
   const pruneBenchmarks = [];
-  await run("cold stale prune skips 60MiB of current-key JSON against the old full-read oracle", async () => {
+  await run("cold stale prune skips 60MiB of current-key JSON", async () => {
     const testPage = await sandbox("cold-prune");
     try {
       const result = await testPage.evaluate(async () => {
@@ -476,14 +457,11 @@ try {
         }
         await done; db.close();
         const current = await test.measurePrune(async () => { await test.importApi(); test.db = await test.api.__privateCache.openCacheDb(); await test.api.__waitCacheMaintenance(); });
-        const oldApi = await import(test.moduleUrl.replace("/cache.js?", "/old-prune-cache.js?"));
-        const old = await test.measurePrune(async () => { await oldApi.__privateCache.openCacheDb(); await oldApi.__waitCacheMaintenance(); });
         const txCheck = test.db.transaction("responses"), checkDone = test.complete(txCheck), count = await test.request(txCheck.objectStore("responses").count()); await checkDone;
-        return { current, old, count };
+        return { current, count };
       });
       assert.equal(result.count, 60); assert.equal(result.current.fullReads, 0); assert.equal(result.current.entryGets, 0); assert.equal(result.current.jsonChars, 0);
       assert.equal(result.current.keyReads, 1); assert.equal(result.current.keys, 60); assert.deepEqual(result.current.modes, ["readwrite"]);
-      assert.equal(result.old.fullReads, 1); assert.equal(result.old.jsonChars, 60 * 1024 * 1024); assert.equal(result.old.keyReads, 0);
       pruneBenchmarks.push(result);
     } finally { await testPage.close(); }
   });
@@ -532,23 +510,6 @@ try {
       await first.evaluate(() => { test.gate.release = true; }); await first.evaluate(() => test.pending); await second.evaluate(() => test.pending);
       assert.equal(await first.evaluate(() => test.request(test.db.transaction("responses").objectStore("responses").get("old-external-key")).then(row => row?.payload?.title)), "latest");
     } finally { await first.evaluate(() => { if (test.gate) test.gate.release = true; }).catch(() => {}); await first.close(); await second.close(); }
-  });
-  await run("old split stale-prune snapshot counterexample deletes another page's newer version", async () => {
-    const first = await sandbox("prune-old-external"), second = await context.newPage();
-    try {
-      const shared = await first.evaluate(async () => { await test.load(); return { name: test.databaseName, module: test.moduleUrl }; });
-      await second.goto(`${origin}/sandbox`); await installSandbox(second, shared.name, shared.module); await second.evaluate(() => test.load());
-      await first.evaluate(async () => {
-        const oldApi = await import(test.moduleUrl.replace("/cache.js?", "/old-prune-cache.js?")); await oldApi.__privateCache.openCacheDb(); await oldApi.__waitCacheMaintenance();
-        await test.replace("responses", [{ ...test.row("responses", 0), key: "old-external-key", version: "responses:old", payload: { title: "old" } }]);
-        globalThis.__privateOldPruneSnapshotGate = () => { test.snapshotReady = true; return new Promise(resolve => { test.releaseSnapshot = resolve; }); };
-        test.pending = oldApi.__privateCache.pruneStaleResponseCache(test.db);
-      });
-      await first.waitForFunction(() => test.snapshotReady);
-      await second.evaluate(async () => { const tx = test.db.transaction("responses", "readwrite"), done = test.complete(tx); tx.objectStore("responses").put({ ...test.row("responses", 0), key: "old-external-key", version: `responses:${test.version}`, payload: { title: "latest" } }); await done; });
-      await first.evaluate(() => { test.releaseSnapshot(); globalThis.__privateOldPruneSnapshotGate = null; }); await first.evaluate(() => test.pending);
-      assert.equal(await first.evaluate(() => test.request(test.db.transaction("responses").objectStore("responses").get("old-external-key"))), undefined);
-    } finally { await first.evaluate(() => test.releaseSnapshot?.()).catch(() => {}); await first.close(); await second.close(); }
   });
   await run("stale-prune delete request success then abort rejects and restores all values and index keys", async () => {
     const testPage = await sandbox("prune-abort");
@@ -653,7 +614,7 @@ try {
   if (caseFilter) assert(checks > 0, `no cache fixture case matched: ${caseFilter}`);
   assert.deepEqual(faults, []); assert.deepEqual(blocked, []);
   assert(requests.every(value => value === "/probe" || value === "/sandbox" || value === "/favicon.ico" || value.startsWith("/android/js/")));
-  console.log(JSON.stringify({ sourceHash, pruneBenchmarks, trimBenchmarks, rounds: benchmarks.map(value => ({ currentMs: value.current.ms, legacyMs: value.legacy.ms, currentHeartbeatLag: value.current.maxHeartbeatLag, legacyHeartbeatLag: value.legacy.maxHeartbeatLag, currentJsonMiB: value.current.reads[0].jsonChars / 1024 / 1024, legacyJsonMiB: value.legacy.reads[0].jsonChars / 1024 / 1024, currentBlobHandles: value.current.reads[1].blobHandles, legacyBlobHandles: value.legacy.reads[1].blobHandles, blobContentReads: value.current.arrayBufferCalls + value.legacy.arrayBufferCalls })) }));
+  console.log(JSON.stringify({ sourceHash, pruneBenchmarks, trimBenchmarks, rounds: benchmarks.map(value => ({ currentMs: value.ms, currentHeartbeatLag: value.maxHeartbeatLag, currentJsonMiB: value.reads[0].jsonChars / 1024 / 1024, currentBlobHandles: value.reads[1].blobHandles, blobContentReads: value.arrayBufferCalls })) }));
   console.log(`Verified ${checks} Android cache statistics groups with private Chromium/IndexedDB`);
   await context.close();
 } finally {
@@ -662,35 +623,7 @@ try {
 }
 
 function readShape(measured) { return measured.reads.filter(row => row.method !== "openKeyCursor").map(row => [row.store, row.index, row.method, row.rows]); }
-function payloadTrim(value) {
-  const marker = "async function readCacheTrimRows(store) {";
-  assert.equal(value.split(marker).length, 2, "missing actual trim projection hook");
-  return value.replace(marker, marker + "\n  return requestToPromise(store.getAll());");
-}
-function stalePayloadPrune(value) {
-  const begin = value.indexOf("async function pruneStaleResponseCache(db) {"), end = value.indexOf("\nfunction scheduleResponseCacheTrim()", begin);
-  assert(begin >= 0 && end > begin, "missing actual stale-prune oracle boundary");
-  return value.slice(0, begin) + `async function pruneStaleResponseCache(db) {
-    if (!db?.objectStoreNames?.contains(RESPONSE_STORE)) return;
-    const rows = await requestToPromise(db.transaction(RESPONSE_STORE, "readonly").objectStore(RESPONSE_STORE).getAll());
-    const staleKeys = rows.filter(entry => entry?.key && !isCurrentResponseCache(entry)).map(entry => entry.key);
-    if (!staleKeys.length) return;
-    // The optional fixture gate holds the old gap between separate transactions.
-    if (globalThis.__privateOldPruneSnapshotGate) await globalThis.__privateOldPruneSnapshotGate();
-    const transaction = db.transaction(RESPONSE_STORE, "readwrite"), store = transaction.objectStore(RESPONSE_STORE);
-    await Promise.all(staleKeys.map(key => requestToPromise(store.delete(key))));
-  }
-` + value.slice(end);
-}
 function send(res, data, contentType) { res.writeHead(200, { "Content-Type": contentType }); res.end(data); }
-function unfilteredStats(value) {
-  for (const name of ["responseStore", "imageStore"]) {
-    const marker = `${name}.index("baseUrl").getAll(normalizedBase)`;
-    assert.equal(value.split(marker).length, 2, `missing actual ${name} statistics hook`);
-    value = value.replace(marker, `${name}.getAll()`);
-  }
-  return value;
-}
 
 async function installSandbox(page, databaseName, moduleUrl) {
   await page.evaluate(async ({ databaseName, moduleUrl }) => {

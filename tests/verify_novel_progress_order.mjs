@@ -3,18 +3,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import { createNovelStore as currentFactory, novelWriteOperationHash } from "../src/modules/novels/server/store.js";
+import { createNovelStore, novelWriteOperationHash } from "../src/modules/novels/server/store.js";
 import { createNovelWriteWorkerClient } from "../src/modules/novels/server/write-worker-client.js";
 import { routeNovelApi } from "../src/modules/novels/server/routes.js";
 
 // All bodies, books and databases are synthetic. No application server is started.
-// --legacy executes HEAD's actual store for the original SQLite ordering proof.
-const legacy = process.argv.includes("--legacy");
-const factory = legacy ? await legacyFactory() : currentFactory;
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-progress-order-"));
 const TTL = 24 * 60 * 60 * 1000;
 const text = "第一章 开始\n\n合成第一章正文。\n\n第二章 继续\n\n合成第二章正文。";
@@ -26,7 +21,7 @@ let passed = 0;
 const test = (name, run) => tests.push({ name, run });
 const fresh = () => {
   const dbPath = owned(`progress-${++serial}.sqlite`);
-  const store = factory({ dbPath });
+  const store = createNovelStore({ dbPath });
   stores.add(store);
   const detail = store.uploadBook({ fileName: "synthetic.txt", text });
   return { dbPath, store, detail };
@@ -237,7 +232,7 @@ test("an observed expiry cannot be reversed even without another successful save
     assert.equal(expired.status, 409);
     assert.equal(expired.data.code, "NOVEL_PROGRESS_SESSION_EXPIRED");
     clock.now = start + TTL - 1;
-    const restarted = factory({ dbPath: fixture.dbPath });
+    const restarted = createNovelStore({ dbPath: fixture.dbPath });
     stores.add(restarted);
     const rejected = await route(restarted, fixture.detail.book.id, "POST", late);
     assert.equal(rejected.status, 409, "a wall-clock rollback must not resurrect a session the server already reported expired");
@@ -412,7 +407,7 @@ test("a real Worker reports a durable expiry without retaining a failed-operatio
 });
 
 try {
-  for (const item of legacy ? tests.slice(0, 1) : tests) {
+  for (const item of tests) {
     await item.run(); passed += 1; console.log(`PASS ${item.name}`);
   }
   console.log(`PASS novel progress order: ${passed} groups (actual store/routes/SQLite; real Worker restart)`);
@@ -474,10 +469,4 @@ function seedGlobalCapacity(fixture, startedAt) {
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   });
-}
-async function legacyFactory() {
-  const relative = "src/modules/novels/server/store.js";
-  let source = execFileSync("git", ["show", `HEAD:${relative}`], { cwd: path.resolve(import.meta.dirname, ".."), encoding: "utf8", windowsHide: true });
-  source = source.replace(/(from\s+["'])(\.{1,2}\/[^"']+)(["'])/g, (_match, prefix, specifier, quote) => `${prefix}${pathToFileURL(path.resolve(import.meta.dirname, "..", path.dirname(relative), specifier)).href}${quote}`);
-  return (await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)).createNovelStore;
 }

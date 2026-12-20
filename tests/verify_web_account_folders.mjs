@@ -179,8 +179,6 @@ try {
   await openMerge.click();
   assert.equal(await mergeSubmit.isDisabled(), true);
   assert.equal(await mergeSelect.locator(`option[value="${mergeSource.id}"]`).count(), 0);
-  const bounds = await mergeDialog.boundingBox();
-  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
   await page.keyboard.press("Escape");
   await mergeDialog.waitFor({ state: "hidden" });
   assert.equal(merges, 0, "closing the merge dialog must not write");

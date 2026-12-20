@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verificationJavaEnvironment } from "../android-client/scripts/verification-java.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,18 +8,9 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-native-feed-paging-"));
-const javaHome = String(process.env.JAVA_HOME || "").trim();
-const bundledJavaHome = "C:\\Program Files\\Android\\openjdk\\jdk-21.0.8";
-const javac = javaHome
-  ? path.join(javaHome, "bin", "javac.exe")
-  : fs.existsSync(path.join(bundledJavaHome, "bin", "javac.exe"))
-    ? path.join(bundledJavaHome, "bin", "javac.exe")
-    : "javac";
-const java = javaHome
-  ? path.join(javaHome, "bin", "java.exe")
-  : fs.existsSync(path.join(bundledJavaHome, "bin", "java.exe"))
-    ? path.join(bundledJavaHome, "bin", "java.exe")
-    : "java";
+const javaHome = verificationJavaEnvironment().JAVA_HOME;
+const java = javaHome ? path.join(javaHome, "bin", "java") : "java";
+const javac = javaHome ? path.join(javaHome, "bin", "javac") : "javac";
 
 try {
   const sources = [

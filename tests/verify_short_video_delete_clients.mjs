@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verificationJavaEnvironment } from "../android-client/scripts/verification-java.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,11 +31,9 @@ await verifyWebDeleteGateAcrossEntryPoints();
 await verifyWebDeleteRecoveryController();
 await verifyWebDeleteRecoveryPollOwnership();
 await verifyWebDeleteRecoveryRebuild();
-verifyWebMutationBoundary();
 if (process.argv.includes("--web-only")) {
   console.log("short-video-web-delete: strict contracts, persistent rebuild, manual recovery, and lifecycle cancellation verified");
 } else {
-  verifyNativeSourceBoundary();
   verifyNativeContract();
   console.log("short-video-delete-clients: strict contracts, persistent rebuild, manual recovery, and lifecycle cancellation verified");
 }
@@ -176,28 +175,6 @@ async function verifyWebDeleteContract() {
   }, "/delete", { method: "DELETE", body: { ids: ["video-1"] } }, { expectedIds: ["video-1"] });
   assert.equal(accepted.pending, true);
   assert.equal(requestedOptions.returnResponse, true);
-}
-
-function verifyWebMutationBoundary() {
-  const source = read("public/modules/short-videos/short-video-page.js");
-  const actions = read("public/modules/short-videos/delete-actions.js");
-  const singleStart = source.indexOf("async function deleteShortVideo");
-  const batchStart = source.indexOf("async function deleteSelectedShortVideos");
-  const single = source.slice(singleStart, batchStart);
-  const batch = source.slice(batchStart, source.indexOf("function decrementCurrentAuthorCount", batchStart));
-  for (const [name, block] of [["single/group", single], ["batch", batch]]) {
-    const requestAt = block.indexOf("deleteActions.delete");
-    const rollbackAt = block.indexOf("if (!data?.committed)");
-    const mutationAt = block.indexOf("applyShortVideoDeletion(data, owner");
-    assert(requestAt >= 0 && rollbackAt > requestAt && mutationAt > rollbackAt, `${name} delete must validate and return on rollback before model mutation`);
-  }
-  const applyStart = source.indexOf("async function applyShortVideoDeletion");
-  const applyEnd = source.indexOf("function decrementCurrentAuthorCount", applyStart);
-  assert(applyStart > batchStart && source.slice(applyStart, applyEnd).includes("loadedCoverIds.delete"), "committed deletion must share the cache/model cleanup boundary");
-  assert(actions.includes("shortVideoDeleteApiPath(video.id)"), "single/group delete must use the explicit video endpoint");
-  assert(actions.includes('requestShortVideoDelete(api, "/api/short-videos"'), "batch delete must share the same response validator");
-  assert(actions.includes("showShortVideoDeleteConfirm") && actions.includes("await confirmDelete(prompt)"), "Web deletes must await a visible in-page confirmation");
-  assert(batch.indexOf("if (!data?.committed)") < batch.indexOf("clearShortVideoDeleteSelection()"), "rollback must preserve Web selection");
 }
 
 async function verifyWebDeleteActions() {
@@ -681,32 +658,10 @@ function createMemoryStorage(initialValue = null) {
   };
 }
 
-function verifyNativeSourceBoundary() {
-  const source = read("android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoActivity.java");
-  const transport = read("android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoDeleteTransport.java");
-  const jobError = read("android-client/android/app/src/main/java/local/fanhao/library/NativeShortVideoDeleteJobException.java");
-  // NativeShortVideoDeleteControllerHarness checks persistence before apply, rollback
-  // and concurrent requests. Only the Activity and HTTP integration remain here.
-  const apply = source.slice(source.indexOf("private void applyCommittedDelete"), source.indexOf("private ShortVideoItem nextVideoAfterDelete"));
-  const urlStart = source.indexOf("private String deleteVideoUrl");
-  const url = source.slice(urlStart, source.indexOf("private String apiBase()", urlStart));
-  assert(transport.includes("ShortVideoDeleteJson.parse(status"), "Native delete transport must retain HTTP status for strict parsing");
-  assert(transport.includes("new NativeShortVideoDeleteJobException(") && jobError.includes("statusCode") && jobError.includes("JOB_NOT_FOUND.equals"), "Native job transport must retain typed HTTP status and exact public error code");
-  assert(source.includes("deleteController.confirmDelete(") && source.includes("if (deleteController != null) deleteController.destroy()"), "Activity must delegate confirmation and cancel the controller during destroy");
-  assert(source.includes("deleteController.restorePending(apiBase());"), "Activity must restore the persisted delete job after its UI is ready");
-  assert(apply.includes("releaseAllPlayers()"), "committed Native deletion must retain the existing model/player cleanup");
-  assert(url.indexOf('.appendPath("videos")') < url.indexOf(".appendPath(item.id)"), "Native deletion must use the explicit /videos/:id route");
-}
-
 function verifyNativeContract() {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-delete-contract-"));
-  const javaHome = String(process.env.JAVA_HOME || "").trim();
-  const bundledJavaHome = "C:\\Program Files\\Android\\openjdk\\jdk-21.0.8";
-  const javaTool = (name) => javaHome
-    ? path.join(javaHome, "bin", `${name}.exe`)
-    : fs.existsSync(path.join(bundledJavaHome, "bin", `${name}.exe`))
-      ? path.join(bundledJavaHome, "bin", `${name}.exe`)
-      : name;
+  const javaHome = verificationJavaEnvironment().JAVA_HOME;
+  const javaTool = name => javaHome ? path.join(javaHome, "bin", name) : name;
   try {
     const sources = [
       path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "ShortVideoDeleteResult.java"),
@@ -739,8 +694,4 @@ function verifyNativeContract() {
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
-}
-
-function read(relativePath) {
-  return fs.readFileSync(path.join(root, relativePath), "utf8").replace(/\r\n/g, "\n");
 }

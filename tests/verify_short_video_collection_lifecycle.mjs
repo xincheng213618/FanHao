@@ -1,15 +1,10 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
+import { Element } from "./verify_short_video_reel_metadata.mjs";
 import { createShortVideoCollectionsController } from "../public/modules/short-videos/collections-controller.js";
 import { publishWebAccountChange } from "../public/platform/accounts/session-context.js";
 
 // Real controller and restoration helpers; independently settle its API
 // requests and native events without a service, database or actual media.
-const domFixture = fs.readFileSync(new URL("./verify_short_video_reel_metadata.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-const dom = vm.createContext({ EventTarget, Event });
-vm.runInContext(`${domFixture.slice(domFixture.indexOf("class Element extends EventTarget"), domFixture.indexOf("\nconst page ="))}\nglobalThis.Element=Element;`, dom);
-const Element = dom.Element;
 const originalGlobals = { document: globalThis.document, window: globalThis.window, CSS: globalThis.CSS };
 const settle = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); };
 const video = id => ({ id, title: id });
@@ -28,7 +23,6 @@ function fixture({ mode = "collection", collectionId = "A", ids = ["a", "b", "c"
   globalThis.document = { body, activeElement: null, createElement: tag => new Element(tag),
     createTextNode: text => { const node = new Element("#text"); node.textContent = text; return node; },
     querySelector: selector => body.querySelector(selector) };
-  dom.document = document;
   globalThis.window = { scrollY: 0, history: { length: 1, back() {} }, prompt: () => "Renamed", confirm: () => true,
     requestAnimationFrame(callback) { const handle = frameSequence++; frames.set(handle, callback); return handle; },
     cancelAnimationFrame: handle => frames.delete(handle), scrollTo: value => scrolls.push(value.top) };

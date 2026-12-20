@@ -10,8 +10,6 @@ import { fileURLToPath } from "node:url";
 import { createNovelStore } from "../src/modules/novels/server/store.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
-const args = process.argv.slice(2);
-assert(args.every(value => value === "--legacy-recent"), "known arguments");
 const ownerUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
 const baselineCommit = "63c5fab243233e142cfd62c4eaf13812feb92405";
 const baselineSource = execFileSync("git", ["show", `${baselineCommit}:src/modules/novels/server/store.js`], {
@@ -27,15 +25,9 @@ for (const [before, after] of [['=== 5) return;', '=== 6) return;'], ['if (versi
   readableBaseline = readableBaseline.replace(before, after);
 }
 const previousFactory = await factoryFromSource(readableBaseline);
-const currentSource = fs.readFileSync(ownerUrl, "utf8").replace(/\r\n/g, "\n");
-const joinChoice = 'const recentJoin = canDriveRecentReadingFromState(database) ? "CROSS JOIN" : "JOIN";';
-assert.equal(currentSource.split(joinChoice).length, 2, "one narrow recent join control");
-const testedFactory = args.includes("--legacy-recent")
-  ? await factoryFromSource(currentSource.replace(joinChoice, 'const recentJoin = "JOIN";'))
-  : createNovelStore;
 const directory = createVerifiedTempDir("fanhao-novel-recent-reading-");
 const dbPath = path.join(directory.tempDir, "fixture.sqlite");
-const current = testedFactory({ dbPath }), previous = previousFactory({ dbPath });
+const current = createNovelStore({ dbPath }), previous = previousFactory({ dbPath });
 const originalPrepare = DatabaseSync.prototype.prepare, originalExec = DatabaseSync.prototype.exec;
 const originalUuid = crypto.randomUUID;
 let writer, work = null, fault = null, probeResult = null, beforeRecent = null, readAudit = null, readerSetup = null;
@@ -280,31 +272,28 @@ function verifyErrors() {
   compare("summary", {}, "DDL restoration is visible to the next opened reader");
 }
 function verifyProbeFailures() {
-  const production = args.includes("--legacy-recent") ? createNovelStore({ dbPath }) : current;
-  try {
-    for (const [phase, matches] of [["prepare", sql => /^PRAGMA table_info/u.test(sql)], ["all", sql => /^PRAGMA table_info/u.test(sql)],
-      ["prepare", sql => /COUNT\(DISTINCT updated_at\)/u.test(sql)], ["get", sql => /COUNT\(DISTINCT updated_at\)/u.test(sql)],
-      ["prepare", sql => /AS books_sql/u.test(sql)], ["get", sql => /AS books_sql/u.test(sql)]]) {
-      fault = { phase, matches, error: new Error(`controlled eligibility ${phase}`) };
-      const next = measure(production), old = measure(previous);
-      assert.equal(fault, null, "real eligibility probe was reached");
-      assert.deepEqual(next.result, old.result); responseOracles++;
-      assert.equal(next.visits, old.visits, "probe failure conservatively keeps old JOIN");
-      assert.deepEqual(production.summary(), previous.summary(), "later qualification retries without cached failed eligibility"); responseOracles++;
-    }
-    for (const [phase, matches, value] of [
-      ["all", sql => /^PRAGMA table_info/u.test(sql), []],
-      ["get", sql => /AS books_sql/u.test(sql), undefined],
-      ["get", sql => /COUNT\(DISTINCT updated_at\)/u.test(sql), { count: 10, timestamps: 9 }]
-    ]) {
-      probeResult = { phase, matches, value };
-      const next = measure(production), old = measure(previous);
-      assert.equal(probeResult, null, "false/missing eligibility proof reached the native-result boundary");
-      assert.deepEqual(next.result, old.result); responseOracles++;
-      assert.equal(next.visits, old.visits, "false/missing proof keeps the exact legacy driver");
-      assert.deepEqual(production.summary(), previous.summary(), "next request obtains a new proof"); responseOracles++;
-    }
-  } finally { if (production !== current) production.invalidate(); }
+  for (const [phase, matches] of [["prepare", sql => /^PRAGMA table_info/u.test(sql)], ["all", sql => /^PRAGMA table_info/u.test(sql)],
+    ["prepare", sql => /COUNT\(DISTINCT updated_at\)/u.test(sql)], ["get", sql => /COUNT\(DISTINCT updated_at\)/u.test(sql)],
+    ["prepare", sql => /AS books_sql/u.test(sql)], ["get", sql => /AS books_sql/u.test(sql)]]) {
+    fault = { phase, matches, error: new Error(`controlled eligibility ${phase}`) };
+    const next = measure(current), old = measure(previous);
+    assert.equal(fault, null, "real eligibility probe was reached");
+    assert.deepEqual(next.result, old.result); responseOracles++;
+    assert.equal(next.visits, old.visits, "probe failure conservatively keeps old JOIN");
+    assert.deepEqual(current.summary(), previous.summary(), "later qualification retries without cached failed eligibility"); responseOracles++;
+  }
+  for (const [phase, matches, value] of [
+    ["all", sql => /^PRAGMA table_info/u.test(sql), []],
+    ["get", sql => /AS books_sql/u.test(sql), undefined],
+    ["get", sql => /COUNT\(DISTINCT updated_at\)/u.test(sql), { count: 10, timestamps: 9 }]
+  ]) {
+    probeResult = { phase, matches, value };
+    const next = measure(current), old = measure(previous);
+    assert.equal(probeResult, null, "false/missing eligibility proof reached the native-result boundary");
+    assert.deepEqual(next.result, old.result); responseOracles++;
+    assert.equal(next.visits, old.visits, "false/missing proof keeps the exact legacy driver");
+    assert.deepEqual(current.summary(), previous.summary(), "next request obtains a new proof"); responseOracles++;
+  }
 }
 function verifyExternalWrites() {
   const first = compare("listBooks", { limit: "3" });

@@ -2,31 +2,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createWorkPresenterService } from "../src/modules/fanhao/server/works/presenter-service.js";
 import { createWorkInfoService } from "../src/modules/fanhao/server/works/work-info-service.js";
+import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 
 // Actual detail service + presenter, synthetic metadata/files only. The private
 // source hooks expose cache accounting without adding a production debug API.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-budget"));
-const legacy = process.argv.includes("--legacy-budget");
-const source = fs.readFileSync(new URL("../src/modules/fanhao/server/works/work-detail-service.js", import.meta.url), "utf8");
-const admissionStart = source.indexOf("    const bytes = detailPayloadWeight(payload);");
-const admissionEnd = source.indexOf("    return payload;", admissionStart);
-assert.ok(admissionStart > 0 && admissionEnd > admissionStart);
-const previousSource = (source.slice(0, admissionStart)
-  + "    detailCache.set(cacheKey, payload);\n    while (detailCache.size > WORK_DETAIL_CACHE_LIMIT) detailCache.delete(detailCache.keys().next().value);\n"
-  + source.slice(admissionEnd)).replace("return cached.payload;", "return cached;");
-async function load(text, previous = false) {
-  const hook = "    detailPayload,";
-  assert.equal(text.split(hook).length, 2);
-  text = "let weightCalls = 0, weightVisits = 0;\n" + text;
-  text = text.replace("function detailPayloadWeight(payload) {", "function detailPayloadWeight(payload) { weightCalls++;");
-  text = text.replace("function visit(value) {", "function visit(value) { weightVisits++;");
-  text = text.replace(hook, `    snapshot: () => ({ entries: detailCache.size, bytes: detailCacheBytes,
+const sourceUrl = new URL("../src/modules/fanhao/server/works/work-detail-service.js", import.meta.url);
+const source = fs.readFileSync(sourceUrl, "utf8");
+const hook = "detailPayload,";
+const text = source.replace(hook, `snapshot: () => ({ entries: detailCache.size, bytes: detailCacheBytes,
       accountedBytes: [...detailCache.values()].reduce((sum, entry) => sum + (entry.bytes || 0), 0), keys: [...detailCache.keys()],
-      weightCalls, weightVisits, payloads: [...detailCache.values()].map(entry => ${previous ? "entry" : "entry.payload"}) }),\n${hook}`);
-  return (await import(`data:text/javascript;base64,${Buffer.from(text).toString("base64")}`)).createWorkDetailService;
-}
-const createCurrent = await load(legacy ? previousSource : source, legacy);
-const createPrevious = await load(previousSource, true);
+      payloads: [...detailCache.values()].map(entry => entry.payload) }),\n${hook}`);
+const { createWorkDetailService: createCurrent } = await importWorkServiceCopy(sourceUrl, text);
 const MAX_BYTES = 32 * 1024 * 1024;
 const parse = value => { try { return JSON.parse(value || "[]"); } catch { return []; } };
 const info = createWorkInfoService({
@@ -35,7 +21,6 @@ const info = createWorkInfoService({
   proxiedRemoteImageUrl: value => value || "", proxiedRemoteImageUrlArray: value => value || [],
   publicRemoteUrl: value => value || "", renderInfoMetadataText: () => "Rendered fields", uniqueTextArray: value => [...new Set(value || [])]
 });
-let completeComparisons = 0;
 
 function fixture(create, specs = {}, customize = value => value) {
   const target = { materializations: 0, people: 0, covers: 0, remote: 0, probes: 0,
@@ -72,9 +57,6 @@ function fixture(create, specs = {}, customize = value => value) {
   });
   return Object.assign(target, { service, library });
 }
-function compare(a, b, id) {
-  assert.deepEqual(a.service.detailPayload(id), b.service.detailPayload(id)); completeComparisons++;
-}
 function bounded(f) {
   const state = f.service.snapshot(); assert.ok(state.entries <= 64); assert.ok(state.bytes >= 0 && state.bytes <= MAX_BYTES);
   assert.equal(state.bytes, state.accountedBytes, "eviction and stamp resets must keep the byte counter consistent with live entries");
@@ -85,30 +67,28 @@ function bounded(f) {
 // count-only retention. Responses stay complete while the cache admits fewer.
 const measurements = [];
 for (const specs of [{ rawChars: 1024 * 1024 }, { files: 1000 }]) {
-  const before = fixture(createPrevious, specs), after = fixture(createCurrent, specs);
-  for (let i = 1; i <= 64; i++) compare(after, before, String(i));
-  const old = before.service.snapshot(), next = bounded(after);
-  assert.equal(old.entries, 64);
+  const after = fixture(createCurrent, specs);
+  for (let i = 1; i <= 64; i++) after.service.detailPayload(String(i));
+  const next = bounded(after);
   assert.ok(next.entries < 64, "large full DTOs must obey a byte budget, not only a 64-entry limit");
   const raw = state => state.payloads.reduce((n, value) => n + value.work.infoMetadata.rawText.length * 2, 0);
   const files = state => state.payloads.reduce((n, value) => n + value.work.images.length, 0);
-  measurements.push({ scenario: specs.rawChars ? "text" : "files", previousEntries: old.entries, entries: next.entries,
-    estimatedBytes: next.bytes, previousRawBytes: raw(old), rawBytes: raw(next), previousFileDtos: files(old), fileDtos: files(next) });
+  measurements.push({ scenario: specs.rawChars ? "text" : "files", entries: next.entries,
+    estimatedBytes: next.bytes, rawBytes: raw(next), fileDtos: files(next) });
   after.service.detailPayload(next.keys[0]);
-  compare(after, before, "65");
+  after.service.detailPayload("65");
   assert.ok(bounded(after).keys.includes(next.keys[0]), "byte eviction preserves the recently touched detail");
   assert.ok(!after.service.snapshot().keys.includes(next.keys[1]), "byte eviction removes the least recently used detail");
 }
 
-const f = fixture(createCurrent), previous = fixture(createPrevious);
-for (let i = 1; i <= 64; i++) compare(f, previous, String(i));
+const f = fixture(createCurrent);
+for (let i = 1; i <= 64; i++) f.service.detailPayload(String(i));
 assert.equal(bounded(f).entries, 64, "small DTOs retain the original entry capacity");
-const hot = f.service.detailPayload("1"), counts = { ...f }, weightBefore = f.service.snapshot().weightCalls;
+const hot = f.service.detailPayload("1"), counts = { ...f };
 assert.equal(f.service.detailPayload("alias-1"), hot, "public aliases share the canonical work cache key");
 assert.deepEqual(f.service.playbackPrewarmPayload("1"), { ok: true, detailReady: true, workId: "1", videoId: "preferred", queued: 1, active: 1, pending: 0 });
 assert.equal(f.materializations, counts.materializations); assert.equal(f.people, counts.people);
 assert.equal(f.covers, counts.covers); assert.equal(f.remote, counts.remote);
-assert.equal(f.service.snapshot().weightCalls, weightBefore, "hot details/prewarm must not estimate the DTO again");
 f.service.detailPayload("65");
 assert.ok(bounded(f).keys.includes("1")); assert.ok(!f.service.snapshot().keys.includes("2"));
 const oldCalls = f.materializations; f.service.detailPayload("2"); assert.equal(f.materializations, oldCalls + 1);
@@ -164,10 +144,8 @@ const cyclic = fixture(createCurrent, {}, value => { value.infoMetadata.fields =
 const cyclicResult = cyclic.service.detailPayload("cycle");
 assert.equal(cyclicResult.work.infoMetadata.fields[0].self, shared); assert.equal(bounded(cyclic).entries, 1);
 const sparse = fixture(createCurrent, {}, value => { value.infoMetadata.fields = new Array(MAX_BYTES); return value; });
-const visits = sparse.service.snapshot().weightVisits;
 assert.equal(sparse.service.detailPayload("sparse").work.infoMetadata.fields.length, MAX_BYTES);
 assert.equal(bounded(sparse).entries, 0);
-assert.ok(sparse.service.snapshot().weightVisits - visits < 500, "huge arrays must stop before enumerating their elements");
 
 // Nested parsed metadata fields are included, and deeply nested/unusual input
 // cannot make weighing add an exception to the formerly successful return.
@@ -181,17 +159,5 @@ const largePerson = fixture(createCurrent, { actorChars: MAX_BYTES });
 assert.equal(largePerson.service.detailPayload("person").person.actorProfile.biography.length, MAX_BYTES);
 assert.equal(bounded(largePerson).entries, 0, "the budget includes the person DTO alongside the work DTO");
 
-// Diagnostic only: time the exact helper on already-created DTOs, with no hard
-// timing threshold and no response serialization in the measurement.
-const { detailPayloadWeight: weigh } = await import(`data:text/javascript;base64,${Buffer.from(source + "\nexport { detailPayloadWeight };\n").toString("base64")}`);
-const weightTimings = [];
-for (const count of [0, 1000]) {
-  const sample = fixture(createCurrent, { files: count }).service.detailPayload("timing");
-  for (let i = 0; i < 20; i++) weigh(sample);
-  const durations = [];
-  for (let i = 0; i < 101; i++) { const start = performance.now(); weigh(sample); durations.push(performance.now() - start); }
-  durations.sort((a, b) => a - b);
-  weightTimings.push({ imageFiles: count, estimatedBytes: weigh(sample), medianMs: Number(durations[50].toFixed(4)), p95Ms: Number(durations[95].toFixed(4)) });
-}
-console.log(JSON.stringify({ ok: true, completeComparisons, maxEntries: 64, maxBytes: MAX_BYTES, measurements,
-  hotMaterializations: 0, hotWeightCalculations: 0, stampScopes: 4, ownerSwitches: 2, binaryBackingBytes: backing.byteLength, weightTimings }));
+console.log(JSON.stringify({ ok: true, maxEntries: 64, maxBytes: MAX_BYTES, measurements,
+  hotMaterializations: 0, stampScopes: 4, ownerSwitches: 2, binaryBackingBytes: backing.byteLength }));

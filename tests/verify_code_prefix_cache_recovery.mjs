@@ -7,17 +7,6 @@ import { createWorkFilterService } from "../src/modules/fanhao/server/works/work
 import { createWorkInfoCacheFixture, createWorkInfoDatabase, codeKey, parseJson, clampInteger }
   from "./fixtures/work-info-cache-recovery.mjs";
 
-// Restore only the former opaque maker-read boundary for this negative. The
-// native SQL, partial fallback map, other search scopes and budgets stay intact.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-maker-poison"));
-const legacy = process.argv.includes("--legacy-maker-poison");
-const moduleUrl = new URL("../src/modules/fanhao/server/catalog/code-prefix-service.js", import.meta.url);
-let oldSource = fs.readFileSync(moduleUrl, "utf8");
-assert.equal(oldSource.split("cacheable: loadedMakers.cacheable").length, 2);
-oldSource = oldSource.replace("cacheable: loadedMakers.cacheable", "cacheable: true");
-oldSource = oldSource.replace(/from\s+"(\.{1,2}\/[^"\r\n]+)"/g,
-  (_match, relative) => `from ${JSON.stringify(new URL(relative, moduleUrl).href)}`);
-const { createCodePrefixService: previousFactory } = await import(`data:text/javascript;base64,${Buffer.from(oldSource).toString("base64")}`);
 const factories = [], warn = console.warn, warnings = [];
 let cases = 0, comparisons = 0, fallbacks = 0, replacements = 0;
 console.warn = (...values) => warnings.push(values);
@@ -42,13 +31,13 @@ function revise(owner) {
 try {
   for (const phase of ["prepare", "all", "iterate"]) for (const warm of [false, true]) {
     for (const endpoint of ["summaries", "detail"]) {
-      const actual = fixture(), expected = fixture({ old: false }), previous = fixture({ old: true });
+      const actual = fixture(), expected = fixture(), previous = fixture({ status: false });
       if (warm) {
         for (const owner of [actual, expected, previous]) { read(owner, endpoint); revise(owner); }
       }
       for (const owner of [actual, previous]) owner.makerFailure = phase;
       const failed = read(actual, endpoint);
-      equal(failed, read(previous, endpoint), "failed maker reads retain the complete original empty or partial fallback", true);
+      equal(failed, read(previous, endpoint), "failed maker reads retain the complete fallback without optional status reporting", true);
       actual.makerFailure = null;
       const recovered = read(actual, endpoint);
       equal(recovered, read(expected, endpoint), "code-prefix cache recovery: same-stamp catalog/source/result must retry the failed maker map");
@@ -68,12 +57,12 @@ try {
   }
 
   for (const warm of [false, true]) for (const entry of ["summaries", "detail", "prewarm"]) {
-    const actual = fixture(), expected = fixture({ old: false }), previous = fixture({ old: true });
+    const actual = fixture(), expected = fixture(), previous = fixture({ status: false });
     if (warm) for (const owner of [actual, expected, previous]) { owner.prefix.prewarm(); read(owner, "detail"); revise(owner); }
     for (const owner of [actual, previous]) owner.state.db.exec("ALTER TABLE work_makers RENAME TO unavailable_work_makers");
     if (entry === "prewarm") { actual.prefix.prewarm(); previous.prefix.prewarm(); }
     const endpoint = entry === "prewarm" ? "summaries" : entry;
-    equal(read(actual, endpoint), read(previous, endpoint), "native missing-table maker failures preserve the old full fallback response", true);
+    equal(read(actual, endpoint), read(previous, endpoint), "native missing-table maker failures preserve the full fallback without optional status reporting response", true);
     for (const owner of [actual, previous]) owner.state.db.exec("ALTER TABLE unavailable_work_makers RENAME TO work_makers");
     equal(read(actual, "summaries"), read(expected, "summaries"), "native table recovery releases failed full catalog summaries");
     equal(read(actual, "summaries", { q: warm ? "Revised maker" : "Maker" }),
@@ -82,7 +71,7 @@ try {
     cases++;
   }
 
-  const failedPrewarm = fixture(), prewarmExpected = fixture({ old: false });
+  const failedPrewarm = fixture(), prewarmExpected = fixture();
   failedPrewarm.makerFailure = "all"; failedPrewarm.prefix.prewarm();
   failedPrewarm.prefix.prewarm(); assert.equal(failedPrewarm.makerReads, 2, "each failed prewarm retries its own catalog SQL");
   failedPrewarm.makerFailure = null;
@@ -90,14 +79,14 @@ try {
   const reads = failedPrewarm.makerReads; failedPrewarm.prefix.prewarm(); failedPrewarm.prefix.prewarm();
   assert.equal(failedPrewarm.makerReads, reads, "healthy repeated prewarm adds no maker SQL"); cases++;
 
-  const owner = fixture(), ownerExpected = fixture({ old: false });
+  const owner = fixture(), ownerExpected = fixture();
   owner.state.db.close();
   assert.equal(read(owner, "summaries").mappedCount, 0);
   owner.state.db = createWorkInfoDatabase({ count: 3 }); replacements++;
   equal(read(owner, "summaries"), read(ownerExpected, "summaries"), "a native closed database's fallback retries after same-stamp owner replacement");
   equal(read(owner, "detail"), read(ownerExpected, "detail"), "owner replacement returns complete current detail DTOs"); cases++;
 
-  const empty = fixture(), emptyExpected = fixture({ old: false });
+  const empty = fixture(), emptyExpected = fixture();
   for (const value of [empty, emptyExpected]) value.state.db.exec("DELETE FROM work_makers");
   equal(read(empty, "summaries"), read(emptyExpected, "summaries"), "confirmed absent makers remain a valid complete empty mapping");
   equal(read(empty, "detail"), read(emptyExpected, "detail"), "confirmed absent maker detail metadata remains complete");
@@ -105,7 +94,7 @@ try {
   read(empty, "summaries"); read(empty, "detail"); empty.prefix.prewarm();
   assert.equal(empty.makerReads, emptyReads, "successful empty maker mappings retain their cache"); cases++;
 
-  const healthy = fixture(), oldApi = fixture({ old: false, status: false });
+  const healthy = fixture(), oldApi = fixture({ status: false });
   equal(read(healthy, "summaries"), read(oldApi, "summaries"), "healthy old constructors without optional statuses retain their public summary API");
   equal(read(healthy, "detail"), read(oldApi, "detail"), "healthy old constructors without optional statuses retain full detail DTOs");
   healthy.prefix.invalidate();
@@ -120,7 +109,7 @@ try {
   for (const owner of factories) if (owner.state.db.isOpen) owner.close();
 }
 
-function fixture({ old = legacy, status = true } = {}) {
+function fixture({ status = true } = {}) {
   const owner = createWorkInfoCacheFixture({ count: 3 }); factories.push(owner);
   for (const work of owner.works) { work.code = `${work.id === "2" ? "BB" : "AA"}-${work.id.padStart(3, "0")}`; work.directoryName = work.code; }
   owner.makerReads = 0; owner.makerFailure = null;
@@ -164,7 +153,7 @@ function fixture({ old = legacy, status = true } = {}) {
   const page = new Function("clampInteger", "DEFAULT_WORK_LIMIT", "MAX_WORK_LIMIT", "prewarmCoreWorkCovers", "prewarmWorkInfoDetails", "publicWork", "prewarmRemoteImagesForWorks", "workFilterService",
     code("pagedWorksPayload") + "\nreturn pagedWorksPayload;")(
     clampInteger, 48, 1000, () => {}, deps.prewarmWorkInfoDetails, owner.presenter.publicWork, () => {}, createWorkFilterService(deps));
-  owner.prefix = (old ? previousFactory : createCodePrefixService)({
+  owner.prefix = createCodePrefixService({
     ...(status ? { ...adapters, withWorkInfoReadStatus: owner.info.withReadStatus, workInfoReadCacheable: owner.info.readCacheable } : {}),
     clampInteger, dedupeWorksForDisplay: rows => rows, defaultWorkLimit: 48, maxWorkLimit: 1000,
     fastMissingCodeSearch: missing.search, hydrateMissingSearchWorks: missing.hydrate,

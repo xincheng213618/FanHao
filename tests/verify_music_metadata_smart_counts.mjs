@@ -33,8 +33,6 @@ assert.equal(storeSource.split(countBlock).length, 2);
 storeSource = storeSource.replace(countBlock, formerCountBlock);
 storeSource = resolveImports(storeSource, storeUrl, { "./query.js": oldQueryUrl });
 const { createMusicStore: formerFactory } = await import(sourceUrl(storeSource));
-const factory = process.argv.includes("--legacy-metadata-count") ? formerFactory : createMusicStore;
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-metadata-count"));
 const originalPrepare = DatabaseSync.prototype.prepare;
 const originalNow = Date.now;
 const connections = [];
@@ -66,7 +64,7 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
 let responseOracles = 0;
 const metrics = [];
 try {
-  const current = open(factory, 512), previous = open(formerFactory, 512);
+  const current = open(createMusicStore, 512), previous = open(formerFactory, 512);
   const variants = [
     {}, { favorite: "1" }, { favorite: "true", minRating: "4" }, { minRating: "3" },
     { favorite: "no", minRating: "0" }, { minRating: "bad" }, { minRating: "9" },
@@ -114,7 +112,7 @@ try {
     }
   }
 
-  const large = open(factory, 30000), largePrevious = open(formerFactory, 30000);
+  const large = open(createMusicStore, 30000), largePrevious = open(formerFactory, 30000);
   for (const id of metadataMixes) for (const endpoint of ["tracks", "detail"]) {
     const currentWork = measure(large, endpoint, id, { limit: "7" });
     const previousWork = measure(largePrevious, endpoint, id, { limit: "7" });

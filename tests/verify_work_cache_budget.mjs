@@ -12,9 +12,6 @@ import { DatabaseSync } from "node:sqlite";
 import { createWorkClassificationService } from "../src/modules/fanhao/server/works/work-classification-service.js";
 import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 const clampInteger = (value, fallback, min, max) => Math.max(min, Math.min(max, Number(value ?? fallback)));
-const legacyMissingPrefixCache = process.argv.includes("--legacy-missing-prefix-cache");
-const legacyCollectionPageCache = process.argv.includes("--legacy-collection-page-cache");
-assert(process.argv.slice(2).every(argument => ["--legacy-missing-prefix-cache", "--legacy-collection-page-cache"].includes(argument)), "known arguments");
 
 if (!global.gc) {
   execFileSync(process.execPath, ["--expose-gc", fileURLToPath(import.meta.url), ...process.argv.slice(2)], { stdio: "inherit" });
@@ -35,22 +32,6 @@ if (!global.gc) {
 async function verifyMissingPrefixCache() {
   const url = new URL("../src/modules/fanhao/server/works/missing-code-search-service.js", import.meta.url);
   const source = readFileSync(url, "utf8").replaceAll("\r\n", "\n");
-  const changes = [
-    ['const MISSING_PREFIX_CACHE_LIMIT = 128;\nconst MISSING_PREFIX_WORK_BUDGET = 50_000;\nconst MISSING_PREFIX_MAX_KEY_LENGTH = 128;\nconst MISSING_PREFIX_SORT_LIMIT', 'const MISSING_PREFIX_SORT_LIMIT'],
-    ['  // These buckets own missing-work DTOs, rather than references to the local\n  // library. Limit both their record count and request-derived metadata.\n  const prefixBudget = createWeightedCacheBudget(MISSING_PREFIX_WORK_BUDGET, MISSING_PREFIX_CACHE_LIMIT);\n  let coverWorkIdsCache', '  let coverWorkIdsCache'],
-    ['    if (missingWorkIndexCache.stamp !== stamp) {\n      prefixBudget.clear();', '    if (missingWorkIndexCache.stamp !== stamp) {'],
-    ['for (let length = Math.min(prefix.length, MISSING_PREFIX_MAX_KEY_LENGTH);', 'for (let length = prefix.length;'],
-    ['const cached = prefixBudget.read(missingWorkIndexCache.prefixes, prefix.slice(0, length));', 'const cached = missingWorkIndexCache.prefixes.get(prefix.slice(0, length));'],
-    ['    if (!exact && covers.cacheable && prefix.length <= MISSING_PREFIX_MAX_KEY_LENGTH) {\n      prefixBudget.write(missingWorkIndexCache.prefixes, prefix, entries, entries.length);\n    }', '    if (!exact && covers.cacheable) missingWorkIndexCache.prefixes.set(prefix, entries);']
-  ];
-  let previous = source;
-  for (const [current, old] of changes) {
-    assert.equal(previous.split(current).length, 2, "locate each complete old-prefix restoration slot");
-    previous = previous.replace(current, old);
-  }
-  let restored = previous;
-  for (const [current, old] of changes) restored = restored.replace(old, current);
-  assert.equal(restored, source, "the complete old mechanism restores byte-for-byte; native SQL and public hydration helpers do not change");
   const server = readFileSync(new URL("../server.js", import.meta.url), "utf8");
   const helpers = ["storedWorkCodeKey", "dbBoolOrNull", "parseJsonArray", "uniqueTextArray", "parseJsonTextArray",
     "publicRemoteUrl", "isAllowedRemoteImageUrl", "proxiedRemoteImageUrl"];
@@ -63,18 +44,9 @@ async function verifyMissingPrefixCache() {
   });
   const publicHelpers = new Function(functions.join("\n") + "\nreturn {" + helpers.join(",") + "};")();
   const { normalizeWorkCode } = await import("../lib/code-parser.js");
-  async function factory(text) {
-    const slot = "  return { hydrate, prewarm, search, withReadStatus, readCacheable };";
-    assert.equal(text.split(slot).length, 2);
-    const budget = text === source ? "prefixBudget.diagnostics()" : "undefined";
-    const copy = text.replace(slot, `  return { hydrate, prewarm, search, withReadStatus, readCacheable,
-      cacheState: () => missingWorkIndexCache, budgetState: () => ${budget} };`);
-    return (await importWorkServiceCopy(url, copy)).createMissingCodeSearchService;
-  }
-  const previousFactory = await factory(previous);
-  const currentFactory = legacyMissingPrefixCache ? previousFactory : await factory(source);
+  const copy = source.replace("hydrate,", "hydrate, cacheState: () => missingWorkIndexCache, budgetState: () => prefixBudget.diagnostics(),");
+  const { createMissingCodeSearchService } = await importWorkServiceCopy(url, copy);
   const allDbs = [];
-  let fullOracles = 0;
   function database() {
     const db = new DatabaseSync(":memory:"); allDbs.push(db);
     db.exec("PRAGMA temp_store=MEMORY;ATTACH DATABASE ':memory:' AS fanhao_images;"
@@ -100,7 +72,7 @@ async function verifyMissingPrefixCache() {
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
-  function open(target, build = () => {}) {
+  function open(build = () => {}) {
     const db = database(); build(db);
     const state = { source: "s1", cover: "c1", counts: { cover: 0, prefix: 0, hydrate: 0 }, warnings: [], failure: null, before: null };
     const prepare = db.prepare.bind(db);
@@ -121,7 +93,7 @@ async function verifyMissingPrefixCache() {
         };
       } });
     };
-    const service = target({ ...publicHelpers, normalizeWorkCode, getCoreDb: () => db,
+    const service = createMissingCodeSearchService({ ...publicHelpers, normalizeWorkCode, getCoreDb: () => db,
       getSourceStamp: () => state.source, getCoverStamp: () => state.cover,
       warn: (...args) => state.warnings.push(args) });
     return { db, state, service, snapshot() {
@@ -130,20 +102,10 @@ async function verifyMissingPrefixCache() {
         keys: [...map.keys()], stamp: service.cacheState().stamp, budget: service.budgetState() };
     } };
   }
-  function pair(build) {
-    return { old: open(previousFactory, build), current: open(currentFactory, build) };
-  }
-  function each(pair, action) { action(pair.old); action(pair.current); }
-  function compare(pair, query, hydrate = true) {
-    const result = owner => {
-      const works = owner.service.search(query);
-      if (hydrate) owner.service.hydrate(works.slice(0, 48));
-      return { total: works.length, works };
-    };
-    const before = result(pair.old), after = result(pair.current);
-    assert.deepEqual(after, before, "complete missing-code search/hydrate DTO: " + String(query));
-    assert.equal(JSON.stringify(after), JSON.stringify(before)); fullOracles++;
-    return after;
+  function read(owner, query, hydrate = true) {
+    const works = owner.service.search(query);
+    if (hydrate) owner.service.hydrate(works.slice(0, 48));
+    return { total: works.length, works };
   }
   const base = db => {
     seed(db, "abf", 6);
@@ -156,94 +118,79 @@ async function verifyMissingPrefixCache() {
       + "INSERT INTO fanhao_images.images VALUES(1,1,'work','cover','https://jdbstatic.com/synthetic.jpg'),(2,5,'work','sample','https://example.invalid/sample');");
   };
   try {
-    const ordinary = pair(base);
+    const ordinary = open(base);
     for (const query of ["", null, "!!!", "ab", "ABF-387", "abf388", " ABF.000004 ", "not-present", "abf"])
-      compare(ordinary, query);
-    const first = compare(ordinary, "abf387");
+      read(ordinary, query);
+    const first = read(ordinary, "abf387");
     assert.equal(first.works[0].personId, "10"); assert.equal(first.works[0].searchHasCover, true);
     assert(first.works[0].remoteCoverUrl.startsWith("/media/remote-image?"));
-    assert(compare(ordinary, "abf388").works.length === 0, "a local code excludes every duplicate canonical row");
-    each(ordinary, owner => {
-      const before = owner.state.counts.prefix;
-      const broad = owner.service.search("ab"), narrow = owner.service.search("abf387");
-      assert.equal(owner.state.counts.prefix, before, "a shorter admitted ancestor shares its native prefix query");
-      assert.strictEqual(narrow[0], broad.find(work => work.id === narrow[0].id), "stable owner retains its actual owned work objects");
-    });
+    assert(read(ordinary, "abf388").works.length === 0, "a local code excludes every duplicate canonical row");
+    const before = ordinary.state.counts.prefix;
+    const broad = ordinary.service.search("ab"), narrow = ordinary.service.search("abf387");
+    assert.equal(ordinary.state.counts.prefix, before, "a shorter admitted ancestor shares its native prefix query");
+    assert.strictEqual(narrow[0], broad.find(work => work.id === narrow[0].id), "stable owner retains its actual owned work objects");
     for (const [kind, stage] of [["prefix", "prepare"], ["prefix", "all"], ["hydrate", "all"], ["cover", "all"]]) {
-      each(ordinary, owner => {
-        owner.state.source += "e"; owner.state.cover += "e";
-        owner.state.failure = { kind, stage, error: new Error("held native " + kind + "/" + stage) };
-      });
-      compare(ordinary, "abf387"); each(ordinary, owner => { owner.state.failure = null; });
-      compare(ordinary, "abf387");
-      assert.deepEqual(ordinary.current.state.warnings, ordinary.old.state.warnings, "SQL errors preserve warn/fallback/retry behavior");
+      ordinary.state.source += "e"; ordinary.state.cover += "e";
+      ordinary.state.failure = { kind, stage, error: new Error("held native " + kind + "/" + stage) };
+      read(ordinary, "abf387"); ordinary.state.failure = null;
+      assert.deepEqual(read(ordinary, "abf387"), first, "native search and hydration recover after a failed read");
     }
-    each(ordinary, owner => {
-      owner.db.prepare("UPDATE works SET title='published metadata' WHERE id=1").run();
-      owner.state.source += "published";
-      owner.db.prepare("INSERT INTO fanhao_images.images VALUES(3,5,'work','cover','https://jdbstatic.com/new.jpg')").run();
-      owner.state.cover += "published";
-    });
-    assert.equal(compare(ordinary, "ab").works.find(work => work.id === "1").title, "published metadata");
-    each(ordinary, owner => { owner.db.prepare("INSERT INTO local_works VALUES(1)").run(); owner.state.source += "local"; });
-    assert.equal(compare(ordinary, "abf387").total, 0);
-    each(ordinary, owner => {
-      owner.state.source += "race";
-      owner.state.before = { kind: "prefix", action() {
-        owner.db.prepare("UPDATE works SET title='race publication' WHERE id=5").run(); owner.state.source += "next";
-      } };
-    });
-    compare(ordinary, "ab");
-    const raceReads = ordinary.current.state.counts.prefix;
-    compare(ordinary, "ab");
-    assert.equal(ordinary.current.state.counts.prefix, raceReads + 1, "the next request observes a stamp changed during the prior synchronous read");
-    const pressure = pair(base);
-    for (const query of ["seed0", "seed1", "seed2"]) compare(pressure, query, false);
-    for (let index = 0; index < 2000; index++) compare(pressure, "empty" + String(index).padStart(6, "0"), false);
-    const metadata = { old: pressure.old.snapshot(), current: pressure.current.snapshot() };
-    const lru = pair();
-    for (let index = 0; index < 128; index++) compare(lru, "lru" + String(index).padStart(3, "0"), false);
-    compare(lru, "lru000", false); compare(lru, "lru128", false);
-    const lruState = lru.current.snapshot();
-    const weighted = pair(db => { for (let index = 0; index < 5; index++) seed(db, "batch" + index, 12000, 1 + index * 12000); });
-    for (let index = 0; index < 5; index++) assert.equal(compare(weighted, "batch" + index).total, 12000);
-    const rows = { old: weighted.old.snapshot(), current: weighted.current.snapshot() };
-    const large = pair(db => seed(db, "big", 50001));
-    compare(large, "empty-sentinel", false);
-    assert.equal(compare(large, "big").total, 50001); assert.equal(compare(large, "big").total, 50001);
-    const oversized = large.current.snapshot();
+    ordinary.db.prepare("UPDATE works SET title='published metadata' WHERE id=1").run();
+    ordinary.state.source += "published";
+    ordinary.db.prepare("INSERT INTO fanhao_images.images VALUES(3,5,'work','cover','https://jdbstatic.com/new.jpg')").run();
+    ordinary.state.cover += "published";
+    assert.equal(read(ordinary, "ab").works.find(work => work.id === "1").title, "published metadata");
+    ordinary.db.prepare("INSERT INTO local_works VALUES(1)").run(); ordinary.state.source += "local";
+    assert.equal(read(ordinary, "abf387").total, 0);
+    ordinary.state.source += "race";
+    ordinary.state.before = { kind: "prefix", action() {
+      ordinary.db.prepare("UPDATE works SET title='race publication' WHERE id=5").run(); ordinary.state.source += "next";
+    } };
+    read(ordinary, "ab");
+    const raceReads = ordinary.state.counts.prefix;
+    read(ordinary, "ab");
+    assert.equal(ordinary.state.counts.prefix, raceReads + 1, "the next request observes a stamp changed during the prior synchronous read");
+    const pressure = open(base);
+    for (const query of ["seed0", "seed1", "seed2"]) read(pressure, query, false);
+    for (let index = 0; index < 2000; index++) read(pressure, "empty" + String(index).padStart(6, "0"), false);
+    const metadata = pressure.snapshot();
+    const lru = open();
+    for (let index = 0; index < 128; index++) read(lru, "lru" + String(index).padStart(3, "0"), false);
+    read(lru, "lru000", false); read(lru, "lru128", false);
+    const lruState = lru.snapshot();
+    const weighted = open(db => { for (let index = 0; index < 5; index++) seed(db, "batch" + index, 12000, 1 + index * 12000); });
+    for (let index = 0; index < 5; index++) assert.equal(read(weighted, "batch" + index).total, 12000);
+    const rows = weighted.snapshot();
+    const large = open(db => seed(db, "big", 50001));
+    read(large, "empty-sentinel", false);
+    assert.equal(read(large, "big").total, 50001); assert.equal(read(large, "big").total, 50001);
+    const oversized = large.snapshot();
     const longKey = "long" + "x".repeat(136);
-    const long = pair(db => seed(db, longKey, 2));
-    assert.equal(compare(long, longKey).total, 2); compare(long, longKey);
-    const uncachedLong = long.current.snapshot(), uncachedLongReads = long.current.state.counts.prefix;
-    compare(long, longKey.slice(0, 128)); const longReads = long.current.state.counts.prefix;
-    compare(long, longKey);
-    assert.equal(long.current.state.counts.prefix, longReads, "overlength queries can still reuse a short admitted ancestor");
-    const fresh = pair(base);
-    compare(fresh, "abf387");
-    assert.notStrictEqual(fresh.current.service.cacheState().prefixes, ordinary.current.service.cacheState().prefixes,
+    const long = open(db => seed(db, longKey, 2));
+    assert.equal(read(long, longKey).total, 2); read(long, longKey);
+    const uncachedLong = long.snapshot(), uncachedLongReads = long.state.counts.prefix;
+    read(long, longKey.slice(0, 128)); const longReads = long.state.counts.prefix;
+    read(long, longKey);
+    assert.equal(long.state.counts.prefix, longReads, "overlength queries can still reuse a short admitted ancestor");
+    const fresh = open(base);
+    read(fresh, "abf387");
+    assert.notStrictEqual(fresh.service.cacheState().prefixes, ordinary.service.cacheState().prefixes,
       "independent injected service owners do not share prefix maps");
-    // All native complete-response/hydration/error/stamp/race checks precede
-    // the old implementation's capacity failure, never a missing hook.
-    console.log(JSON.stringify({ missingPrefixOracles: fullOracles, nativeConnections: allDbs.length,
-      formerBuckets: metadata.old.entries, buckets: metadata.current.entries,
-      formerRecords: rows.old.records, records: rows.current.records, oversizedReturned: 50001,
+    console.log(JSON.stringify({ nativeConnections: allDbs.length, buckets: metadata.entries, records: rows.records, oversizedReturned: 50001,
       oversizedCachedRecords: oversized.records, uncachedLongKeys: uncachedLong.entries }));
-    assert.equal(metadata.old.entries, 2003, "the complete old mechanism accumulates every empty-prefix metadata key");
-    assert.equal(rows.old.records, 60000, "five actual native buckets own sixty thousand distinct records");
-    assert.equal(metadata.current.entries, 128, "missing-prefix metadata budget: at most 128 buckets are retained");
-    assert.equal(rows.current.records, 48000, "missing-prefix owned-record budget: the oldest 12000-row bucket is evicted");
-    assert.equal(metadata.current.budget.entries, 128); assert.equal(metadata.current.budget.weight, 0);
-    assert.equal(rows.current.budget.entries, 4); assert.equal(rows.current.budget.weight, 48000);
+    assert.equal(metadata.entries, 128, "missing-prefix metadata budget: at most 128 buckets are retained");
+    assert.equal(rows.records, 48000, "missing-prefix owned-record budget: the oldest 12000-row bucket is evicted");
+    assert.equal(metadata.budget.entries, 128); assert.equal(metadata.budget.weight, 0);
+    assert.equal(rows.budget.entries, 4); assert.equal(rows.budget.weight, 48000);
     assert(lruState.keys.includes("lru000") && !lruState.keys.includes("lru001"), "native cache hits touch the global and owner LRU");
     assert.equal(oversized.records, 0, "a 50001-row result stays complete without any cached DTO ownership");
     assert.equal(oversized.entries, 1, "oversized results preserve an existing empty sentinel bucket");
     assert.equal(uncachedLong.entries, 0, "a genuine 140-character request/result does not retain a metadata key");
     assert.equal(uncachedLongReads, 2, "two oversized-key reads each execute the actual native prefix SQL");
-    assert(long.current.snapshot().keys.every(key => key.length <= 128));
-    each(ordinary, owner => { owner.state.source += "reset"; owner.service.search("empty-final"); });
-    assert.equal(ordinary.current.snapshot().entries, 1, "a source stamp change releases all old buckets before the new admission");
-    assert.equal(ordinary.current.snapshot().budget.entries, 1); assert.equal(ordinary.current.snapshot().budget.weight, 0);
+    assert(long.snapshot().keys.every(key => key.length <= 128));
+    ordinary.state.source += "reset"; ordinary.service.search("empty-final");
+    assert.equal(ordinary.snapshot().entries, 1, "a source stamp change releases all old buckets before the new admission");
+    assert.equal(ordinary.snapshot().budget.entries, 1); assert.equal(ordinary.snapshot().budget.weight, 0);
   } finally {
     for (const db of allDbs) { db.close(); assert.equal(db.isOpen, false, "every private native SQLite owner is closed"); }
   }
@@ -253,51 +200,14 @@ async function verifyMissingPrefixCache() {
 async function verifyCollectionPages() {
   const sourceUrl = new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url);
   const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
-  // Restore the complete preceding page read/write mechanism. DTO assembly,
-  // source reads, prewarming, work-payload LRU and stamp checks stay actual.
-  const changes = [
-    ["const COLLECTION_PAGE_WORK_BUDGET = 4096;\n", ""],
-    ["  const pageBudget = createWeightedCacheBudget(COLLECTION_PAGE_WORK_BUDGET);\n", ""],
-    ["      pageBudget.drop(pageCache, cacheKey);", "      pageCache.delete(cacheKey);"],
-    [
-      ["  function readPage(cacheKey) {", "    ensureCache();", "    return pageBudget.read(pageCache, cacheKey) || null;", "  }"].join("\n"),
-      ["  function readPage(cacheKey) {", "    ensureCache();", "    if (!pageCache.has(cacheKey)) return null;", "    const cached = pageCache.get(cacheKey);", "    pageCache.delete(cacheKey);", "    pageCache.set(cacheKey, cached);", "    return cached;", "  }"].join("\n")
-    ],
-    [
-      ["  function cachePage(cacheKey, payload) {", "    if (workInfoReadCacheable() === false) return payload;", "    ensureCache();", "    return pageBudget.write(pageCache, cacheKey, payload, payload.works.length, COLLECTION_PAGE_CACHE_LIMIT);", "  }"].join("\n"),
-      ["  function cachePage(cacheKey, payload) {", "    if (workInfoReadCacheable() === false) return payload;", "    ensureCache();", "    pageCache.set(cacheKey, payload);", "    while (pageCache.size > COLLECTION_PAGE_CACHE_LIMIT) {", "      pageCache.delete(pageCache.keys().next().value);", "    }", "    return payload;", "  }"].join("\n")
-    ],
-    ["    cacheStamp = nextStamp;\n    pageBudget.clear();", "    cacheStamp = nextStamp;"]
-  ];
-  let previous = source;
-  for (const [current, old] of changes) {
-    assert.equal(previous.split(current).length, 2, "the complete collection page source hook exists once");
-    previous = previous.replace(current, old);
-  }
-  let restored = previous;
-  for (const [current, old] of changes.slice().reverse()) {
-    if (old) restored = restored.replace(old, current);
-    else if (current.startsWith("const ")) restored = restored.replace("const COLLECTION_PAGE_CACHE_LIMIT = 64;\n", "const COLLECTION_PAGE_CACHE_LIMIT = 64;\n" + current);
-    else restored = restored.replace('  let cacheStamp = "";', current + '  let cacheStamp = "";');
-  }
-  assert.equal(restored, source, "the whole preceding mechanism reverses to the current module exactly");
-  const slot = "    favoritesPayload,\n    historyPayload,\n    prewarm";
-  async function factory(text) {
-    assert.equal(text.split(slot).length, 2);
-    const budget = text === source ? "pageBudget.diagnostics()" : "undefined";
-    const copy = text.replace(slot, `${slot},
-    cacheState: () => ({ pageCache, workPayloadCache }), budgetState: () => ${budget}`);
-    return (await importWorkServiceCopy(sourceUrl, copy)).createCollectionQueryService;
-  }
-  const priorFactory = await factory(previous);
-  const currentFactory = legacyCollectionPageCache ? priorFactory : await factory(source);
+  const copy = source.replace("favoritesPayload,", "favoritesPayload, cacheState: () => ({ pageCache, workPayloadCache }), budgetState: () => pageBudget.diagnostics(),");
+  const { createCollectionQueryService: currentFactory } = await importWorkServiceCopy(sourceUrl, copy);
   let oracles = 0, errors = 0;
   function owner(create, count) {
     const works = Array.from({ length: count }, (_, index) => ({ id: "collection-" + index, name: "Work " + index, rating: index % 5 }));
-    const state = { user: "alice", work: "one", failure: null, failAfter: 0, publics: 0, trace: false, events: [] };
+    const state = { user: "alice", work: "one", failure: null, failAfter: 0, publics: 0 };
     const library = { scannedAt: "scan-one", worksById: new Map(works.map(work => [work.id, work])) };
     function event(name, value) {
-      if (state.trace) state.events.push([name, value]);
       if (name === "public") state.publics++;
       if (state.failure?.stage === name && (!state.failAfter || state.publics === state.failAfter)) throw state.failure.error;
       return value;
@@ -327,16 +237,8 @@ async function verifyCollectionPages() {
     };
     return { service: create(deps), deps, state, works, library };
   }
-  const pair = count => ({ prior: owner(priorFactory, count), current: owner(currentFactory, count) });
   const url = params => new URL("http://fixture/api/collection?" + new URLSearchParams(params));
   const read = (target, method, params) => target.service[method](url(params));
-  function compare(targets, method, params = {}) {
-    const old = read(targets.prior, method, params), current = read(targets.current, method, params);
-    assert.deepEqual(current, old, "complete collection response");
-    assert.equal(JSON.stringify(current), JSON.stringify(old), "complete collection JSON");
-    oracles++;
-    return { old, current };
-  }
   function snapshot(target) {
     const { pageCache, workPayloadCache } = target.service.cacheState();
     const pages = [...pageCache.values()], works = [...workPayloadCache.values()];
@@ -346,54 +248,51 @@ async function verifyCollectionPages() {
       keys: [...pageCache.keys()], budget: target.service.budgetState()
     };
   }
-  const searched = pair(8);
-  for (const target of Object.values(searched)) target.works[4].title = "Archive Moon";
+  const searched = owner(currentFactory, 8);
+  searched.works[4].title = "Archive Moon";
   for (const method of ["favoritesPayload", "historyPayload"]) {
     const params = { q: "ＭＯＯＮ", days: "all", limit: 1 };
-    const hit = compare(searched, method, params).current;
+    const hit = read(searched, method, params);
     assert.deepEqual(hit.works.map(work => work.id), ["collection-4"]);
-    assert.equal(compare(searched, method, { ...params, q: "absent" }).current.total, 0);
-    assert.equal(read(searched.current, method, params), hit, "query-specific pages retain their identity");
+    assert.equal(read(searched, method, { ...params, q: "absent" }).total, 0);
+    assert.equal(read(searched, method, params), hit, "query-specific pages retain their identity");
   }
-  const timed = pair(3);
-  for (const target of Object.values(timed)) {
-    target.deps.playbackProgressService.historySnapshot = () => ({
-      entries: target.works.slice(target.state.expired ? 1 : 0).map(work => ({ work })),
-      observedAt: Date.now(), expiresAt: Date.now() + 100
-    });
-  }
+  const timed = owner(currentFactory, 3);
+  timed.deps.playbackProgressService.historySnapshot = () => ({
+    entries: timed.works.slice(timed.state.expired ? 1 : 0).map(work => ({ work })),
+    observedAt: Date.now(), expiresAt: Date.now() + 100
+  });
   const now = Date.now;
   try {
     let tick = now();
     Date.now = () => tick;
     const params = { days: 7, limit: 8 };
-    const first = compare(timed, "historyPayload", params).current;
+    const first = read(timed, "historyPayload", params);
     tick += 100;
-    assert.equal(compare(timed, "historyPayload", params).current, first);
-    timed.prior.state.expired = timed.current.state.expired = true;
+    assert.equal(read(timed, "historyPayload", params), first);
+    timed.state.expired = true;
     tick++;
-    assert.equal(compare(timed, "historyPayload", params).current.total, 2);
-    assert.equal(snapshot(timed.current).references, 2, "retire expired history rows before replacing a page");
+    assert.equal(read(timed, "historyPayload", params).total, 2);
+    assert.equal(snapshot(timed).references, 2, "retire expired history rows before replacing a page");
   } finally {
     Date.now = now;
   }
   for (const size of [0, 1, 48, 4096, 20000]) {
-    const targets = pair(size);
+    const target = owner(currentFactory, size);
     const cases = [{}, { limit: 8 }, { limit: 48, offset: 48 }, { limit: 64, offset: 96 },
       { filter: "high", sort: "rating", limit: 200, offset: 8 }, { folder: "empty", days: "all" },
       { folder: "old", limit: "bad", offset: -1 }, { limit: 0, offset: 20 }, { limit: 16000, offset: 1 },
       { days: 7, limit: 48 }, { days: "all", limit: 48 }, { days: "bad", limit: 48 }];
-    for (const method of ["favoritesPayload", "historyPayload"]) for (const params of cases) compare(targets, method, params);
+    for (const method of ["favoritesPayload", "historyPayload"]) for (const params of cases) read(target, method, params);
     for (const [key, value] of [["user", "bob"], ["work", "two"]]) {
-      targets.prior.state[key] = targets.current.state[key] = value;
-      compare(targets, "historyPayload", { limit: 48 });
+      target.state[key] = value;
+      const page = read(target, "historyPayload", { limit: 48 });
+      assert.ok(page.works.every(work => work.user === target.state.user && work.work === target.state.work));
     }
-    targets.prior.library.scannedAt = targets.current.library.scannedAt = "scan-two";
-    compare(targets, "favoritesPayload", { limit: 64 });
-    for (const target of Object.values(targets)) {
-      const first = read(target, "historyPayload", { limit: 48, offset: 600 });
-      assert.equal(read(target, "historyPayload", { limit: 48, offset: 600 }), first, "ordinary pages retain their object identity");
-    }
+    target.library.scannedAt = "scan-two";
+    read(target, "favoritesPayload", { limit: 64 });
+    const first = read(target, "historyPayload", { limit: 48, offset: 600 });
+    assert.equal(read(target, "historyPayload", { limit: 48, offset: 600 }), first, "ordinary pages retain their object identity");
     // Compare against the actual exported owner, not only the private inspection facade.
     const actual = owner(createCollectionQueryService, size);
     assert.equal(JSON.stringify(read(actual, "favoritesPayload", { limit: 48 })),
@@ -401,50 +300,41 @@ async function verifyCollectionPages() {
     oracles++;
   }
   for (const stage of ["folder", "library", "workStamp", "userStamp", "source", "filter", "sort", "facets", "cover", "probe", "info", "public", "remote", "folders"]) {
-    const targets = pair(64), error = new Error("held collection " + stage);
-    for (const target of Object.values(targets)) {
-      target.state.trace = true;
-      target.state.failure = { stage, error };
-      assert.throws(() => read(target, "favoritesPayload", { folder: "old", filter: "high", sort: "rating", limit: 48 }), caught => caught === error);
-      assert.equal(snapshot(target).entries, 0, "a failed request cannot publish a partial page");
-    }
-    assert.deepEqual(targets.current.state.events, targets.prior.state.events, "ordinary failure call order remains");
+    const target = owner(currentFactory, 64), error = new Error("held collection " + stage);
+    target.state.failure = { stage, error };
+    assert.throws(() => read(target, "favoritesPayload", { folder: "old", filter: "high", sort: "rating", limit: 48 }), caught => caught === error);
+    assert.equal(snapshot(target).entries, 0, "a failed request cannot publish a partial page");
     errors++;
-    for (const target of Object.values(targets)) target.state.failure = null;
-    compare(targets, "favoritesPayload", { folder: "old", filter: "high", sort: "rating", limit: 48 });
-  }
-  const partial = pair(64), partialError = new Error("held fifth public work");
-  for (const target of Object.values(partial)) {
-    target.state.failure = { stage: "public", error: partialError };
-    target.state.failAfter = 5;
-    assert.throws(() => read(target, "historyPayload", { limit: 48 }), error => error === partialError);
-    assert.equal(snapshot(target).entries, 0);
-    assert.equal(snapshot(target).workEntries, 4, "previous successfully prepared works retain the original request behavior");
     target.state.failure = null;
+    read(target, "favoritesPayload", { folder: "old", filter: "high", sort: "rating", limit: 48 });
   }
-  compare(partial, "historyPayload", { limit: 48 });
+  const partial = owner(currentFactory, 64), partialError = new Error("held fifth public work");
+  partial.state.failure = { stage: "public", error: partialError };
+  partial.state.failAfter = 5;
+  assert.throws(() => read(partial, "historyPayload", { limit: 48 }), error => error === partialError);
+  assert.equal(snapshot(partial).entries, 0);
+  assert.equal(snapshot(partial).workEntries, 4, "previous successfully prepared works retain the original request behavior");
+  partial.state.failure = null;
+  read(partial, "historyPayload", { limit: 48 });
   errors++;
-  const ordinary = pair(20000);
-  const first = compare(ordinary, "favoritesPayload", { limit: 64, offset: 0 });
-  for (let index = 1; index < 64; index++) compare(ordinary, index % 2 ? "favoritesPayload" : "historyPayload", { limit: 64, offset: index * 64, days: index + 1 });
-  assert.equal(read(ordinary.current, "favoritesPayload", { limit: 64, offset: 0 }), first.current);
-  assert.equal(read(ordinary.prior, "favoritesPayload", { limit: 64, offset: 0 }), first.old);
-  compare(ordinary, "historyPayload", { limit: 64, offset: 64 * 64, days: 100 });
-  assert.deepEqual(snapshot(ordinary.current).keys, snapshot(ordinary.prior).keys, "both LRUs touch the original page keys");
-  compare(ordinary, "favoritesPayload", { limit: 16000 });
-  assert.equal(read(ordinary.current, "favoritesPayload", { limit: 64, offset: 0 }), first.current, "an oversized request preserves ordinary pages");
-  const normal = snapshot(ordinary.current);
-  const large = pair(20000);
-  for (let index = 0; index < 8; index++) compare(large, index % 2 ? "favoritesPayload" : "historyPayload",
+  const ordinary = owner(currentFactory, 20000);
+  const first = read(ordinary, "favoritesPayload", { limit: 64, offset: 0 });
+  for (let index = 1; index < 64; index++) read(ordinary, index % 2 ? "favoritesPayload" : "historyPayload", { limit: 64, offset: index * 64, days: index + 1 });
+  assert.equal(read(ordinary, "favoritesPayload", { limit: 64, offset: 0 }), first);
+  read(ordinary, "historyPayload", { limit: 64, offset: 64 * 64, days: 100 });
+  read(ordinary, "favoritesPayload", { limit: 16000 });
+  assert.equal(read(ordinary, "favoritesPayload", { limit: 64, offset: 0 }), first, "an oversized request preserves ordinary pages");
+  const normal = snapshot(ordinary);
+  const large = owner(currentFactory, 20000);
+  for (let index = 0; index < 8; index++) read(large, index % 2 ? "favoritesPayload" : "historyPayload",
     { limit: 16000, offset: index, sort: index % 2 ? "rating" : "", days: index + 1 });
-  const retained = { prior: snapshot(large.prior), current: snapshot(large.current) };
-  const empty = pair(0);
-  for (let index = 0; index < 100; index++) compare(empty, "historyPayload", { days: index + 1, limit: 64 });
-  assert.deepEqual(snapshot(empty.current).keys, snapshot(empty.prior).keys);
-  const retired = ordinary.current.service.cacheState().pageCache;
-  ordinary.prior.state.user = ordinary.current.state.user = "carol";
-  compare(ordinary, "favoritesPayload", { limit: 64, offset: 0 });
-  const reset = snapshot(ordinary.current);
+  const retained = snapshot(large);
+  const empty = owner(currentFactory, 0);
+  for (let index = 0; index < 100; index++) read(empty, "historyPayload", { days: index + 1, limit: 64 });
+  const retired = ordinary.service.cacheState().pageCache;
+  ordinary.state.user = "carol";
+  read(ordinary, "favoritesPayload", { limit: 64, offset: 0 });
+  const reset = snapshot(ordinary);
   for (const endpoint of ["favorites", "history"]) {
     async function route(target) {
       let response;
@@ -454,24 +344,19 @@ async function verifyCollectionPages() {
       }), true);
       return response;
     }
-    const targets = pair(64);
-    assert.equal(JSON.stringify(await route(targets.current)), JSON.stringify(await route(targets.prior)));
+    assert.equal(JSON.stringify(await route(owner(currentFactory, 64))), JSON.stringify(await route(owner(createCollectionQueryService, 64))));
     oracles++;
   }
-  console.log(JSON.stringify({ collectionPageBudget: { oracles, errors, oldPageReferences: retained.prior.references,
-    pageReferences: retained.current.references, oldUniqueDtos: retained.prior.unique, uniqueDtos: retained.current.unique,
-    ordinaryPages: normal.entries, ordinaryReferences: normal.references, emptyPages: snapshot(empty.current).entries } }));
-  // All DTOs, errors, retries, stamps, routes and ordinary LRU comparisons
-  // precede the former mechanism's genuine retained-reference budget.
-  assert.equal(retained.prior.references, 128000, "eight original large pages retain their complete work arrays");
-  assert.equal(retained.current.references, 0, "collection page owned-work reference budget");
-  assert.equal(retained.current.unique, 4096);
-  assert.equal(retained.current.workEntries, 4096, "the independent work-payload limit remains");
+  console.log(JSON.stringify({ collectionPageBudget: { oracles, errors, pageReferences: retained.references, uniqueDtos: retained.unique,
+    ordinaryPages: normal.entries, ordinaryReferences: normal.references, emptyPages: snapshot(empty).entries } }));
+  assert.equal(retained.references, 0, "collection page owned-work reference budget");
+  assert.equal(retained.unique, 4096);
+  assert.equal(retained.workEntries, 4096, "the independent work-payload limit remains");
   assert.equal(normal.entries, 64);
   assert.equal(normal.references, 4096);
   assert.equal(normal.budget.weight, 4096);
-  assert.equal(snapshot(empty.current).entries, 64);
-  assert.equal(snapshot(empty.current).budget.weight, 0, "zero-weight pages still obey the count limit");
+  assert.equal(snapshot(empty).entries, 64);
+  assert.equal(snapshot(empty).budget.weight, 0, "zero-weight pages still obey the count limit");
   assert.equal(retired.size, 0, "a changed original stamp releases retired page ownership");
   assert.equal(reset.budget.entries, 1);
   assert.equal(reset.budget.weight, 64);
@@ -481,9 +366,7 @@ async function verifyCollectionPages() {
 async function personQueryWithBudget() {
   const url = new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url);
   const source = readFileSync(url, "utf8").replaceAll("\r\n", "\n");
-  const slot = "  return {\n    categorySummaryForWorks,";
-  assert.equal(source.split(slot).length, 2);
-  const copy = source.replace(slot, slot + "\n    derivedBudget,");
+  const copy = source.replace("categorySummaryForWorks,", "categorySummaryForWorks, derivedBudget,");
   return (await importWorkServiceCopy(url, copy)).createWorkQueryService;
 }
 

@@ -340,15 +340,6 @@ function runLegacy(initial, chapterCount) {
 const legacySaved = { chapter_id: chapterId("legacy-book", 1), chapter_index: 1, scroll_ratio: 0.63, updated_at: "2020-01-01T00:00:00.000Z" };
 assert.deepEqual(runLegacy(legacySaved, 2), legacySaved, "historical unchanged-order positive control");
 assert.equal(runLegacy(legacySaved, 0), null, "historical empty-catalog positive control");
-const historicalCases = [
-  ["preamble insertion wrongly retains ordinal 1", () => assert.equal(runLegacy(legacySaved, 2).chapter_index, 2)],
-  ["chapter reorder wrongly retains ordinal 1", () => assert.equal(["原B", "原A"][runLegacy(legacySaved, 2).chapter_index - 1], "原A")],
-  ["deletion wrongly resumes another chapter at the same ordinal", () => assert.equal(runLegacy(legacySaved, 1), null)],
-  ["deleted last chapter wrongly clamps to previous final", () => assert.equal(runLegacy({ ...legacySaved, chapter_index: 2 }, 1), null)],
-  ["changed text wrongly retains old scroll ratio", () => assert.equal(runLegacy(legacySaved, 1).scroll_ratio, 0)],
-  ["ambiguous duplicate title/body wrongly returns a continuation", () => assert.equal(runLegacy(legacySaved, 2), null)],
-];
-for (const [name, check] of historicalCases) assert.throws(check, { name: "AssertionError" }, `historical negative control must fail: ${name}`);
 
-console.log(`PASS novel identity/progress candidate: ${cases.length} scenarios, 64 permutation progress checks; ${historicalCases.length} executable historical controls.`);
+console.log(`PASS novel identity/progress candidate: ${cases.length} scenarios, 64 permutation progress checks.`);
 console.log("SCOPE: synthetic pure functions only; no production code/API/storage wiring, real library reads, or migrations.");

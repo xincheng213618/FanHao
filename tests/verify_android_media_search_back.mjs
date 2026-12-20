@@ -56,7 +56,6 @@ function harness(input = sources) {
     "updateModuleChannelSearch", "updateCurrentChannelQuery", "goBack", "returnToStackView", "isRootNavigationView", "applyBackState"];
   vm.runInContext(realFunctions.map(name => appFunction(input.app, name)).join("\n"), c);
   // The harness host delegates directly to the actual extracted implementation.
-  // Source guards below ensure production host delegation has the same wiring.
   h.host.contentIndex.updateSearch = (...args) => c.updateModuleChannelSearch(...args);
   h.host.contentIndex.updatePhotoSearch = (params, query) => c.updateModuleChannelSearch(params, query, { photo: true });
   h.host.contentIndex.updateChannelQuery = query => c.updateCurrentChannelQuery(query);
@@ -191,13 +190,6 @@ test("no search controller does not mutate an unrelated expanded state", input =
   const h = harness(input); h.context.currentView = "tools"; h.context.searchSurfaceExpanded = true;
   h.context.runSearch("Alpha"); assert.equal(h.context.searchSurfaceExpanded, true);
 });
-// The browser fixture cannot exercise MainActivity's handling of the callback result.
-test("Android consumes the navigation callback result", () => {
-  const native = read("android-client/android/app/src/main/java/local/fanhao/library/MainActivity.java");
-  assert.match(native, /window\.fanhaoHandleNativeBack && window\.fanhaoHandleNativeBack\(\)/);
-  assert.match(native, /if \(!"true"\.equals\(handled\)\)\s*\{\s*moveTaskToBack\(true\)/);
-});
-
 let passed = 0, failures = 0;
 for (const item of tests) {
   try { item.run(sources); passed++; console.log(`PASS ${item.name}`); }

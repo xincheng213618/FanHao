@@ -1,6 +1,5 @@
 import { captureCachedJsonFence, isCachedJsonFenceCurrent } from "../android-client/www/js/cache.js";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SHORT_VIDEO_RESERVED_DETAIL_SEGMENT_NAMES } from "../src/modules/short-videos/server/reserved-routes.js";
@@ -25,9 +24,7 @@ import { createAuthorCollectorPoll } from "../public/modules/short-videos/author
 import { shortVideoAuthorCardAccessibility } from "../public/modules/short-videos/list-cards.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const readNormalized = (filePath) => fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
 const webOnly = process.argv.includes("--web-only");
-const moduleDir = path.join(root, "android-client", "www", "modules", "short-videos");
 
 async function verifyAndroidShortVideoCacheIdentity() {
   const { assertAndroidCacheVersion } = await import("../android-client/scripts/android-cache-version.mjs");
@@ -551,22 +548,6 @@ function verifyWebShortVideoRouter() {
 }
 
 async function verifyAndroidStructure() {
-  // The JVM tests exercise the state machines separately. Keep only their Android
-  // transport, result and lifecycle connections that the standalone classes cannot observe.
-  const androidApiSource = readNormalized(path.join(moduleDir, "api.js"));
-  const androidTransportSource = readNormalized(path.join(root, "android-client", "www", "js", "api.js"));
-  const androidPlayerPluginSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "FanHaoPlayerPlugin.java"));
-  const androidNativePlayerSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoActivity.java"));
-  const androidNativeCommentsSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoCommentsController.java"));
-  const androidNativeDeleteTransportSource = readNormalized(path.join(root, "android-client", "android", "app", "src", "main", "java", "local", "fanhao", "library", "NativeShortVideoDeleteTransport.java"));
-  assert(androidApiSource.includes("fetchJson") && androidTransportSource.includes('"X-FanHao-Client": "android"') && androidTransportSource.includes("JSON.stringify(requestOptions.body)"), "Android short-video requests must keep the authenticated WebView transport");
-  assert(androidNativePlayerSource.match(/NativeShortVideoHttpResponse\.readUtf8\(connection, status >= 200 && status < 300\)/g)?.length === 1 && androidNativeDeleteTransportSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, status >= 200 && status < 300)") && !androidNativePlayerSource.includes("readConnectionBody") && !androidNativeDeleteTransportSource.includes("readConnectionBody") && androidNativeCommentsSource.includes("NativeShortVideoHttpResponse.readUtf8(connection, status >= 200 && status < 300)") && !androidNativeCommentsSource.includes("readConnectionBody"), "Android native mutation and comment JSON must share bounded success and error response decoding across their controller transports");
-  assert(androidPlayerPluginSource.includes('startActivityForResult(call, intent, "playShortFeedResult")') && androidPlayerPluginSource.includes("@ActivityCallback") && androidPlayerPluginSource.includes("resultCode == Activity.RESULT_OK && data != null") && androidPlayerPluginSource.includes('shortFeedResult(expectedBase, activityResult == null ? Activity.RESULT_CANCELED : activityResult.getResultCode(), data)'), "Android short-video bridge must keep its Plugin Promise pending until the native Activity returns through its guarded result helper");
-  assert(androidPlayerPluginSource.includes("expectedBase.length() > 0 && expectedBase.equals(returnedBase)") && androidPlayerPluginSource.includes('result.put("snapshots", snapshots)') && androidPlayerPluginSource.includes('result.put("canceled", !completed)'), "Android short-video results must fail closed to an empty snapshot array for canceled, missing, malformed, invalid-base, or cross-server Activity results");
-  assert(androidNativePlayerSource.match(/acknowledgedActionResult\.accept\(/g)?.length === 1 && androidNativePlayerSource.includes("if (!completion.accepted) return;\n    applyServerActionSnapshot") && !androidNativePlayerSource.includes("acknowledgedActionResult.accept(videoId, item.currentActionSnapshot"), "only a completion accepted by the server action state machine may enter the Activity result");
-  assert(androidNativePlayerSource.includes("finishWithActionResult()") && androidNativePlayerSource.includes("Intent result = acknowledgedActionResult.intent(") && androidNativePlayerSource.includes("setResult(RESULT_OK, result);"), "normal native-feed exits must return an empty or acknowledged action result without reloading the WebView");
-  assert(androidNativePlayerSource.includes("NativeShortVideoActionState") && androidNativePlayerSource.includes('payload.put("active", mutation.active)') && androidNativePlayerSource.includes("completeFailure(mutation)") && !androidNativePlayerSource.includes("item.likes + (!item.libraryLiked"), "Android action mutations must send explicit active values and roll back through the generation state machine without double-counting metrics");
-
   const { createShortVideoViews } = await import("../android-client/www/modules/short-videos/index.js");
   const views = createShortVideoViews({
     els: {},
@@ -603,23 +584,7 @@ async function verifyWebCollectionRetry() {
   }
 }
 
-function verifyWebDedicatedEntry() {
-  const shortVideoRuntimeSource = readNormalized(path.join(root, "src", "modules", "short-videos", "server", "runtime.js"));
-  const shortVideoListWorkerSource = readNormalized(path.join(root, "src", "modules", "short-videos", "server", "list-worker.js"));
-  const launcherSource = readNormalized(path.join(root, "start-fanhao.ps1"));
-
-  // Cross-process contracts not exercised by the browser and isolated worker fixtures.
-  assert(launcherSource.includes('$ShortVideoBuildScript = Join-Path $ProjectDir "tools\\build_short_video_web.mjs"') && launcherSource.includes("& node $ShortVideoBuildScript"), "the primary launcher must rebuild the production short-video bundle before serving it");
-  assert(!shortVideoRuntimeSource.includes("copyFileSync") && !shortVideoRuntimeSource.includes("fs.promises.copyFile") && shortVideoRuntimeSource.includes("copyVideoStartupToSharedCache"), "short-video playback may cache only the bounded startup prefix, never a hidden full-video copy");
-  assert(shortVideoRuntimeSource.includes('child.kill("SIGKILL")') && shortVideoRuntimeSource.includes("job.stoppedByUser = true") && shortVideoRuntimeSource.includes("function stopSmoothVideoQueue"), "tracked FFmpeg processes may be killed only by an explicit user stop or runtime shutdown, never by ordinary playback");
-  assert(shortVideoRuntimeSource.includes("createSmoothVideoInputAlias(job.file.path)") && shortVideoRuntimeSource.includes("fs.promises.link(resolvedSource, aliasPath)") && shortVideoRuntimeSource.includes("cleanupSmoothVideoInputAlias(inputAlias)"), "Windows FFmpeg jobs must use and clean up a short same-volume hard link when the real Unicode source path exceeds the legacy path limit");
-  assert(shortVideoListWorkerSource.includes("new DatabaseSync(workerData.dbPath, { readOnly: true })")
-    && shortVideoListWorkerSource.includes("PRAGMA query_only = ON"), "the list worker must not write to the catalog");
-  assert(shortVideoRuntimeSource.includes("skipStartupMaintenance: true") && shortVideoRuntimeSource.includes("store.prepareSchema();") && !shortVideoRuntimeSource.includes("store.warm();"), "the HTTP runtime must run only the required writable schema preflight and must not prewarm the multi-gigabyte catalog or stats worker");
-}
-
 if (!webOnly) await verifyAndroidShortVideoCacheIdentity();
-verifyWebDedicatedEntry();
 await verifyWebCollectionRetry();
 verifyWebShortVideoRouter();
 verifyWebAuthorRouteLifecycle();

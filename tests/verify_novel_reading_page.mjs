@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import { createNovelStore } from "../src/modules/novels/server/store.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
-assert(process.argv.slice(2).every(value => value === "--legacy-reading-page"), "known arguments");
 const ownerUrl = new URL("../src/modules/novels/server/store.js", import.meta.url);
 const oldSource = execFileSync("git", ["show", "63c5fab243233e142cfd62c4eaf13812feb92405:src/modules/novels/server/store.js"],
   { cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8" }).replace(/\r\n/g, "\n");
@@ -28,14 +27,12 @@ const source = fs.readFileSync(ownerUrl, "utf8").replace(/\r\n/g, "\n");
 const joinSlot = "const pageFrom = stateDrivenPage ? STATE_WITH_BOOKS : BOOKS_WITH_STATE;";
 assert.equal(source.split(joinSlot).length, 2, "one page-only FROM choice");
 const fallbackFactory = await factory(source.replace(joinSlot, "const pageFrom = BOOKS_WITH_STATE;"));
-const negative = process.argv.includes("--legacy-reading-page");
-const testedFactory = negative ? fallbackFactory : createNovelStore;
 const sparseSlot = "const sparseState = hasSparseReadingCandidates(database, readingStatus, where, params);";
 assert.equal(source.split(sparseSlot).length, 2);
 const sparseBaselineFactory = await factory(source.replace(sparseSlot, "const sparseState = false;"));
 const directory = createVerifiedTempDir("fanhao-novel-reading-page-");
 const dbPath = path.join(directory.tempDir, "private.sqlite");
-const current = testedFactory({ dbPath }), previous = beforeFactory({ dbPath });
+const current = createNovelStore({ dbPath }), previous = beforeFactory({ dbPath });
 const fallback = fallbackFactory({ dbPath });
 const sparseBaseline = sparseBaselineFactory({ dbPath });
 const prepare = DatabaseSync.prototype.prepare, randomUuid = crypto.randomUUID;
@@ -428,7 +425,7 @@ try {
   current.bookMeta("missing"); writer = new DatabaseSync(dbPath);
   definitions = writer.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('table','index')").all();
   verifyResponses(); verifyLegacy(); verifyErrors(); verifyWal(); verifyReadingStatus(); verifySparseChapterReadingStatus(); verifyScale();
-  if (!negative) { verifyProgressFilters(); verifyReviewPage(); }
+  verifyProgressFilters(); verifyReviewPage();
   console.log(JSON.stringify({ fixture: "novel-reading-page", responseOracles, errorOracles, measurements }, null, 2));
 } finally {
   DatabaseSync.prototype.prepare = prepare; crypto.randomUUID = randomUuid;

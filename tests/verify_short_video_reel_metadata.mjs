@@ -8,7 +8,7 @@ import { railButton } from "../public/modules/short-videos/icons.js";
 // Execute the actual reel/author renderers and their metadata hooks. Caption
 // parsing/controller and rail rendering are real; media and layout are
 // controlled without a browser, service, database or actual media file.
-class Element extends EventTarget {
+export class Element extends EventTarget {
   constructor(tag = "div") {
     super(); this.tagName = tag.toUpperCase(); this.nodeType = tag === "#text" ? 3 : 1;
     this.childNodes = []; this.parentElement = null; this.dataset = {}; this.attributes = new Map();
@@ -65,6 +65,7 @@ class Element extends EventTarget {
   click() { if (!this.disabled) this.dispatchEvent(new Event("click", { cancelable: true })); }
 }
 
+if (import.meta.main) {
 const page = fs.readFileSync(new URL("../public/modules/short-videos/short-video-page.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const actions = fs.readFileSync(new URL("../public/modules/short-videos/actions-controller.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 function sourceFunction(source, name) {
@@ -289,3 +290,4 @@ try {
 }
 
 console.log("short-video-reel-metadata: stable view records, live action closures, preserved player/focus and busy-state soft sync passed");
+}

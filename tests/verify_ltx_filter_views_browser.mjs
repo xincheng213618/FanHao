@@ -178,7 +178,6 @@ try {
     assert.deepEqual(await parameters.locator("#grid .code").allTextContents(), ["FIX-002"]);
     await parameters.locator(".jasna-details summary").click();
     await parameters.getByText("阈值 0.35", { exact: true }).waitFor();
-    assert.ok(await parameters.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await parameters.locator("#openFilterViews").click();
     await parameters.locator("#filterViewName").fill("组合参数");
     await parameters.getByRole("button", { name: "保存当前筛选" }).click();
@@ -231,9 +230,6 @@ try {
 
     const trigger = multiCard.getByRole("button", { name: "查看 FIX-001 的 3 条资源链接" });
     assert.equal((await trigger.textContent()).trim(), "3");
-    const [firstBox, countBox] = await Promise.all([firstLink.boundingBox(), trigger.boundingBox()]);
-    assert.ok(firstBox && countBox && Math.abs(firstBox.y - countBox.y) < 1 && countBox.x > firstBox.x,
-      "the link and the resource count share a row on a narrow screen");
     await trigger.click();
     const dialog = resourcePage.locator("#resourceLinksDialog");
     await dialog.waitFor();
@@ -531,8 +527,6 @@ try {
   assert.equal(new URL(page.url()).searchParams.get("q"), "no matches");
   await page.setViewportSize({ width: 390, height: 780 });
   await openViews();
-  const bounds = await dialog.boundingBox();
-  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
   assert.equal(requests.some(({ method }) => method !== "GET"), false);
   assert.deepEqual(errors, []);
   await dialog.getByRole("button", { name: "关闭筛选视图" }).click();

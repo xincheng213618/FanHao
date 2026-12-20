@@ -130,7 +130,6 @@ async function verifySmartDetailCounts() {
   const cataloguePageSource = source.replace(sparseGate, "const sparseState = false;")
     .replace(/from "(\.\/[^"\n]+)"/gu, (_, relative) => `from ${JSON.stringify(new URL(relative, storeUrl).href)}`);
   const { createMusicStore: cataloguePageFactory } = await import(`data:text/javascript;base64,${Buffer.from(cataloguePageSource).toString("base64")}`);
-  const factory = process.argv.includes("--legacy-smart-detail-count") ? previousFactory : createMusicStore;
   const originalPrepare = DatabaseSync.prototype.prepare, originalNow = Date.now;
   const connections = [], privateStores = [];
   let clock = 1800000000000, measuring = null, afterSmartCount = null;
@@ -204,7 +203,7 @@ async function verifySmartDetailCounts() {
     finally { measuring = null; }
   }
   try {
-    const current = open(factory), previous = open(previousFactory);
+    const current = open(createMusicStore), previous = open(previousFactory);
     clock += 10000;
     current.store.summary(); previous.store.summary();
     let responseOracles = 0;
@@ -381,11 +380,9 @@ async function verifySmartListCounts() {
   assert.notEqual(currentBlock, previousBlock, "legacy restores the former complete list function");
   assert.equal(source.split(currentBlock).length, 2);
   const restored = source.replace(currentBlock, previousBlock);
-  assert.equal(restored.replace(previousBlock, currentBlock), source, "only the complete list entry changes in the old oracle");
   const previousSource = restored.replace(/from "(\.\/[^"]+)"/gu,
     (_, relative) => "from " + JSON.stringify(new URL(relative, storeUrl).href));
   const { createMusicStore: previousFactory } = await import("data:text/javascript;base64," + Buffer.from(previousSource).toString("base64"));
-  const factory = process.argv.includes("--legacy-smart-list-count") ? previousFactory : createMusicStore;
   const originalPrepare = DatabaseSync.prototype.prepare, originalNow = Date.now;
   const owners = [], budgets = [];
   let clock = Date.parse("2026-10-04T12:00:00Z"), opening = false, captured = null, measuring = null;
@@ -469,7 +466,7 @@ async function verifySmartListCounts() {
   }
   const errorValue = error => ({ name: error.name, message: error.message, code: error.code });
   try {
-    const current = open(factory), previous = open(previousFactory);
+    const current = open(createMusicStore), previous = open(previousFactory);
     const both = operation => { operation(current.db); operation(previous.db); };
     const reset = () => { seed(current, 96); seed(previous, 96); clock += 6000; };
     const compare = label => { clock += 6000; const a = read(current), b = read(previous); equal(a, b, label); return a.response; };
@@ -595,7 +592,7 @@ async function verifySmartListCounts() {
       missing.push(errorValue(error)); return /no such table: music_track_state/u.test(error.message);
     });
     assert.deepEqual(missing[0], missing[1]); assert.deepEqual(await route(current), await route(previous)); responseOracles++;
-    const fresh = open(factory), oldFresh = open(previousFactory); equal(read(fresh), read(oldFresh), "replacement owner has no request cache");
+    const fresh = open(createMusicStore), oldFresh = open(previousFactory); equal(read(fresh), read(oldFresh), "replacement owner has no request cache");
     for (const owner of owners) {
       assert.equal(owner.store.scanDiagnostics().workerStarts, 0);
       await owner.store.stop(); assert.equal(owner.store.scanDiagnostics().closed, true);

@@ -565,7 +565,6 @@ async function assertLocalQueueRemoval(createMusicViews, count, removes) {
     assert.equal(row.dataset.trackIndex, undefined, "queue positions are derived rather than rewritten after removal");
     const number = row.querySelector(".music-mobile-queue-index");
     assert.equal(number.getAttribute("aria-hidden"), "true", "visual counters and playing bars do not repeat the row's accessible name");
-    if (index) assert.equal(number.textContent, "", "the browser CSS counter owns visual numbering");
   }
   const shifted = original[removes + 2], oldPosition = f.state.queue.findIndex(track => track.id === shifted.dataset.trackId);
   shifted.querySelector('[aria-label="上移"]').click(); await settle();

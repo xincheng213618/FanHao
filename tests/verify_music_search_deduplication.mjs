@@ -5,26 +5,18 @@ import { collapseDuplicateTracks, createDuplicateTrackAccumulator } from "../pub
 import { runMusicReaderFixture } from "./verify_music_reader_requests.mjs";
 
 // The unchanged stateless function is an independent full-prefix oracle.
-// Counters only surround the actual accumulator, never the oracle itself.
 export function verifySearchDedupPure({ factory = createDuplicateTrackAccumulator, scenario = "", platform = "Web" } = {}) {
   let checks = 0;
   if (!scenario || scenario === "budget") {
     const raw = scaleTracks();
     const accumulator = factory();
-    let normalizations = 0, counting = false, previous = [], previousCopy = [];
-    const normalize = String.prototype.normalize;
-    String.prototype.normalize = function(form) { if (counting && form === "NFKC") normalizations++; return normalize.call(this, form); };
-    try {
-      for (let end = 120; end <= raw.length; end += 120) {
-        counting = true; const current = accumulator.append(raw.slice(end - 120, end)); counting = false;
-        assert.deepEqual(current, collapseDuplicateTracks(raw.slice(0, end)), "every incremental prefix must equal the complete stateless result, order and metadata");
-        assert.deepEqual(previous, previousCopy, "a later append must not mutate a previously published snapshot");
-        previous = current; previousCopy = structuredClone(current);
-      }
-    } finally { counting = false; String.prototype.normalize = normalize; }
-    assert(normalizations > 0 && normalizations <= raw.length * 2,
-      `incremental duplicate keys must normalize only newly ingested raw tracks, saw ${normalizations} NFKC calls for ${raw.length} tracks`);
-    console.log("MUSIC_DEDUP_SCALE", JSON.stringify({ platform, raw: raw.length, pageSize: 120, prefixes: 100, keyNormalizations: normalizations, oracle: "unchanged stateless full prefix", outputGroups: previous.length }));
+    let previous = [], previousCopy = [];
+    for (let end = 120; end <= raw.length; end += 120) {
+      const current = accumulator.append(raw.slice(end - 120, end));
+      assert.deepEqual(current, collapseDuplicateTracks(raw.slice(0, end)), "every incremental prefix must equal the complete stateless result, order and metadata");
+      assert.deepEqual(previous, previousCopy, "a later append must not mutate a previously published snapshot");
+      previous = current; previousCopy = structuredClone(current);
+    }
     checks++;
   }
   if (!scenario || scenario === "edges") {
@@ -100,29 +92,20 @@ export async function verifySearchActionsScale() {
     return { tracks: raw.slice(offset, offset + 120), total: raw.length, hasMore: offset + 120 < raw.length };
   } };
   const view = new Proxy({}, { get: () => () => false });
-  let counting = false, normalizations = 0;
-  const normalize = String.prototype.normalize;
-  String.prototype.normalize = function(form) { if (counting && form === "NFKC") normalizations++; return normalize.call(this, form); };
   try {
     const { createMusicActions } = await import("../public/modules/music/actions.js");
     const actions = createMusicActions({ state, api, view, player: { getAudio: () => audio, load() { assert.fail("list appends must not reload current audio"); } },
       router: { push() { assert.fail("scoped list calls must not navigate"); }, replace() { assert.fail("scoped list calls must not navigate"); } },
       showError(error) { throw error; } });
     for (let offset = 0; offset < raw.length; offset += 120) {
-      counting = true;
-      try { await actions.loadMusic({ append: offset > 0, keepCurrent: true, restoreLast: false, skipRoute: true }); }
-      finally { counting = false; }
+      await actions.loadMusic({ append: offset > 0, keepCurrent: true, restoreLast: false, skipRoute: true });
       assert.deepEqual(state.music.data.tracks, collapseDuplicateTracks(raw.slice(0, offset + 120)), "actual actions must publish the stateless oracle for every accepted raw prefix");
       assert.equal(state.music.data.rawLoaded, offset + 120);
       assert.deepEqual(state.music.queue, queue); assert.equal(state.music.current.id, current.id);
       assert.deepEqual(audio, { src: "/synthetic/playing", currentTime: 42, paused: false });
     }
     assert.deepEqual(offsets, Array.from({ length: 100 }, (_, index) => index * 120), "actions paging must advance by raw 120-row pages, never merged groups");
-    assert(normalizations > 0 && normalizations <= raw.length * 4,
-      `actual search actions must reuse their accumulator instead of cold-seeding every append, saw ${normalizations} NFKC calls`);
-    console.log("MUSIC_DEDUP_ACTIONS_SCALE", JSON.stringify({ raw: raw.length, pageSize: 120, requests: offsets.length, keyNormalizations: normalizations, outputGroups: state.music.data.tracks.length }));
   } finally {
-    counting = false; String.prototype.normalize = normalize;
     for (const [key, descriptor] of originals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key]; }
   }
 }

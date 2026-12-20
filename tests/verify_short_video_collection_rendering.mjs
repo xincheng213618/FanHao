@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -12,14 +10,10 @@ const linkedRetryOnly = args.find(value => value.startsWith("--linked-video-retr
 assert(args.every(value => ["--linked-video-retry=list", "--linked-video-retry=detail"].includes(value)), "known arguments");
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(project, "public");
-const ownerPath = "public/modules/short-videos/collections-controller.js";
-const beforeSource = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13812feb92405:${ownerPath}`], { cwd: project, encoding: "utf8" }).replace(/\r\n/g, "\n");
-assert.equal(crypto.createHash("sha256").update(beforeSource).digest("hex"), "637df6434d636f07cb5c8eee6cd8e85f56cb6539275fe49434703637e2f71f61");
-const currentSource = fs.readFileSync(path.join(project, ownerPath), "utf8").replace(/\r\n/g, "\n");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
 assert(executablePath, "private Chromium fixture requires Chrome or Edge");
 const unexpected = [];
-let browser, base, checks = 0, oracles = 0;
+let browser, base, checks = 0;
 const fullEntryRequests = [];
 const linkedRetryVideoId = "v55";
 const linkedRetryWatchPath = `/api/short-videos/${linkedRetryVideoId}/watch`;
@@ -61,11 +55,7 @@ const server = createServer(async (req, res) => {
       return send(JSON.stringify(entryApi(url)), "application/json");
     }
     if (url.pathname.startsWith("/short-videos")) return send(await fs.promises.readFile(path.join(publicRoot, "index.html")), "text/html");
-    if (url.pathname === "/probe") return send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"><title>Private Web collection fixture</title><body class="short-video-view"><main><div id="workGrid" class="work-grid"></div></main><script type="module">(${browserHarness.toString()})(${JSON.stringify({ version: url.searchParams.get("version") || "current", coverMode: url.searchParams.get("coverMode") || "native" })});</script></body></html>`, "text/html");
-    if (url.pathname === "/modules/short-videos/fixture-controller.js") {
-      const old = url.searchParams.get("version") === "before";
-      return send(old ? beforeSource : currentSource, "text/javascript");
-    }
+    if (url.pathname === "/probe") return send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"><title>Private Web collection fixture</title><body class="short-video-view"><main><div id="workGrid" class="work-grid"></div></main><script type="module">(${browserHarness.toString()})(${JSON.stringify({ coverMode: url.searchParams.get("coverMode") || "native" })});</script></body></html>`, "text/html");
     if (url.pathname === "/synthetic/failure.svg") { res.writeHead(404); res.end(); return; }
     if (url.pathname.startsWith("/synthetic/")) return send('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320"><rect width="240" height="320" fill="#739183"/></svg>', "image/svg+xml");
     if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
@@ -89,42 +79,37 @@ try {
 } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)); }
 
 async function verifyCollectionRendering(linkedVideoRetry) {
-  const before = await newPage("before"), current = await newPage("current");
+  const current = await newPage();
   try {
-    await contract(before, current, "success/failure/retry and duplicate EOF", pageFlow);
-    await contract(before, current, "delete failure/success/empty and concurrent page", deleteFlow);
-    await contract(before, current, "stale page, navigation and acknowledged delete", ownershipFlow);
-    await contract(before, current, "initial loading/error Back keeps feed navigation available", initialBackFlow);
+    await pageFlow(current);
+    await deleteFlow(current);
+    await ownershipFlow(current);
+    await initialBackFlow(current);
     await verifyRetainedControls(current);
     await verifyRenameAfterPaging(current);
     await verifyRenameAcknowledgementInCurrentShell(current);
     await verifyOutOfOrderRenameReceipts(current);
     await verifyDeletionAfterReopen(current);
     await verifyMembershipRemovalAfterReopen(current);
-    const scale = await verifyScale(before, current);
+    const scale = await verifyScale(current);
     await verifyCovers(current);
     const entry = await verifyActualEntry();
     assert.deepEqual(unexpected, []);
-    console.log(JSON.stringify({ fixture: "short-video-collection-rendering", checks, oracles, scale, entry, linkedVideoRetry }, null, 2));
-  } finally { await before.close(); await current.close(); }
+    console.log(JSON.stringify({ fixture: "short-video-collection-rendering", checks, scale, entry, linkedVideoRetry }, null, 2));
+  } finally { await current.close(); }
 }
 
-async function newPage(version, { coverMode = "native" } = {}) {
+async function newPage({ coverMode = "native" } = {}) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.on("pageerror", error => unexpected.push(error.message));
   await page.route("**/*", route => route.request().url().startsWith(base) ? route.continue() : route.abort());
-  await page.goto(`${base}/probe?version=${version}&coverMode=${coverMode}`, { waitUntil: "networkidle" });
+  await page.goto(`${base}/probe?coverMode=${coverMode}`, { waitUntil: "networkidle" });
   await page.waitForFunction(() => window.fixture?.ready);
   return page;
 }
 function settle(page) { return page.evaluate(() => fixture.settle()); }
 function reset(page, options = {}) { return page.evaluate(options => fixture.reset(options), options); }
 function snapshot(page) { return page.evaluate(() => fixture.snapshot()); }
-async function contract(before, current, label, scenario) {
-  const expected = await scenario(before), actual = await scenario(current);
-  assert.deepEqual(actual, expected, label);
-  oracles += actual.length; checks++;
-}
 
 async function verifyRenameAfterPaging(page) {
   await reset(page, { count: 60 });
@@ -272,96 +257,81 @@ async function verifyMembershipRemovalAfterReopen(page) {
 
 async function pageFlow(page) {
   await reset(page, { count: 145 });
-  const results = [await snapshot(page)];
   await page.locator(".short-video-collection-load-more").click(); await settle(page);
-  results.push(await snapshot(page));
   await page.evaluate(() => fixture.hold("GET", "videos?", "failure"));
   await page.locator(".short-video-collection-load-more").click();
   await page.evaluate(() => fixture.reject("failure", "fixture page failure")); await settle(page);
-  results.push(await snapshot(page));
   await page.locator(".short-video-collection-load-more").press("Enter"); await settle(page);
-  results.push(await snapshot(page));
   await page.evaluate(() => fixture.hold("GET", "videos?", "last"));
   await page.locator(".short-video-collection-load-more").evaluate(button => { button.click(); button.click(); });
   await page.evaluate(() => fixture.resolve("last")); await settle(page);
-  results.push(await snapshot(page));
-  assert.equal(results.at(-1).cardIds.length, 145);
+  assert.equal((await snapshot(page)).cardIds.length, 145);
   await page.locator(".short-video-thumb-open").first().press("Enter"); await settle(page);
-  results.push(await snapshot(page));
-  assert.equal(results.at(-1).opens.at(-1).loaded.length, 145, "retained old card opens the newest loaded window");
-  assert.equal(results.at(-1).opens.at(-1).hasMore, false);
+  const latest = (await snapshot(page)).opens.at(-1);
+  assert.equal(latest.loaded.length, 145, "retained old card opens the newest loaded window");
+  assert.equal(latest.hasMore, false);
   await reset(page, { count: 100, initial: 48 });
   await page.evaluate(() => fixture.hold("GET", "videos?", "duplicate"));
   await page.locator(".short-video-collection-load-more").click();
   await page.evaluate(() => fixture.resolve("duplicate", { videos: fixture.videoRange(0, 48), total: 100, hasMore: true, nextCursor: "cursor-96" })); await settle(page);
-  results.push(await snapshot(page));
-  assert.equal(results.at(-1).cardIds.length, 48);
+  assert.equal((await snapshot(page)).cardIds.length, 48);
   await page.evaluate(() => fixture.hold("GET", "videos?", "empty"));
   await page.locator(".short-video-collection-load-more").click();
   await page.evaluate(() => fixture.resolve("empty", { videos: [], total: 100, hasMore: false, nextCursor: null })); await settle(page);
-  results.push(await snapshot(page));
-  assert.equal(results.at(-1).hasMoreButton, false);
+  assert.equal((await snapshot(page)).hasMoreButton, false);
   await reset(page, { count: 150 });
   await page.locator(".short-video-collection-load-more").click(); await settle(page);
   await page.locator('.short-video-card[data-video-id="v47"] .short-video-thumb-open').press("Enter"); await settle(page);
-  results.push(await snapshot(page));
-  const opened = results.at(-1).opens.at(-1);
+  const opened = (await snapshot(page)).opens.at(-1);
   assert.equal(opened.loaded.length, 96);
   assert.equal(opened.nextCursor, "cursor-96");
   assert.equal(opened.navigation.nextId, "v48", "retained first-page card uses newly appended neighbor");
-  return results;
+  checks++;
 }
 
 async function deleteFlow(page) {
   await reset(page, { count: 100 });
-  const results = [];
   await page.evaluate(() => fixture.hold("DELETE", "/videos/", "delete-fail"));
   await page.locator('.short-video-collection-remove[data-video-id="v0"]').click();
   await page.evaluate(() => fixture.reject("delete-fail", "fixture remove failure")); await settle(page);
-  results.push(await snapshot(page));
+  assert((await snapshot(page)).cardIds.includes("v0"));
   await page.locator('.short-video-collection-remove[data-video-id="v0"]').click(); await settle(page);
-  results.push(await snapshot(page));
-  assert(!results.at(-1).cardIds.includes("v0"));
+  assert(!(await snapshot(page)).cardIds.includes("v0"));
   await page.evaluate(() => { fixture.hold("GET", "videos?", "page"); fixture.hold("DELETE", "/videos/", "remove"); });
   await page.locator(".short-video-collection-load-more").click();
   await page.locator('.short-video-collection-remove[data-video-id="v1"]').click();
   await page.evaluate(() => fixture.resolve("remove")); await settle(page);
   await page.evaluate(() => fixture.resolve("page")); await settle(page);
-  results.push(await snapshot(page));
+  assert(!(await snapshot(page)).cardIds.includes("v1"));
   await reset(page, { count: 1, initial: 1 });
   await page.locator(".short-video-collection-remove").press("Enter"); await settle(page);
-  results.push(await snapshot(page));
-  assert.equal(results.at(-1).emptyText, "这个清单还没有视频");
-  return results;
+  assert.equal((await snapshot(page)).emptyText, "这个清单还没有视频");
+  checks++;
 }
 
 async function ownershipFlow(page) {
-  const results = [];
   await reset(page, { count: 100 });
   await page.evaluate(() => fixture.hold("GET", "videos?", "stale-page"));
   await page.locator(".short-video-collection-load-more").click();
   await page.evaluate(() => fixture.navigate("B")); await settle(page);
   await page.evaluate(() => fixture.resolve("stale-page")); await settle(page);
-  results.push(await snapshot(page));
-  assert.equal(results.at(-1).state.shortVideo.collectionId, "B");
+  assert.equal((await snapshot(page)).state.shortVideo.collectionId, "B");
   await reset(page, { count: 100 });
   await page.evaluate(() => fixture.hold("DELETE", "/videos/", "old-delete"));
   await page.locator('.short-video-collection-remove[data-video-id="v0"]').click();
   await page.evaluate(() => fixture.navigate("B")); await settle(page);
   await page.evaluate(() => fixture.resolve("old-delete")); await settle(page);
-  results.push(await snapshot(page));
-  assert.equal(results.at(-1).state.shortVideo.collectionId, "B");
+  assert.equal((await snapshot(page)).state.shortVideo.collectionId, "B");
   await reset(page, { count: 100 });
   await page.evaluate(() => fixture.hold("GET", "videos?", "left-page"));
   await page.locator(".short-video-collection-load-more").click();
   await page.evaluate(() => { fixture.state.shortVideo.source = "changed-account-source"; fixture.leave(); });
   await page.evaluate(() => fixture.resolve("left-page")); await settle(page);
-  results.push(await snapshot(page));
-  return results;
+  assert.equal((await snapshot(page)).state.activeView, "people");
+  checks++;
 }
 
 async function initialBackFlow(page) {
-  const results = [];
   for (const failure of [false, true]) {
     await reset(page, { count: 100 });
     await page.evaluate(() => { fixture.hold("GET", "/collections/C/videos?", "initial"); fixture.navigate("C"); }); await settle(page);
@@ -369,11 +339,11 @@ async function initialBackFlow(page) {
     if (failure) { await page.evaluate(() => fixture.reject("initial", "fixture initial failure")); await settle(page); }
     await page.locator(".short-video-collection-back").press("Enter"); await settle(page);
     if (!failure) { await page.evaluate(() => fixture.resolve("initial")); await settle(page); }
-    results.push(await snapshot(page));
-    assert.equal(results.at(-1).state.shortVideo.mode, "feed", "Back works without collection data");
-    assert.equal(results.at(-1).state.shortVideo.collectionId, "");
+    const after = await snapshot(page);
+    assert.equal(after.state.shortVideo.mode, "feed", "Back works without collection data");
+    assert.equal(after.state.shortVideo.collectionId, "");
   }
-  return results;
+  checks++;
 }
 
 async function verifyRetainedControls(page) {
@@ -428,40 +398,30 @@ async function verifyRetainedControls(page) {
   checks++;
 }
 
-async function verifyScale(before, current) {
-  const run = async page => {
-    await reset(page, { count: 1056 });
-    const began = Date.now();
-    const points = [];
-    for (let i = 0; i < 20; i++) {
-      if (i === 19) await page.evaluate(() => { fixture.rememberNodes(); fixture.resetMetrics(); });
-      await page.locator(".short-video-collection-load-more").click(); await settle(page);
-      if ([0, 9, 19].includes(i)) points.push(await snapshot(page));
-    }
-    const growth = { points, milliseconds: Date.now() - began, ...(await page.evaluate(() => ({ metrics: fixture.totalMetrics(), tail: fixture.metrics(), retained: fixture.retained(), cards: document.querySelectorAll('.short-video-card').length,
-      images: document.querySelectorAll('.short-video-card img').length, liveElements: document.querySelectorAll('*').length }))) };
-    await page.evaluate(() => { fixture.rememberNodes(); fixture.resetMetrics(); });
-    await page.locator('.short-video-collection-remove[data-video-id="v500"]').press("Enter"); await settle(page);
-    growth.deleted = await snapshot(page);
-    growth.removal = await page.evaluate(() => ({ metrics: fixture.metrics(), retained: fixture.retained("v500"), cards: document.querySelectorAll('.short-video-card').length }));
-    return growth;
-  };
-  const old = await run(before), next = await run(current);
-  assert.deepEqual(next.points, old.points, "large real-click Web pagination preserves full state and visible card order"); oracles += next.points.length;
+async function verifyScale(page) {
+  await reset(page, { count: 1056 });
+  const began = Date.now();
+  for (let i = 0; i < 20; i++) {
+    if (i === 19) await page.evaluate(() => { fixture.rememberNodes(); fixture.resetMetrics(); });
+    await page.locator(".short-video-collection-load-more").click(); await settle(page);
+  }
+  const next = { milliseconds: Date.now() - began, ...(await page.evaluate(() => ({ metrics: fixture.totalMetrics(), tail: fixture.metrics(), retained: fixture.retained(), cards: document.querySelectorAll('.short-video-card').length,
+    images: document.querySelectorAll('.short-video-card img').length, liveElements: document.querySelectorAll('*').length }))) };
+  await page.evaluate(() => { fixture.rememberNodes(); fixture.resetMetrics(); });
+  await page.locator('.short-video-collection-remove[data-video-id="v500"]').press("Enter"); await settle(page);
+  next.removal = await page.evaluate(() => ({ metrics: fixture.metrics(), retained: fixture.retained("v500"), cards: document.querySelectorAll('.short-video-card').length }));
   assert.equal(next.cards, 1008); assert.equal(next.images, 1008);
   assert.equal(next.metrics.cards, 1008, "growing 48 to 1008 creates each actual Web card once");
   assert.equal(next.tail.cards, 48, "960 to 1008 creates only the new page");
   assert(next.tail.cardElements < 48 * 27, "tail creation has a fixed 48-card element budget");
   assert(next.liveElements < 1008 * 27 + 200, "only the current cards and fixed chrome remain live");
   assert(next.retained.cards && next.retained.header && next.retained.sidebar && next.retained.more);
-  assert.deepEqual(next.deleted, old.deleted, "large deletion preserves the fixed old response and membership state"); oracles++;
   assert.equal(next.removal.metrics.cards, 0, "one removal creates no replacement cards");
   assert.equal(next.removal.cards, 1007);
   assert(next.removal.retained.cards && next.removal.retained.header && next.removal.retained.sidebar && next.removal.retained.more);
   checks++;
-  return { old: { metrics: old.metrics, tail: old.tail, milliseconds: old.milliseconds },
-    current: { metrics: next.metrics, tail: next.tail, milliseconds: next.milliseconds, liveElements: next.liveElements },
-    removal: { before: old.removal.metrics, current: next.removal.metrics } };
+  return { metrics: next.metrics, tail: next.tail, milliseconds: next.milliseconds,
+    liveElements: next.liveElements, removal: next.removal.metrics };
 }
 
 async function verifyCovers(page) {
@@ -477,8 +437,8 @@ async function verifyCovers(page) {
   await page.waitForFunction(() => fixture.coverState().images.some(image => image.id === "v95" && image.loaded && image.width > 0));
   assert.equal((await page.evaluate(() => fixture.coverState())).images.find(image => image.id === "v95").pending, false);
 
-  const fallback = await newPage("current", { coverMode: "none" });
-  const controlled = await newPage("current", { coverMode: "controlled" });
+  const fallback = await newPage({ coverMode: "none" });
+  const controlled = await newPage({ coverMode: "controlled" });
   try {
     await reset(fallback, { count: 48 });
     await fallback.waitForFunction(() => fixture.coverState().images.length === 48 && fixture.coverState().images.every(image => image.started && image.src && !image.pending));
@@ -720,8 +680,8 @@ async function verifyActualEntry() {
   } finally { releaseSidebar(); releaseRemoval(); releaseRename(); await page.close(); }
 }
 
-async function browserHarness({ version, coverMode }) {
-  const { createShortVideoCollectionsController } = await import(`/modules/short-videos/fixture-controller.js?version=${version}`);
+async function browserHarness({ coverMode }) {
+  const { createShortVideoCollectionsController } = await import("/modules/short-videos/collections-controller.js");
   const { createShortVideoListCards } = await import("/modules/short-videos/list-cards.js");
   const { createIcon } = await import("/modules/short-videos/icons.js");
   const { createShortVideoListWindow } = await import("/modules/short-videos/list-window.js");

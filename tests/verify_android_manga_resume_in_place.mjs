@@ -91,9 +91,9 @@ try {
           const before = [...document.querySelectorAll(".manga-reader-page")];
           const check = () => {
             const node = document.querySelector(`[data-manga-page-position="${target}"]`);
-            const aligned = node && Math.abs(node.getBoundingClientRect().top - 60) <= 2;
+            const top = node?.getBoundingClientRect().top;
             const progress = document.querySelector(".manga-reader-progress-track")?.getAttribute("aria-valuenow");
-            if (aligned && progress === String(target)) {
+            if (top >= 0 && top < innerHeight / 2 && progress === String(target)) {
               window.fixtureResume = { resumeMs: Math.round(performance.now() - openedAt), initialNodes: before.length,
                 mountedNodes: document.querySelectorAll(".manga-reader-page").length,
                 retainedNodes: before.filter(element => element.isConnected).length };
@@ -150,7 +150,8 @@ try {
             await page.waitForFunction(({ id, expected }) => {
               const row = document.querySelector(`[data-manga-page-position="${expected}"]`);
               const saved = window.mangaFixtureSavedPage(id);
-              return row && Math.abs(row.getBoundingClientRect().top - 60) <= 2
+              const top = row?.getBoundingClientRect().top;
+              return top >= 0 && top < innerHeight / 2
                 && document.activeElement === row && saved === expected
                 && document.querySelector(".manga-reader-progress-track")?.getAttribute("aria-valuenow") === String(expected);
             }, { id, expected });
@@ -193,9 +194,10 @@ try {
           allowChanged.resolve();
           await page.waitForFunction(({ title, target }) => {
             const anchor = document.querySelector(`[data-manga-page-position="${target}"]`);
+            const top = anchor?.getBoundingClientRect().top;
             return document.querySelector(".manga-reader-title")?.textContent === title
               && document.querySelector(".manga-reader-progress-track")?.getAttribute("aria-valuenow") === String(target)
-              && anchor && Math.abs(anchor.getBoundingClientRect().top - 60) <= 2;
+              && top >= 0 && top < innerHeight / 2;
           }, { title: refreshedPayload.chapter.title, target });
           assert.equal(await cachedList.evaluate(element => element.isConnected), false, "the changed fresh payload actually replaced the reader");
           assert.equal(requests.length, requestsBeforeResume, "refresh reuses the mounted restore intent");

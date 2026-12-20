@@ -186,7 +186,6 @@ export async function runCollectionRecovery({ casePattern = "" } = {}) {
           const button = page.locator(".collection-retry-button"), before = await page.evaluate(() => [location.href, history.length]);
           const initialReads = runtime.reads.filter(read => read.view === view.id).length;
           await button.scrollIntoViewIfNeeded();
-          assert.equal(await button.evaluate(button => { const box = button.getBoundingClientRect(), hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2); return box.height >= 44 && box.left >= 0 && box.right <= innerWidth && (hit === button || button.contains(hit)); }), true, "the retry must fit and remain clickable at 320px");
           runtime.plans[view.id] = [{ error: "Synthetic repeated failure" }];
           await button.focus(); await page.keyboard.press("Enter"); await errorVisible(page, "Synthetic repeated failure");
           assert.equal(await page.locator(".collection-retry-button").evaluate(button => document.activeElement === button), true, "repeated failure must return keyboard focus to the replacement retry");

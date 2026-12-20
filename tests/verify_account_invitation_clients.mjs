@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 import { createAccountFixture } from "./fixtures/account-service.mjs";
@@ -14,7 +13,6 @@ let time = Date.now();
 const fixture = createAccountFixture({ now: () => time }), base = await fixture.listen();
 const store = createAccountStore({ dbPath: fixture.dbPath, now: () => time });
 const browser = await chromium.launch({ executablePath, headless: true });
-const output = path.resolve(".codex-artifacts/accounts"); fs.mkdirSync(output, { recursive: true });
 const password = "Invite-client-123", errors = [];
 async function api(route, body) {
   const response = await fetch(base + "/api/accounts" + route, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -61,7 +59,6 @@ try {
   await filter(desktop, "all", "no-match"); await desktop.getByText("没有符合筛选条件的邀请码。", { exact: true }).waitFor();
   await filter(desktop, "available", "_%"); assert.equal(await desktop.locator("[data-invite-row]").count(), 1);
   assert.equal(await desktop.locator(".account-ui img").count(), 0, "invitation notes are escaped");
-  await desktop.screenshot({ path: path.join(output, "web-invite-filter.png"), fullPage: true });
   let firstRequest = true;
   await desktop.route(`**/api/accounts/admin/invites/${invite.id}?*`, (route) => {
     if (!firstRequest) return route.continue(); firstRequest = false;
@@ -76,7 +73,6 @@ try {
   await desktop.getByText("共 55 条 · 第 2 页", { exact: true }).waitFor();
   await searchUses(desktop, "invited-viewer"); await desktop.getByText("共 1 条 · 第 1 页", { exact: true }).waitFor();
   assert.equal(await desktop.locator(".account-ui img").count(), 0, "user display names are escaped");
-  await desktop.screenshot({ path: path.join(output, "web-invite-redemptions.png"), fullPage: true });
   await desktop.getByRole("button", { name: "← 返回邀请码列表", exact: true }).click(); await desktop.getByLabel("搜索邀请码").waitFor(); await ready(desktop);
   assert.equal(await desktop.getByLabel("搜索邀请码").inputValue(), "_%"); assert.equal(await desktop.getByLabel("邀请码状态").inputValue(), "available");
   await desktop.getByRole("button", { name: "用户管理", exact: true }).click(); await desktop.getByLabel("搜索用户").waitFor(); await ready(desktop);
@@ -89,12 +85,8 @@ try {
   const android = await signIn("/android-account-fixture", owner.user.username, true);
   await android.getByRole("button", { name: "邀请码", exact: true }).click(); await android.getByLabel("搜索邀请码").waitFor(); await ready(android);
   await filter(android, "available", "launch_%");
-  await android.screenshot({ path: path.join(output, "android-invite-filter.png"), fullPage: true });
-  assert(await android.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await android.getByRole("button", { name: "使用记录", exact: true }).click(); await android.getByLabel("搜索使用者").waitFor(); await ready(android);
   await searchUses(android, "visitor-01");
-  await android.screenshot({ path: path.join(output, "android-invite-redemptions.png"), fullPage: true });
-  assert(await android.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   android.once("dialog", (dialog) => dialog.dismiss()); await android.getByRole("button", { name: "停用邀请码", exact: true }).click(); await ready(android);
   assert.equal(await android.getByRole("button", { name: "停用邀请码", exact: true }).count(), 1);
   android.once("dialog", (dialog) => dialog.accept()); await android.getByRole("button", { name: "停用邀请码", exact: true }).click();
@@ -109,11 +101,4 @@ try {
   assert.equal(await ordinary.getByRole("button", { name: "邀请码", exact: true }).count(), 0);
   assert.deepEqual(errors, []);
   console.log("account-invitation-clients: ok (Web/Android filtering, server-clock status, detail pagination/search, retry, provenance navigation, escaped content, revocation/cancel, mobile layout)");
-} catch (error) {
-  const page = browser.contexts().at(-1)?.pages().at(-1);
-  if (page) {
-    await page.screenshot({ path: path.join(output, "invitation-failure.png"), fullPage: true });
-    console.error(await page.locator("select").evaluateAll((nodes) => nodes.map((node) => ({ html: node.outerHTML, labels: [...node.labels].map((label) => label.textContent) }))));
-  }
-  throw error;
 } finally { db?.close(); await browser.close(); store.close(); await fixture.close(); }

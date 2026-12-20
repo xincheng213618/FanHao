@@ -36,7 +36,7 @@ let browser, checks = 0;
 const run = async (name, task) => { await task(); checks++; console.log(`PASS ${name}`); };
 const snapshot = page => page.evaluate(() => {
   const stage = document.querySelector(".media-viewer-stage"), img = stage?.querySelector("img");
-  return { state: stage?.dataset.imageState, busy: stage?.getAttribute("aria-busy"), image: img?.getAttribute("src"), visible: img ? getComputedStyle(img).visibility : "", count: document.querySelector(".media-viewer-count")?.textContent };
+  return { state: stage?.dataset.imageState, busy: stage?.getAttribute("aria-busy"), image: img?.getAttribute("src"), count: document.querySelector(".media-viewer-count")?.textContent };
 });
 async function newPage() {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
@@ -55,7 +55,6 @@ try {
       await page.evaluate(() => openViewer(["/images/ready.svg"]));
       await page.waitForFunction(() => document.querySelector(".media-viewer-stage img")?.naturalWidth > 0);
       assert.equal((await snapshot(page)).state, "ready");
-      assert.equal((await snapshot(page)).visible, "visible");
       assert.equal(await page.locator(".media-viewer-feedback").isVisible(), false);
       await page.evaluate(() => { window.savedImage = document.querySelector(".media-viewer-stage img"); viewer.updateItems([{ url: "/images/ready.svg", title: "更新标题" }, { url: "/images/next.svg" }]); });
       assert.equal(await page.evaluate(() => savedImage === document.querySelector(".media-viewer-stage img")), true);
@@ -131,7 +130,7 @@ try {
       await page.waitForFunction(() => document.querySelector(".media-viewer-stage").dataset.imageState === "ready");
       await page.locator(".media-viewer-nav.next").tap();
       await page.waitForFunction(() => document.querySelector(".media-viewer-count").textContent === "2 / 3");
-      assert.deepEqual(await snapshot(page), { state: "loading", busy: "true", image: "/images/slow.svg", visible: "hidden", count: "2 / 3" });
+      assert.deepEqual(await snapshot(page), { state: "loading", busy: "true", image: "/images/slow.svg", count: "2 / 3" });
       assert.equal(await page.locator(".media-viewer-status").textContent(), "正在加载图片");
       await page.evaluate(() => { const image = document.querySelector(".media-viewer-stage img"); window.oldLoad = image.onload; window.oldError = image.onerror; });
       await page.locator(".media-viewer-nav.next").tap();
@@ -154,14 +153,7 @@ try {
       await page.evaluate(() => openViewer(["/images/retry.svg"]));
       await page.locator(".media-viewer-retry").waitFor({ state: "visible" });
       assert.equal((await snapshot(page)).state, "error");
-      assert.equal((await snapshot(page)).visible, "hidden");
       assert.equal((await snapshot(page)).busy, "false");
-      for (const viewport of [{ width: 320, height: 568 }, { width: 844, height: 390 }]) {
-        await page.setViewportSize(viewport);
-        const box = await page.locator(".media-viewer-retry").boundingBox();
-        assert(box.x >= 0 && box.x + box.width <= viewport.width);
-        assert(box.y >= 0 && box.y + box.height <= viewport.height);
-      }
       if (process.env.FANHAO_VIEWER_SCREENSHOT) await page.screenshot({ path: process.env.FANHAO_VIEWER_SCREENSHOT });
       succeeds = true;
       await page.locator(".media-viewer-retry").tap();

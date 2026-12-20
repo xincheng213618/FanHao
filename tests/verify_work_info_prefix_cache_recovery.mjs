@@ -6,9 +6,6 @@ import { createWorkInfoCacheFixture, clampInteger } from "./fixtures/work-info-c
 
 // Native private SQLite and the real prefix service, provider, filters, sorter,
 // presenter and production constructor/page adapters. No server is started.
-const args = process.argv.slice(2);
-assert(args.every(value => value === "--legacy-prefix-work-info-status"));
-const legacy = args.includes("--legacy-prefix-work-info-status");
 const owners = [], warnings = [], warn = console.warn;
 let cases = 0, comparisons = 0;
 console.warn = (...values) => warnings.push(values);
@@ -27,7 +24,7 @@ try {
       const failed = page(actual, { filter });
       equal(failed, page(previous, { filter }), "failed WorkInfo filters preserve the complete old prefix fallback");
       assert.equal(failed.total, 0);
-      if (!legacy) assert.equal(actual.state.counts.facet, 1, "one failed index serves the entire synchronous prefix operation");
+      assert.equal(actual.state.counts.facet, 1, "one failed index serves the entire synchronous prefix operation");
       actual.state.failure = null;
       // A successfully primed provider cannot conceal a poisoned prefix result.
       actual.info.facetRowsById();
@@ -159,7 +156,7 @@ function update(owner) {
   owner.state.stamp = "next";
   owner.state.db.exec("UPDATE works SET title=title||' revised', rating=CASE id WHEN 1 THEN 4.9 ELSE 2.1 END,release_date='2027-01-01',duration_minutes=180-id*60");
 }
-function fixture({ status = !legacy } = {}) {
+function fixture({ status = true } = {}) {
   const owner = createWorkInfoCacheFixture(); owners.push(owner);
   for (const work of owner.works) { work.code = `AA-${work.id.padStart(3, "0")}`; work.directoryName = work.code; }
   owner.state.db.exec("UPDATE works SET code='AA-002',code_search='aa002' WHERE id=2");

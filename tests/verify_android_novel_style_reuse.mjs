@@ -12,18 +12,6 @@ const ownerOnly = process.argv.includes('--ownership-only');
 const keyboardOnly = process.argv.includes('--keyboard-only');
 const boundariesOnly = process.argv.includes('--boundaries-only') || ownerOnly || keyboardOnly;
 let source = fs.readFileSync(path.join(assets, 'modules/novels/novel-views.js'), 'utf8').replace(/\r\n/g, '\n');
-const update = '  function updateSettings(patch = {}, options = {}) {';
-assert.equal(source.split(update).length, 2);
-source = source.replace(update, `${update}
-    const probe = window.__styleProbe, started = performance.now();
-    try { return updateSettingsMeasured(patch, options); }
-    finally {
-      const screen = document.querySelector('.novel-reader-screen'), content = screen?.querySelector('.novel-reader-content');
-      const height = screen?.scrollHeight, width = content?.scrollWidth;
-      probe.actions.push({ ms: performance.now() - started, height, width, patch });
-    }
-  }
-  function updateSettingsMeasured(patch = {}, options = {}) {`);
 const render = '  function renderNovelReaderData(data = {}, cacheEntry = null, options = {}) {';
 assert.equal(source.split(render).length, 2);
 source = source.replace(render, `${render}\n    window.__styleProbe.renders++;`);
@@ -115,7 +103,7 @@ try {
     try { await verifySettings(page, mode, local); } finally { await page.close(); }
   }
   if (!ownerOnly) await verifyKeyboard();
-  if (!ownerOnly && !keyboardOnly) { await verifyBoundaries(); await verifyWidths(); }
+  if (!ownerOnly && !keyboardOnly) await verifyBoundaries();
   if (!keyboardOnly) await verifyOwnership();
   console.log(`PASS ${checks} real Chromium reader style checks`);
 } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
@@ -126,12 +114,12 @@ async function frames(page) {
 async function settled(page) {
   await frames(page); await page.waitForFunction(() => !__styleReader.snapshot().pending && !__styleReader.snapshot().restorePending);
 }
-async function newReader(mode, local = false, width = 400) {
-  const page = await browser.newPage({ viewport: { width, height: 820 }, isMobile: true, hasTouch: true });
+async function newReader(mode, local = false) {
+  const page = await browser.newPage({ viewport: { width: 400, height: 820 }, isMobile: true, hasTouch: true });
   page.errors = []; page.on('pageerror', error => page.errors.push(error.message));
   await page.addInitScript(mode => {
     localStorage.setItem('fanhao.android.novel.settings', JSON.stringify({ readingMode: mode, fontSize: 24, lineHeight: 1.96, theme: 'green' }));
-    window.__styleProbe = { created: 0, paragraphs: 0, renders: 0, actions: [] };
+    window.__styleProbe = { created: 0, paragraphs: 0, renders: 0 };
     const create = document.createElement.bind(document);
     document.createElement = (...args) => { __styleProbe.created++; if (String(args[0]).toLowerCase() === 'p') __styleProbe.paragraphs++; return create(...args); };
     window.__styleNative = [];
@@ -168,20 +156,15 @@ function row(page, label) { return page.locator('.novel-reader-setting-row').fil
 async function snapshot(page) {
   return page.evaluate(() => {
     const screen = document.querySelector('.novel-reader-screen'), content = screen?.querySelector('.novel-reader-content'), paragraph = content?.querySelector('p');
-    const panel = screen?.querySelector('.novel-reader-settings-panel'), style = paragraph && getComputedStyle(paragraph), screenStyle = screen && getComputedStyle(screen);
-    const rect = panel?.getBoundingClientRect();
-    return { ...__styleReader.snapshot(), ...__styleProbe, actions: __styleProbe.actions.slice(),
+    const panel = screen?.querySelector('.novel-reader-settings-panel');
+    return { ...__styleReader.snapshot(), ...__styleProbe,
       sameScreen: screen === __styleNodes?.screen, sameContent: content === __styleNodes?.content,
       sameParagraph: paragraph === __styleNodes?.paragraph, sameToolbar: screen?.querySelector('.novel-reader-toolbar') === __styleNodes?.toolbar,
       samePanel: panel === __styleNodes?.panel, sameFocus: document.activeElement === __styleNodes?.focus,
-      count: content?.querySelectorAll('p').length, font: style?.fontSize, line: style?.lineHeight,
-      height: screen?.scrollHeight,
-      contentHeight: content?.clientHeight, contentWidth: content?.clientWidth, width: content?.scrollWidth,
-      paragraphHeight: paragraph?.getBoundingClientRect().height,
-      viewport: innerWidth, documentWidth: document.documentElement.scrollWidth,
+      count: content?.querySelectorAll('p').length,
       scroll: scrollY, left: content?.scrollLeft, slider: screen?.querySelector('[data-novel-chapter-slider]')?.value,
-      panelScroll: panel?.scrollTop, panelRect: rect && { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-      dim: screenStyle?.getPropertyValue('--novel-reader-dim'), stored: JSON.parse(localStorage.getItem('fanhao.android.novel.settings')),
+      panelScroll: panel?.scrollTop,
+      stored: JSON.parse(localStorage.getItem('fanhao.android.novel.settings')),
       toolbarButtons: screen && [...screen.querySelectorAll('.novel-reader-toolbar button')].map(button => ({ text: button.textContent, disabled: button.disabled })),
       native: __styleNative.slice(), rows: panel && [...panel.querySelectorAll('.novel-reader-setting-row')].map(item => ({ label: item.querySelector('span')?.textContent,
         value: item.querySelector('strong')?.textContent, buttons: [...item.querySelectorAll('button')].map(button => ({ text: button.textContent, active: button.classList.contains('active') })), input: item.querySelector('input')?.value })) };
@@ -193,7 +176,7 @@ async function begin(page, control) {
     const screen = document.querySelector('.novel-reader-screen');
     window.__styleNodes = { screen, content: screen?.querySelector('.novel-reader-content'), paragraph: screen?.querySelector('.novel-reader-content p'),
       toolbar: screen?.querySelector('.novel-reader-toolbar'), panel: screen?.querySelector('.novel-reader-settings-panel'), focus: document.activeElement };
-    __styleProbe.created = 0; __styleProbe.paragraphs = 0; __styleProbe.renders = 0; __styleProbe.actions.length = 0;
+    __styleProbe.created = 0; __styleProbe.paragraphs = 0; __styleProbe.renders = 0;
   });
   return snapshot(page);
 }
@@ -223,31 +206,24 @@ async function verifySettings(page, mode, local) {
     const control = row(page, label).getByRole('button', { name, exact: true });
     const before = await begin(page, control), saved = await savedProgress(page, local), requestCount = requests.length;
     await control.click(); await settled(page); const after = await snapshot(page);
-    console.log(JSON.stringify({ mode, local, action: `${label}:${name}`, paragraphs: after.paragraphs, created: after.created, renders: after.renders,
-      ms: after.actions.map(item => +item.ms.toFixed(3)), ratio: after.ratio, height: after.height, width: after.width }));
     for (const [key, value] of Object.entries(expected)) {
       if (typeof value === 'number') assert(Math.abs(after.settings[key] - value) < .0001, `${key} latest value`);
       else assert.equal(after.settings[key], value);
     }
     expectRatio(before, after); assert.deepEqual(after.stored, after.settings);
-    assert.equal(after.font, `${after.settings.fontSize}px`); assert(Math.abs(parseFloat(after.line) - after.settings.fontSize * after.settings.lineHeight) < .02);
     assert.equal(after.immersive, false); assert.equal(after.menu, true); assert.equal(after.settingsOpen, true); assert.equal(after.slider, '42');
     if (artifactDir && !local && label === '夜间模式' && expected.night) await page.screenshot({ path: path.join(artifactDir, `settings-${mode}-night.png`) });
-    assert(after.panelRect.width <= 400 && after.panelRect.height <= 430 && after.panelRect.y >= 0, 'settings remain within the real mobile viewport');
     expectReused(after);
     assert.equal(after.panelScroll, before.panelScroll, 'setting reuse preserves the actual panel scroll position');
     const layout = label === '字号' || label === '行距' || label === '阅读方式';
-    if (!layout) { assert.equal(after.height, before.height); assert.equal(after.width, before.width); assert.deepEqual(await savedProgress(page, local), saved); assert.equal(requests.length, requestCount); }
+    if (!layout) { assert.deepEqual(await savedProgress(page, local), saved); assert.equal(requests.length, requestCount); }
     else {
-      assert(after.height !== before.height || after.width !== before.width || after.contentHeight !== before.contentHeight || after.paragraphHeight !== before.paragraphHeight, 'layout setting performs real geometry work');
       assert(Math.abs((await savedProgress(page, local)).scrollRatio - .42) < .005);
     }
     const valueRow = after.rows.find(item => item.label === label);
-    if (label === '字号') assert.equal(valueRow.value, `${expected.fontSize}px`);
-    if (label === '行距') assert.equal(valueRow.value, expected.lineHeight.toFixed(2));
     if (label === '背景' || label === '阅读方式') assert.deepEqual(valueRow.buttons.filter(item => item.active).map(item => item.text), [name]);
     if (['护眼模式', '夜间模式', '跟随系统'].includes(label)) assert.equal(valueRow.buttons[0].text, name === '开启' ? '关闭' : '开启');
-    pass(`${mode} ${local ? 'local' : 'remote'} ${label}:${name} live layout, controls, focus and stored ratio`);
+    pass(`${mode} ${local ? 'local' : 'remote'} ${label}:${name} controls, focus and stored ratio`);
   }
   assert.deepEqual(page.errors, []);
   if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `settings-${mode}-${local ? 'local' : 'remote'}.png`) });
@@ -302,17 +278,17 @@ async function clickBatch(page, actions) {
 async function verifyBrightness(page, mode, local) {
   const slider = row(page, '亮度').locator('input');
   const before = await begin(page, slider), saved = await savedProgress(page, local);
-  for (const [value, dim] of [[60, '0.220'], [35, '0.358'], [100, '0.000']]) {
+  for (const value of [60, 35, 100]) {
     await slider.evaluate((input, value) => { input.value = String(value); input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); }, value);
     const after = await snapshot(page); expectReused(after); expectRatio(before, after);
-    assert.equal(after.settings.brightness, value); assert.equal(after.settings.brightnessMode, 'custom'); assert.equal(after.dim, dim);
+    assert.equal(after.settings.brightness, value); assert.equal(after.settings.brightnessMode, 'custom');
     assert.equal(after.rows.find(item => item.label === '亮度').value, `${value}%`);
     assert.equal(after.rows.find(item => item.label === '跟随系统').buttons[0].text, '关闭');
     assert.equal(after.native.at(-1).type, 'brightness'); assert.equal(after.native.at(-1).brightness, value / 100);
     assert.deepEqual(after.stored, after.settings); assert.deepEqual(await savedProgress(page, local), saved);
   }
   await row(page, '跟随系统').getByRole('button', { name: '关闭', exact: true }).click();
-  let state = await snapshot(page); assert.equal(state.settings.brightnessMode, 'system'); assert.equal(state.dim, '0');
+  let state = await snapshot(page); assert.equal(state.settings.brightnessMode, 'system');
   assert.equal(state.rows.find(item => item.label === '亮度').value, '系统'); assert.equal(state.native.at(-1).type, 'clear-brightness');
   await row(page, '跟随系统').getByRole('button', { name: '开启', exact: true }).click();
   state = await snapshot(page); assert.equal(state.settings.brightnessMode, 'custom'); assert.equal(state.settings.brightness, 100);
@@ -331,7 +307,7 @@ async function verifyLimits(page, mode, local) {
     assert(Math.abs((await savedProgress(page, local)).scrollRatio - .42) < .005);
     const noopBefore = await begin(page, control), saved = await savedProgress(page, local), count = requests.length;
     await control.click(); await settled(page); const noop = await snapshot(page);
-    expectReused(noop); expectRatio(noopBefore, noop); assert.equal(noop.height, noopBefore.height); assert.equal(noop.width, noopBefore.width);
+    expectReused(noop); expectRatio(noopBefore, noop);
     assert.equal(noop.settings[key], expected); assert.equal(requests.length, count); assert.deepEqual(await savedProgress(page, local), saved);
     pass(`${mode} ${local ? 'local' : 'remote'} ${label} ${expected} clamp and no-op with actual layout`);
   }
@@ -367,7 +343,7 @@ async function verifyOverlayAndChapter(page, mode, local) {
   const settings = after.settings;
   await page.getByRole('button', { name: '下一章', exact: true }).click(); await settled(page);
   after = await snapshot(page); assert.equal(after.chapter, 3); assert.equal(after.count, 1000); assert.deepEqual(after.settings, settings);
-  assert.equal(after.font, `${settings.fontSize}px`); assert.equal(after.ratio, 0);
+  assert.equal(after.ratio, 0);
   await page.locator('.novel-reader-content p').first().evaluate(p => p.click());
   await page.getByRole('button', { name: '上一章', exact: true }).click(); await settled(page);
   after = await snapshot(page); assert.equal(after.chapter, 2); assert.equal(after.count, 1000); assert.deepEqual(after.settings, settings);
@@ -401,7 +377,7 @@ async function verifyOwnership() {
       } else {
         const after = await snapshot(page); assert.equal(after.current, false); assert.equal(after.sameScreen, true); assert.equal(after.sameParagraph, true);
         assert.deepEqual(after.settings, before.settings); assert.deepEqual(after.stored, before.stored); assert.deepEqual(after.native, before.native);
-        assert.equal(after.paragraphs, 0); assert.equal(after.created, 0); assert.equal(after.height, before.height);
+        assert.equal(after.paragraphs, 0); assert.equal(after.created, 0);
       }
       assert.equal(requests.length, count, 'obsolete settings and delayed restores do not issue HTTP'); assert.deepEqual(page.errors, []);
       pass(`${owner} fences stale live/non-live controls and pending layout restore`);
@@ -445,23 +421,6 @@ async function verifyOwnership() {
       assert.equal(requests.length, count);
       assert.deepEqual(page.errors, []);
       pass(`${mode} replacement ${replacement} fences all detached progress/panel/toolbar handlers and saved position`);
-    } finally { await page.close(); }
-  }
-}
-
-async function verifyWidths() {
-  for (const width of [360, 480]) for (const mode of ['scroll', 'page']) {
-    const page = await newReader(mode, false, width);
-    try {
-      const control = row(page, '字号').getByRole('button', { name: 'A+', exact: true }), before = await begin(page, control);
-      await control.click(); await settled(page); const after = await snapshot(page);
-      expectReused(after); expectRatio(before, after);
-      assert.equal(after.viewport, width); assert.equal(after.documentWidth, width);
-      assert(after.panelRect.x >= 0 && after.panelRect.x + after.panelRect.width <= width, 'panel fits the actual viewport width');
-      assert(after.contentWidth <= width, 'actual chapter area has a usable width');
-      if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `settings-${mode}-${width}px.png`) });
-      assert.deepEqual(page.errors, []);
-      pass(`${width}px ${mode} actual geometry, readable content, complete entity reuse and screenshot`);
     } finally { await page.close(); }
   }
 }

@@ -47,7 +47,7 @@ class Element extends EventTarget {
 }
 const settle = async () => { for (let index = 0; index < 10; index++) await Promise.resolve(); };
 const localSound = { localAvailable: true, previewUrl: "/fixture/sound" };
-function fixture({ ghost = false, live = false, posters = false, count = 3, autoNext = false } = {}) {
+export function fixture({ ghost = false, live = false, posters = false, count = 3, autoNext = false } = {}) {
   let sequence = 0;
   const timers = new Map(), frames = new Map(), elements = [], watches = [], intents = [], advances = [];
   globalThis.window = {
@@ -64,7 +64,7 @@ function fixture({ ghost = false, live = false, posters = false, count = 3, auto
   })), ...(live ? { galleryPresentation: "live-photo" } : {}) };
   const state = { shortVideo: { current: video, muted: false } };
   const render = createShortVideoGalleryPlayer({
-    api: async () => { throw new Error("unexpected network request"); }, applyVideoOrientation() {}, clearPlayerSoundBlocked() {},
+    api: async () => { throw new Error("unexpected network request"); }, applyVideoOrientation() {}, clearPlayerSoundBlocked: stage => stage?.classList.remove("is-sound-blocked"),
     createIcon: () => new Element("span"), currentShortVideoVolume: () => .5, els: { workGrid: root },
     galleryImageEntries: current => current.images,
     handleGalleryAutoNext: current => {
@@ -72,7 +72,7 @@ function fixture({ ghost = false, live = false, posters = false, count = 3, auto
       return typeof autoNext === "function" ? autoNext(current) : autoNext;
     },
     isShortVideoGestureClickBlocked: () => false, isShortVideoKeyboardControl: () => false,
-    markPlayerSoundBlocked() {}, onGalleryUserPlaybackIntent: current => intents.push(current),
+    markPlayerSoundBlocked: stage => stage?.classList.add("is-sound-blocked"), onGalleryUserPlaybackIntent: current => intents.push(current),
     persistShortVideoWatch: (...args) => watches.push(args), revealShortVideoClearScreen: () => false, setIconButton() {},
     SHORT_VIDEO_DOUBLE_TAP_WINDOW_MS: 200, SHORT_VIDEO_GALLERY_ADVANCE_MS: 4000,
     SHORT_VIDEO_GALLERY_GESTURE_HINT_KEY: "fixture", SHORT_VIDEO_GALLERY_GESTURE_HINT_MS: 2000,
@@ -94,6 +94,7 @@ function fixture({ ghost = false, live = false, posters = false, count = 3, auto
   return { root, stage, video, state, gallery, timers, frames, elements, watches, intents, advances, ready, readyAll, flushFrames, dispose };
 }
 
+if (import.meta.main) {
 {
   const f = fixture(); await f.readyAll();
   f.gallery.shortVideoGalleryMove(1); await settle(); f.gallery.shortVideoGalleryMove(1); await settle();
@@ -193,3 +194,4 @@ for (const invalidate of [
 
 delete globalThis.window; delete globalThis.document;
 console.log("short-video-gallery-metadata: node/index/pause/live-time/timer retention, deferred audio and ownership passed");
+}

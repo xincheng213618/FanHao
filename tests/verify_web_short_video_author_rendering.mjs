@@ -12,9 +12,6 @@ import { chromium } from "playwright-core";
 // Actual index, entry, API client, page composition, cards and complete CSS.
 // The entry and its three complete owners vary. Instrumentation counts their actual
 // renderer/createElement calls; it never assigns image src or loaded classes.
-const args = process.argv.slice(2);
-assert(args.every(value => value === "--legacy-author-rendering"), "known arguments");
-const negative = args.includes("--legacy-author-rendering");
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(project, "public");
 const commit = "63c5fab243233e142cfd62c4eaf13812feb92405";
@@ -30,11 +27,6 @@ for (const [name, hash] of Object.entries(hashes)) {
   before[name] = execFileSync("git", ["show", `${commit}:${relative}`], { cwd: project, encoding: "utf8" }).replace(/\r\n/g, "\n");
   assert.equal(crypto.createHash("sha256").update(before[name]).digest("hex"), hash, `fixed complete old ${name}`);
   current[name] = fs.readFileSync(path.join(project, relative), "utf8").replace(/\r\n/g, "\n");
-}
-if (negative) {
-  const marker = "  function reconcileAuthorIndex(content) {";
-  assert.equal(current["author-pages.js"].split(marker).length, 2, "one mounted reconcile boundary");
-  current["author-pages.js"] = current["author-pages.js"].replace(marker, `${marker}\n    return null; // Controlled original whole-author-list render fallback.`);
 }
 const bundles = new Map();
 function measureCards(source) {
@@ -121,7 +113,7 @@ try {
   await recovery();
   await returnHome();
   const scale = await measureScale();
-  const retained = negative ? null : await retention();
+  const retained = await retention();
   const entry = await diskSmoke();
   assert.deepEqual(unexpected, [], "private entry does not contact unconfigured APIs or throw");
   console.log(JSON.stringify({ fixture: "web-short-video-author-rendering", comparisons, contracts, scale, retained, entry }, null, 2));

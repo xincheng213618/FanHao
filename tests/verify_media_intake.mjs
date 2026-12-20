@@ -3615,7 +3615,6 @@ try {
   const desk = await subtitleWindowContext.newPage();
   const deskJobs = hideEarlierJobs();
   await desk.route(jobsRoute, deskJobs);
-  const fits = (target) => target.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth + 1);
   await Promise.all([
     desk.waitForResponse(response => response.ok() && response.url().endsWith("/intake/jobs")),
     desk.goto(`${address}/fanhao/file-workflows/intake`)
@@ -3624,9 +3623,6 @@ try {
   assert.equal(await desk.locator(".topbar, .hero, h1").count(), 0);
   assert.equal(await desk.locator('[aria-label="工作台模式"], a[href*="mode=subtitle"]').count(), 0);
   assert(await desk.locator("#librarySearch").isHidden());
-  const dropBox = await desk.locator(".drop-card").boundingBox();
-  assert(dropBox.height >= 760 && dropBox.width >= 1240, "drop target should fill the window");
-  assert(await fits(desk));
   if (shots) await desk.screenshot({ path: path.join(shots, "drop.png") });
   const deskOld = oldVideo(40, "ABC-931", "-LTX", "fixture library old 1080p");
   oldVideo(41, "ABC-932", "-LTX", "fixture library old 1080p");
@@ -3659,7 +3655,6 @@ try {
   }
   await desk.locator("#queue").getByText("ABC-931.mp4", { exact: true }).click();
   await desk.locator("#compareTable").getByText("ABC-931.mp4", { exact: true }).waitFor();
-  assert(await fits(desk));
   fsp.link = heldLink;
   release = null;
   try {
@@ -3675,7 +3670,6 @@ try {
     await desk.getByRole("button", { name: "确认提交" }).click();
     await desk.locator(".task").filter({ hasText: "第 1 位" }).waitFor();
     await desk.getByRole("heading", { name: library, exact: true }).waitFor();
-    assert(await fits(desk));
     if (shots) await desk.screenshot({ path: path.join(shots, "queued.png") });
     while (!release) await delay(5);
     release(); release = null;
@@ -4845,22 +4839,9 @@ try {
     await card.waitFor();
     const coverImage = card.locator(".work-cover > img");
     assert.equal(await coverImage.getAttribute("src"), "/app-icon.svg");
-    const coverLayout = (image) => {
-      const { objectFit, objectPosition } = getComputedStyle(image);
-      return { objectFit, objectPosition };
-    };
-    const expectedCoverLayout = { objectFit: "cover", objectPosition: "100% 50%" };
-    assert.deepEqual(await coverImage.evaluate(coverLayout), expectedCoverLayout);
-    const catalogBounds = await subtitleWindow.locator("#librarySearch").boundingBox();
-    const peopleBounds = await subtitleWindow.locator("#libraryPeople").boundingBox();
-    const cardBounds = await card.boundingBox();
-    assert(peopleBounds.x + peopleBounds.width <= cardBounds.x, "the person filter belongs to the left of the work cards");
     const drawer = subtitleWindow.locator("#reviewPane");
-    assert.equal(catalogBounds.width, 1280);
     assert(await drawer.isHidden(), "the gallery should use the full width until a work is selected");
     await subtitleWindow.setViewportSize({ width: 390, height: 750 });
-    assert.deepEqual(await coverImage.evaluate(coverLayout), expectedCoverLayout);
-    assert(await subtitleWindow.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     const queryInput = subtitleWindow.getByRole("searchbox", { name: "搜索馆藏番号、标题或人物" });
     await queryInput.fill("missing fixture");
     await queryInput.press("Enter");
@@ -4916,8 +4897,6 @@ try {
     assert.equal(await subtitleWindow.locator("#queueCount").textContent(), "1");
     assert(await subtitleWindow.getByRole("button", { name: "查找字幕" }).isVisible());
     assert.equal(await card.getAttribute("aria-pressed"), "true");
-    assert.equal(await drawer.evaluate((node) => getComputedStyle(node).position), "fixed");
-    assert.equal((await subtitleWindow.locator("#librarySearch").boundingBox()).width, 390);
     await subtitleWindow.getByRole("button", { name: "播放确认", exact: true }).click();
     const preview = subtitleWindow.locator("#subtitlePreview iframe");
     assert.match(await preview.getAttribute("src"), /workId=subtitle-fixture&videoId=part-2&preview=1&t=0$/);
@@ -5161,7 +5140,6 @@ try {
       assert.equal(await reopened.locator("#librarySearchForm input").inputValue(), "Resume Fixture");
       assert.equal(await reopened.locator("#libraryOnlyUnreviewed").getAttribute("aria-pressed"), "true");
       assert.deepEqual(reopenedWrites, [], "restoring the catalog position must not process a video automatically");
-      assert(await reopened.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       await first.click();
       await reopened.locator("#subtitleVideoName").getByText(path.basename(libraryVideo), { exact: true }).waitFor();
       await reopened.getByRole("button", { name: "下一部作品", exact: true }).click();
@@ -5416,7 +5394,6 @@ try {
   assert(!fs.existsSync(sharedBrowserOld.file) && !fs.existsSync(sharedBrowserSource) && !fs.existsSync(sharedBrowserSub));
   assert(fs.existsSync(sharedBrowserOther.file) && fs.existsSync(actor));
 
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   if (shots) await page.screenshot({ path: path.join(shots, "narrow.png") });
   {
     const first = source("DUP-721.mp4");

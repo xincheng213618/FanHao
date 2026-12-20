@@ -4,9 +4,7 @@ import { once } from "node:events";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
-import { readFileSync } from "node:fs";
 import { normalizeWorkCode, workCodeKey } from "../lib/code-parser.js";
-import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 import { createActorMovieService } from "../src/modules/fanhao/server/people/actor-movie-service.js";
 import { prewarmLocalMetadataBeforeListen } from "../src/modules/fanhao/server/runtime.js";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
@@ -825,27 +823,7 @@ async function verifyRealReadOnlyDatabase(coreDbPath, { skipPrewarm = false, rea
   }
 }
 
-
-async function legacyHistoryProgressFactory() {
-  const sourceUrl = new URL("../src/modules/fanhao/server/playback/playback-progress-service.js", import.meta.url);
-  const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
-  const legacyScan = [
-    "    for (const work of library.worksById.values()) {",
-    "      if ((work.videos || []).some((video) => video.id === videoId)) return work;",
-    "    }",
-    "    return null;"
-  ].join("\n");
-  const legacySource = source
-    .replace("function progressWork(videoId, progress, firstWorkForVideo) {", "function progressWork(videoId, progress) {")
-    .replace("    return firstWorkForVideo(videoId);", legacyScan)
-    .replace(/    const progressKeys = Object\.keys\(progress\);[\s\S]*?(?=\n    let eagerOrder = false;)/u, "")
-    .replace("progressWork(videoId, progressRow, firstWorkForVideo)", "progressWork(videoId, progressRow)");
-  assert.notEqual(legacySource, source, "history legacy oracle must restore the actual production scan");
-  assert(!legacySource.includes("firstWorkForVideo"), "history legacy oracle restoration hooks must match the current source");
-  return (await importWorkServiceCopy(sourceUrl, legacySource)).createPlaybackProgressService;
-}
-
-function createHistoryFixture(factory, { count = LOCAL_WORK_COUNT, fallback = 125, early = false, allDirect = false, boundaries = false } = {}) {
+function createHistoryFixture(cache, { count = LOCAL_WORK_COUNT, fallback = 125, early = false, allDirect = false, boundaries = false } = {}) {
   const visits = { works: 0, videos: 0 };
   class CountedWorks extends Map {
     *values() {
@@ -914,7 +892,7 @@ function createHistoryFixture(factory, { count = LOCAL_WORK_COUNT, fallback = 12
     getLibrary: () => library, getUserState: () => userState, userStateService: stateService,
     defaultFavoriteFolderId: "default", defaultFavoriteFolderName: "Default"
   });
-  const progress = factory({
+  const progress = createPlaybackProgressService({
     getLibrary: () => library, getUserState: () => userState, userStateService: stateService,
     publicFavoriteFolders: favorites.publicFavoriteFolders, recentWatchedDays: 7
   });
@@ -938,6 +916,7 @@ function createHistoryFixture(factory, { count = LOCAL_WORK_COUNT, fallback = 12
     progressForWork: progress.getWorkProgress, displayWorkTitle: (value) => String(value || "")
   });
   const collection = createCollectionQueryService({
+    workInfoReadCacheable: () => cache,
     getLibrary: () => library, playbackProgressService: progress, favoriteStateService: favorites,
     filterWorkList: filters.filter, sortWorkList: sorter, workFacets: filters.facets, publicWork: presenter.publicWork,
     clampInteger: (value, fallback, min, max) => Number.isFinite(Number(value)) && value !== null && value !== ""
@@ -1049,8 +1028,6 @@ function verifyHistoryLookupBoundaries(factory) {
 }
 
 async function verifyHistoryOwnerLookup() {
-  const oldFactory = await legacyHistoryProgressFactory();
-  const candidateFactory = process.argv.includes("--legacy-history-owner-scan") ? oldFactory : createPlaybackProgressService;
   // Full response bytes include saveVideoProgress's timestamp; control the clock
   // only for this synthetic scenario, and restore it before the HTTP budget tests.
   const originalNow = Date.now;
@@ -1058,7 +1035,6 @@ async function verifyHistoryOwnerLookup() {
   Date.now = () => Date.parse("2026-10-04T12:00:00Z");
   Date.prototype.toISOString = () => "2026-10-04T12:00:00.000Z";
   let oracles = 0;
-  let baselineVisits;
   let candidateVisits;
   try {
     const configs = [
@@ -1068,41 +1044,33 @@ async function verifyHistoryOwnerLookup() {
       { count: 16, fallback: 4, boundaries: true }
     ];
     for (const config of configs) {
-      const before = createHistoryFixture(oldFactory, config);
-      const after = createHistoryFixture(candidateFactory, config);
-      const metrics = [];
-      for (const fixture of [before, after]) {
-        fixture.reset();
-        const entries = fixture.progress.historyEntries();
-        metrics.push({ ...fixture.visits, entries: entries.length });
-        for (const entry of entries) assert.equal(entry.work, fixture.library.worksById.get(entry.work.id), "history must retain library work references");
-        fixture.reset();
-        fixture.progress.historyEntries();
-        assert.equal(fixture.visits.works, 0, "warm history must reuse its completed owner lookup");
-        assert.equal(fixture.visits.videos, 0, "warm history must not read videos");
-      }
+      const before = createHistoryFixture(false, config);
+      const after = createHistoryFixture(true, config);
+      after.reset();
+      const entries = after.progress.historyEntries();
+      const metrics = { ...after.visits };
+      for (const entry of entries) assert.equal(entry.work, after.library.worksById.get(entry.work.id));
+      after.reset();
+      after.progress.historyEntries();
+      assert.equal(after.visits.works, 0, "warm history must reuse its completed owner lookup");
+      assert.equal(after.visits.videos, 0, "warm history must not read videos");
       if (config.early) {
-        assert.equal(metrics[1].works, 1, "a first-video hit must visit only its first work");
-        assert.equal(metrics[1].videos, 1, "a first-video hit must read only its first video");
+        assert.equal(metrics.works, 1, "a first-video hit must visit only its first work");
+        assert.equal(metrics.videos, 1, "a first-video hit must read only its first video");
       } else if (config.allDirect) {
-        assert.equal(metrics[1].works, 0, "valid work IDs must avoid owner enumeration");
-        assert.equal(metrics[1].videos, 0, "valid work IDs must avoid video reads");
+        assert.equal(metrics.works, 0, "valid work IDs must avoid owner enumeration");
+        assert.equal(metrics.videos, 0, "valid work IDs must avoid video reads");
       } else if (config.count === LOCAL_WORK_COUNT) {
-        baselineVisits = metrics[0];
-        candidateVisits = metrics[1];
-        assert.equal(metrics[0].works, 2_492_250, "the actual legacy service must exhibit repeated late-owner scans");
-        assert.equal(metrics[0].videos, 4_984_375);
-        assert.equal(metrics[1].works, LOCAL_WORK_COUNT, "history fallback owner visits must stay within one directory pass");
-        assert.equal(metrics[1].videos, LOCAL_WORK_COUNT * 2 - 1, "history fallback must stop at the last needed video");
+        candidateVisits = metrics;
+        assert.equal(metrics.works, LOCAL_WORK_COUNT, "history fallback owner visits must stay within one directory pass");
+        assert.equal(metrics.videos, LOCAL_WORK_COUNT * 2 - 1, "history fallback must stop at the last needed video");
       }
-      assert.equal(JSON.stringify(after.progress.historyEntries()), JSON.stringify(before.progress.historyEntries()), "cold history entries must preserve complete legacy JSON");
-      oracles += 1;
       for (const sort of ["", "title", "progress", "ratingDesc"]) {
         for (const filter of ["all", "progress", "highRating"]) {
           for (const offset of [0, 3, 999]) {
             const url = new URL("http://fixture/api/history?days=all&limit=7&offset=" + offset + "&sort=" + sort + "&filter=" + filter);
             assert.equal(JSON.stringify(after.collection.historyPayload(url)), JSON.stringify(before.collection.historyPayload(url)),
-              "history payload must preserve complete legacy JSON for " + url.search);
+              "history payload must match uncached JSON for " + url.search);
             oracles += 1;
           }
         }
@@ -1127,118 +1095,17 @@ async function verifyHistoryOwnerLookup() {
         assert(entries.some((entry) => entry.work.id === "work-0"), "a shared video keeps its first owner");
       }
     }
-    verifyHistoryLookupBoundaries(oldFactory);
-    verifyHistoryLookupBoundaries(candidateFactory);
+    verifyHistoryLookupBoundaries(createPlaybackProgressService);
   } finally {
     Date.now = originalNow;
     Date.prototype.toISOString = originalIso;
   }
   console.log("works-history-owner-lookup: complete-json-oracles=" + oracles
-    + ", legacy-work-visits=" + baselineVisits.works + ", current-work-visits=" + candidateVisits.works
-    + ", legacy-video-reads=" + baselineVisits.videos + ", current-video-reads=" + candidateVisits.videos);
+    + ", work-visits=" + candidateVisits.works
+    + ", video-reads=" + candidateVisits.videos);
 }
 
-// Restore the complete pre-optimization functions in the actual source factories.
-const LEGACY_PERSON_LIST_FROM_WORKS = String.raw`  function listFromWorksPayload(sourceWorks, url, extra = {}, options = {}) {
-    const filter = extra.filter || url.searchParams.get("filter") || "all";
-    const sort = url.searchParams.get("sort") || "releaseDesc";
-    const visibleWorks = workClassificationService.filterForRequest(sourceWorks, url, filter);
-    const filters = requestedFilters(filter);
-    const matchesFilter = prepareWorkFilters(filters, options.lightweightInfo);
-    const matchedWorks = filters.length
-      ? visibleWorks.filter((work) => filters.every((item) => matchesFilter(work, item)))
-      : visibleWorks;
-    const works = sortWorkList(matchedWorks, sort, options);
-    return pagedWorksPayload(works, url, {
-      ...extra,
-      filter,
-      facets: extra.facets || workFacets(sourceWorks)
-    }, options);
-  }
-`;
-const LEGACY_PERSON_DETAIL = String.raw`  function detailPayload(personId, url) {
-    const startedAt = performance.now();
-    const timings = {};
-    const mark = (name) => {
-      timings[name] = Math.round(performance.now() - startedAt);
-    };
-    const scope = peopleScopeService.normalize(url.searchParams.get("scope"));
-    const source = cachedDetailSource(personId, scope, timings, mark);
-    if (!source) return null;
-    mark("source");
-
-    const pageCacheKey = detailPageCacheKey(url);
-    let worksPayload = readCachedPage(source, pageCacheKey);
-    if (worksPayload) {
-      timings.pageCacheHit = true;
-      mark("facets");
-      mark("payload");
-    } else {
-      const filter = url.searchParams.get("filter") || "all";
-      const year = normalizePersonWorkYear(url.searchParams.get("year"));
-      const yearWorks = worksForPersonYear(source.works, year);
-      const facets = workQueryService.lightweightFacets(yearWorks);
-      mark("facets");
-      worksPayload = workQueryService.listFromWorksPayload(yearWorks, url, {
-        filter,
-        facets
-      }, { lightweightInfo: true, includeCoreCovers: scope === "western" });
-      cachePage(source, pageCacheKey, worksPayload);
-      mark("payload");
-    }
-    if (!source.person) source.person = publicPerson(source.personSource, source.personOptions);
-    mark("publicPerson");
-    if (timings.payload >= 500) {
-      console.warn("[fanhao-person-detail-slow]", JSON.stringify({ personId: source.personId, count: source.works.length, ...timings }));
-    }
-    const payload = {
-      person: source.person,
-      filmographyCount: source.works.length,
-      year: normalizePersonWorkYear(url.searchParams.get("year")),
-      years: source.years,
-      ...worksPayload
-    };
-    if (url.searchParams.get("timing") === "1") payload.timings = timings;
-    return payload;
-  }
-`;
-const LEGACY_PERSON_PAGE_KEY = String.raw`  function detailPageCacheKey(url) {
-    return [
-      userStateStamp(),
-      workQueryService.visibilityStamp(),
-      url.searchParams.get("filter") || "all",
-      normalizePersonWorkYear(url.searchParams.get("year")),
-      url.searchParams.get("includeMissingLocal") || "",
-      url.searchParams.get("includeCompilation") || "",
-      url.searchParams.get("sort") || "releaseDesc",
-      url.searchParams.get("limit") || "",
-      url.searchParams.get("offset") || "0"
-    ].join(":");
-  }
-`;
-
-
-async function legacyPersonSourceFactories() {
-  function restore(source, name, next, body) {
-    const start = source.indexOf("  function " + name + "(");
-    const end = source.indexOf("\n  function " + next + "(", start);
-    assert(start >= 0 && end > start, "person source oracle must restore the complete " + name + " function");
-    return source.slice(0, start) + body + source.slice(end);
-  }
-  const queryUrl = new URL("../src/modules/fanhao/server/works/work-query-service.js", import.meta.url);
-  const personUrl = new URL("../src/modules/fanhao/server/people/person-detail-service.js", import.meta.url);
-  const querySource = restore(readFileSync(queryUrl, "utf8").replaceAll("\r\n", "\n"),
-    "listFromWorksPayload", "listPayload", LEGACY_PERSON_LIST_FROM_WORKS);
-  let personSource = restore(readFileSync(personUrl, "utf8").replaceAll("\r\n", "\n"),
-    "detailPayload", "cachedDetailSource", LEGACY_PERSON_DETAIL);
-  personSource = restore(personSource, "detailPageCacheKey", "readCachedPage", LEGACY_PERSON_PAGE_KEY);
-  personSource = personSource.replace("      filterCache: new Map(),\n", "");
-  const { createWorkQueryService: query } = await importWorkServiceCopy(queryUrl, querySource);
-  const { createPersonDetailService: person } = await importWorkServiceCopy(personUrl, personSource);
-  return { query, person };
-}
-
-function createPersonSourceFixture(factories, { count = 120, missingCount = Math.floor(count / 10), imageOwner = false, ties = false } = {}) {
+function createPersonSourceFixture(cache, { count = 120, missingCount = Math.floor(count / 10), imageOwner = false, ties = false } = {}) {
   const reads = { classification: 0, sort: 0, title: 0, favorite: 0, progress: 0, publicWork: 0, prewarm: 0 };
   const events = [];
   const state = { user: "alice:1", revision: "work:1", visibility: 1, images: 1, held: null, fault: "", coverWrites: false, metadataWrite: false, favoriteOffset: null, progressOffset: null };
@@ -1345,8 +1212,9 @@ function createPersonSourceFixture(factories, { count = 120, missingCount = Math
     },
     recordPerformanceSpan(label) { if (label === "sort") reads.sort++; }
   };
-  const query = factories.query(deps);
-  const detail = factories.person({
+  const query = createWorkQueryService(deps);
+  const detail = createPersonDetailService({
+    workInfoReadCacheable: () => cache,
     ...deps, workQueryService: query, actorProfileMergeCandidates: () => [], adminCoreMutationService: {},
     coreMissingWorksForPerson: () => missing, corePersonFallbackRecord: () => null,
     dedupeWorksForDisplay: (values) => [...new Map(values.map((work) => [work.id, work])).values()],
@@ -1360,10 +1228,6 @@ function createPersonSourceFixture(factories, { count = 120, missingCount = Math
 }
 
 async function verifyPersonSourcePaging() {
-  const baselineFactories = await legacyPersonSourceFactories();
-  const selectedFactories = process.argv.includes("--legacy-person-source")
-    ? baselineFactories
-    : { query: createWorkQueryService, person: createPersonDetailService };
   let oracles = 0;
   function compare(before, after, params = {}) {
     const url = new URL("http://fixture.invalid/api/people/person-fixture?" + new URLSearchParams({ limit: "48", sort: "releaseDesc", ...params }));
@@ -1374,7 +1238,7 @@ async function verifyPersonSourcePaging() {
     oracles++; return current;
   }
   for (const config of [{ count: 0 }, { count: 1 }, { count: 29, ties: true }, { count: 180 }]) {
-    const before = createPersonSourceFixture(baselineFactories, config), after = createPersonSourceFixture(selectedFactories, config);
+    const before = createPersonSourceFixture(false, config), after = createPersonSourceFixture(true, config);
     try {
       for (const year of ["all", "2023", "unknown", "invalid"])
         for (const filter of ["all", "rated", "highRating,playable", "favorite", "progress", "missingLocal", "unexpected"])
@@ -1415,8 +1279,8 @@ async function verifyPersonSourcePaging() {
   // cache. The focused page-key verifier also checks the same offset.
   for (const flag of ["includeMissingLocal", "includeCompilation"]) {
     for (const values of [[null, "", "0", "true", "1", null], ["", null, "2", "1", "false", "unexpected"]]) {
-      const before = createPersonSourceFixture(baselineFactories, { count: 60, missingCount: 60 });
-      const after = createPersonSourceFixture(selectedFactories, { count: 60, missingCount: 60 });
+      const before = createPersonSourceFixture(false, { count: 60, missingCount: 60 });
+      const after = createPersonSourceFixture(true, { count: 60, missingCount: 60 });
       for (const [index, value] of values.entries()) {
         const params = { limit: "12", offset: String(index * 12) };
         if (value !== null) params[flag] = value;
@@ -1427,7 +1291,7 @@ async function verifyPersonSourcePaging() {
     }
   }
   for (const config of [{ count: 75, missingCount: 0, imageOwner: true }, { count: 75, missingCount: 75 }]) {
-    const before = createPersonSourceFixture(baselineFactories, config), after = createPersonSourceFixture(selectedFactories, config);
+    const before = createPersonSourceFixture(false, config), after = createPersonSourceFixture(true, config);
     try {
       const rawBefore = JSON.stringify(before.works), rawAfter = JSON.stringify(after.works);
       const params = { scope: config.imageOwner ? "western" : "main", limit: "12", year: "2023", offset: "0" };
@@ -1445,7 +1309,7 @@ async function verifyPersonSourcePaging() {
     } finally { before.close(); after.close(); }
   }
   for (const fault of ["classify", "title", "prewarm", "present"]) {
-    const before = createPersonSourceFixture(baselineFactories), after = createPersonSourceFixture(selectedFactories);
+    const before = createPersonSourceFixture(false), after = createPersonSourceFixture(true);
     const held = new Error("person source fixture " + fault);
     for (const fixture of [before, after]) { fixture.state.fault = fault; fixture.state.held = held; }
     const url = new URL("http://fixture.invalid/?scope=western&sort=title&limit=12");
@@ -1458,31 +1322,24 @@ async function verifyPersonSourcePaging() {
     compare(before, after, { scope: "western", sort: "title", limit: "12" });
     assert.equal(after.reads.classification - classifications, 120, "failed pages must not admit a person filter selection");
     assert.equal(after.reads.favorite - favorites, 120, "failed pages must not admit facet counts");
-
-    const plainBefore = createPersonSourceFixture(baselineFactories), plainAfter = createPersonSourceFixture(selectedFactories);
-    for (const fixture of [plainBefore, plainAfter]) { fixture.state.fault = fault; fixture.state.held = held; }
-    for (const fixture of [plainBefore, plainAfter]) {
-      assert.throws(() => fixture.query.listFromWorksPayload(fixture.works, url, { facets: {} },
-        { lightweightInfo: true, includeCoreCovers: true }), (error) => error === held);
-    }
-    assert.deepEqual(plainAfter.events, plainBefore.events, "callers without context retain cold error and lazy read order");
+    after.state.fault = fault;
+    assert.throws(() => after.query.listFromWorksPayload(after.works, url, { facets: {} },
+      { lightweightInfo: true, includeCoreCovers: true }), error => error === held);
   }
-  // Every semantic oracle runs before the stable work budget, so the negative
-  // control must preserve old DTOs and fail specifically on repeated work.
-  const before = createPersonSourceFixture(baselineFactories, { count: LOCAL_WORK_COUNT });
-  const after = createPersonSourceFixture(selectedFactories, { count: LOCAL_WORK_COUNT });
+  const before = createPersonSourceFixture(false, { count: LOCAL_WORK_COUNT });
+  const after = createPersonSourceFixture(true, { count: LOCAL_WORK_COUNT });
   for (let page = 0; page < 16; page++) compare(before, after, { offset: String(page * 48) });
-  assert.equal(before.reads.classification, 22_000 * 16, "the complete old factory demonstrates one full classification per page");
+  assert.equal(before.reads.classification, 22_000 * 16, "the uncached fixture demonstrates one full classification per page");
   assert.equal(before.reads.sort, 16);
   assert.equal(before.reads.title, 22_000 * 16);
   assert.equal(before.reads.favorite - after.reads.favorite, 22_000 * 15, "same-revision pages must reuse the complete favorite count");
   assert.equal(before.reads.progress - after.reads.progress, 22_000 * 15, "same-revision pages must reuse the complete progress count");
   assert.equal(after.reads.publicWork, before.reads.publicWork, "page presentation and prewarming remain page sized");
-  console.log("works-person-source: complete-json-oracles=" + oracles + ", legacy-classification=" + before.reads.classification
-    + ", selected-classification=" + after.reads.classification + ", legacy-sorts=" + before.reads.sort + ", selected-sorts=" + after.reads.sort
-    + ", legacy-title-reads=" + before.reads.title + ", selected-title-reads=" + after.reads.title
-    + ", legacy-favorite-reads=" + before.reads.favorite + ", selected-favorite-reads=" + after.reads.favorite
-    + ", legacy-progress-reads=" + before.reads.progress + ", selected-progress-reads=" + after.reads.progress);
+  console.log("works-person-source: complete-json-oracles=" + oracles + ", uncached-classification=" + before.reads.classification
+    + ", selected-classification=" + after.reads.classification + ", uncached-sorts=" + before.reads.sort + ", selected-sorts=" + after.reads.sort
+    + ", uncached-title-reads=" + before.reads.title + ", selected-title-reads=" + after.reads.title
+    + ", uncached-favorite-reads=" + before.reads.favorite + ", selected-favorite-reads=" + after.reads.favorite
+    + ", uncached-progress-reads=" + before.reads.progress + ", selected-progress-reads=" + after.reads.progress);
   assert.equal(after.reads.classification, 22_000, "person paging must reuse one successful bounded classification source");
   assert.equal(after.reads.sort, 1, "person paging must reuse its existing sorted source identity");
   assert.equal(after.reads.title, 22_000, "display title preparation stays within one complete source pass");

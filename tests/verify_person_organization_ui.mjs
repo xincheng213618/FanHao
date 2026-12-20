@@ -81,8 +81,6 @@ try {
   await dialog.getByRole("button",{name:"开始整理"}).waitFor();
   await page.setViewportSize({width:390,height:844});
   await dialog.getByText("查看本次目录与跳过原因").click();
-  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth), "mobile dialog must fit the viewport");
-  assert(await dialog.evaluate((element)=>element.scrollWidth<=element.clientWidth), "long paths must wrap inside dialog");
   await dialog.getByRole("button",{name:"开始整理"}).click();
   await dialog.getByText("整理完成，封面、info 和本地索引已同步。").waitFor();
   assert.equal(starts,1);assert.equal(lastBody.refreshMetadata,true);

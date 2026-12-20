@@ -30,7 +30,6 @@ assert.notEqual(currentBlock, oldBlock);
 const oldSource = source.replace(currentBlock, oldBlock).replace(/from "(\.\/[^"]+)"/gu,
   (_, relative) => "from " + JSON.stringify(new URL(relative, sourceUrl).href));
 const { createMusicStore: oldFactory } = await import("data:text/javascript;base64," + Buffer.from(oldSource).toString("base64"));
-const testedFactory = process.argv.includes("--legacy-state-count") ? oldFactory : createMusicStore;
 const originalPrepare = DatabaseSync.prototype.prepare;
 const originalNow = Date.now;
 const owners = [];
@@ -71,7 +70,7 @@ DatabaseSync.prototype.prepare = function (sql, ...args) {
 };
 
 try {
-  const current = open(testedFactory), previous = open(oldFactory);
+  const current = open(createMusicStore), previous = open(oldFactory);
   const pair = [current, previous];
   for (const owner of pair) seed(owner.db, 100000);
   refresh(pair);

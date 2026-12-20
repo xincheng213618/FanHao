@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,7 +18,6 @@ import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter
 import { selectStudios, studioWorkCount } from "../android-client/www/modules/fanhao/features/studios/index-model.js";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const legacyRevision = "1f6ddf213f0fbab4d417fdf61636b957d1909338";
 const dependencyTables = ["works", "makers", "work_makers", "maker_external_refs", "series", "series_external_refs", "work_series", "local_works"];
 const currentServer = fs.readFileSync(path.join(repo, "server.js"), "utf8");
 
@@ -76,7 +74,7 @@ async function withDatabase(run, { legacyRefs = false, legacyAll = false } = {})
   }
 }
 
-function harness(reader, { legacyStamp = false, catalogDb = reader } = {}) {
+function harness(reader, { catalogDb = reader } = {}) {
   const versions = new Map();
   const stampedTables = new Set();
   let stampRows = null;
@@ -96,10 +94,9 @@ function harness(reader, { legacyStamp = false, catalogDb = reader } = {}) {
     metadataForWork: (work) => ({ releaseDate: reader.prepare("SELECT release_date FROM works WHERE id=?").get(Number(work.id)).release_date, rating: null, ratingCount: 0, popularity: 0, duration: 0, code: work.code }),
     progressForWork: () => null
   });
-  const legacyServer = legacyStamp ? execFileSync("git", ["show", `${legacyRevision}:server.js`], { cwd: repo, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }) : null;
   const functions = [
     sourceFunction(currentServer, "workInfoStamp"),
-    sourceFunction(legacyServer || currentServer, "studioCatalogStamp"),
+    sourceFunction(currentServer, "studioCatalogStamp"),
     ...["sortWorkList", "workFacets", "pagedWorksPayload"].map((name) => sourceFunction(currentServer, name))
   ].join("\n");
   const bindings = {
@@ -197,7 +194,7 @@ function verifyLargeCatalogStamps() {
 }
 
 const cases = [
-  { name: "ranked-local-count-summary", async run({ reader, writer }, options) {
+  { name: "ranked-local-count-summary", async run({ reader, writer }) {
     writer.exec(`
       INSERT INTO makers
       WITH RECURSIVE ids(id) AS (VALUES(1000) UNION ALL SELECT id+1 FROM ids WHERE id<2200)
@@ -225,8 +222,8 @@ const cases = [
     const withoutClock = ({ sync, ...payload }) => ({ ...payload, sync: { ...sync, syncedAt: "" } });
     const url = "/api/studios?limit=500&sort=localCount";
     async function compare(path, expected) {
-      const standard = harness(reader, { ...options, catalogDb: oldDb });
-      const native = harness(reader, options);
+      const standard = harness(reader, { catalogDb: oldDb });
+      const native = harness(reader);
       rankedSql.length = 0;
       const actual = await native.request(path);
       assert.deepEqual(withoutClock(actual), withoutClock(await standard.request(path)));
@@ -260,7 +257,7 @@ const cases = [
     const empty = await compare(url, "scan");
     assert.equal(empty.makers.every(({ localWorkCount }) => localWorkCount === 0), true);
   } },
-  { name: "local-count-index", async run({ reader, writer }, options) {
+  { name: "local-count-index", async run({ reader, writer }) {
     writer.exec(`
       INSERT INTO makers
       WITH RECURSIVE ids(id) AS (VALUES(1000) UNION ALL SELECT id+1 FROM ids WHERE id<1500)
@@ -275,7 +272,7 @@ const cases = [
       VALUES (1,30,'maker','2026'),(1,30,'label','2026'),(2,30,'maker','2026'),(3,30,'maker','2026');
       INSERT INTO local_works(work_id,updated_at) VALUES (1,'2026');
     `);
-    const h = harness(reader, options);
+    const h = harness(reader);
     const oldUrl = "/api/studios?limit=500";
     const localUrl = "/api/studios?limit=500&sort=localCount";
     const old = await h.request(oldUrl);
@@ -346,8 +343,8 @@ const cases = [
     assert.deepEqual(snapshot.studio.works.map((row) => row.id), ["1", "2"]);
     assert.deepEqual(snapshot.prefix.works.map((row) => row.id), ["1", "2"]);
   } },
-  { name: "connection-handoff", legacyAll: true, async run({ reader, writer, databasePath }, options) {
-    const h = harness(reader, options);
+  { name: "connection-handoff", legacyAll: true, async run({ reader, writer, databasePath }) {
+    const h = harness(reader);
     await h.snapshot();
     const before = h.stamp();
     const readerVersion = reader.prepare("PRAGMA main.data_version").get().data_version;
@@ -466,9 +463,9 @@ const cases = [
       for (const worker of workers) worker.emit("exit", 0);
     }
   } },
-  { name: "same-connection-invalidation", schemaVariants: true, async run({ reader }, options) {
+  { name: "same-connection-invalidation", schemaVariants: true, async run({ reader }) {
     assert.deepEqual(contracts.cacheDependencyTables("studio_catalog"), dependencyTables);
-    const h = harness(reader, options);
+    const h = harness(reader);
     await h.snapshot();
     const before = h.stamp();
     reader.exec("UPDATE maker_external_refs SET url='https://fixture.invalid/local-write' WHERE id=1");
@@ -492,7 +489,7 @@ const cases = [
   } }
 ];
 
-export async function runStudioCacheDependencyFixture({ legacyStamp = false, caseName = "" } = {}) {
+export async function runStudioCacheDependencyFixture({ caseName = "" } = {}) {
   const selected = cases.filter((test) => !caseName || test.name === caseName);
   assert(selected.length, `unknown case: ${caseName}`);
   assert.deepEqual(contracts.STUDIO_CATALOG_CACHE_TABLES, dependencyTables);
@@ -508,8 +505,8 @@ export async function runStudioCacheDependencyFixture({ legacyStamp = false, cas
       : [{}];
     for (const variant of variants) {
       await withDatabase(async (db) => {
-        if (test.run) return test.run(db, { legacyStamp });
-        const h = harness(db.reader, { legacyStamp });
+        if (test.run) return test.run(db);
+        const h = harness(db.reader);
         const warm = await h.snapshot();
         const materializations = h.materializations();
         const repeated = await h.snapshot();
@@ -525,10 +522,10 @@ export async function runStudioCacheDependencyFixture({ legacyStamp = false, cas
     }
     console.log(`studio-cache-dependencies: PASS ${test.name}`);
   }
-  console.log(`studio-cache-dependencies: ${selected.length} cases PASS${legacyStamp ? ` (legacy stamp ${legacyRevision})` : ""}`);
+  console.log(`studio-cache-dependencies: ${selected.length} cases PASS`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const caseName = process.argv.find((value) => value.startsWith("--case="))?.slice(7) || "";
-  await runStudioCacheDependencyFixture({ legacyStamp: process.argv.includes("--legacy-stamp"), caseName });
+  await runStudioCacheDependencyFixture({ caseName });
 }

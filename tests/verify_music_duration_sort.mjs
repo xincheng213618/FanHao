@@ -17,8 +17,6 @@ import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 // This feature deliberately specifies formerly unspecified duration ties.
 // Historical DTO compatibility, that new policy, and index work are separate
 // oracles. Native SQLite/store reads only; roots and source paths are synthetic.
-assert(process.argv.slice(2).every(value => value === "--legacy-duration-sort"), "known arguments");
-const negative = process.argv.includes("--legacy-duration-sort");
 const project = fileURLToPath(new URL("../", import.meta.url));
 const base = new URL("../src/modules/music/server/", import.meta.url);
 const hashes = {
@@ -38,12 +36,10 @@ const ddl = 'CREATE INDEX IF NOT EXISTS main.idx_music_tracks_duration_sort ON m
 const indexLine = `    db.exec("${ddl}");`, disabledLine = "    // Only the new duration index is disabled in this fixture.";
 assert.equal(schemaSource.split(indexLine).length, 2, "one new index creation boundary");
 const noIndexSchema = schemaSource.replace(indexLine, disabledLine);
-assert.equal(noIndexSchema.replace(disabledLine, indexLine), schemaSource, "negative control retains the new policy and every other migration");
 const oldRule = 'if (sort === "duration") return "t.duration_ms DESC, t.title COLLATE NOCASE ASC";';
 const newRule = 'if (sort === "duration") return "t.duration_ms DESC, t.title COLLATE NOCASE ASC, t.id COLLATE BINARY ASC";';
 assert.equal(historical["helpers.js"].split(oldRule).length, 2);
 const policyHelperSource = historical["helpers.js"].replace(oldRule, newRule);
-assert.equal(policyHelperSource.replace(newRule, oldRule), historical["helpers.js"], "old policy oracle changes precisely one duration rule");
 assert.equal(trackOrderSql("duration"), "t.duration_ms DESC, t.title COLLATE NOCASE ASC, t.id COLLATE BINARY ASC");
 assert.equal(findSmartMix("longform").order, trackOrderSql("duration"), "longform reuses the same duration policy");
 
@@ -61,7 +57,6 @@ async function oldFactory(policy) {
 }
 const beforeFactory = await oldFactory(false), policyFactory = await oldFactory(true);
 const noIndexFactory = (await import(moduleUrl(storeSource, "store.js", { "./schema.js": moduleUrl(noIndexSchema, "schema.js") }))).createMusicStore;
-const testedFactory = negative ? noIndexFactory : createMusicStore;
 const temporary = createVerifiedTempDir("fanhao-music-duration-");
 const owners = [], savedPrepare = DatabaseSync.prototype.prepare, savedExec = DatabaseSync.prototype.exec, savedNow = Date.now;
 let opening = false, captured, work = null, adjacentWork = null, fault = null, indexBuildAttempts = 0, clock = 1800000000000, comparisons = 0, policyCases = 0, errors = 0;
@@ -161,7 +156,7 @@ function measure(owner, query, instrument = true) {
 }
 
 function verifyHistoricalAndPolicy() {
-  const before = open(beforeFactory), policy = open(policyFactory), current = open(testedFactory), noIndex = open(noIndexFactory), pair = [before, policy, current, noIndex];
+  const before = open(beforeFactory), policy = open(policyFactory), current = open(createMusicStore), noIndex = open(noIndexFactory), pair = [before, policy, current, noIndex];
   for (const owner of pair) seed(owner, dataRows(), true); refresh(pair);
   const filters = ["", "artist=a1", "album=al2", "language=中文", "genre=rock", "q=Needle", "favorite=1", "minRating=4", "lyrics=1", "quality=lossless"];
   for (const filter of filters) for (const page of ["limit=5", "limit=3&offset=2", "limit=5&offset=999"]) same(current, before, `sort=duration&${filter}&${page}`, "non-tie fixed complete historical DTO");
@@ -206,7 +201,7 @@ function verifyHistoricalAndPolicy() {
 }
 
 function verifyNativeAndLegacy() {
-  const current = open(testedFactory), baseline = open(noIndexFactory), pair = [current, baseline];
+  const current = open(createMusicStore), baseline = open(noIndexFactory), pair = [current, baseline];
   const rows = [
     { id: "null", duration: null }, { id: "zero", duration: 0 }, { id: "negative", duration: -2 }, { id: "float", duration: 1.5 },
     { id: "max-safe", duration: Number.MAX_SAFE_INTEGER }, { id: "real-large", duration: 1e20 },
@@ -236,7 +231,7 @@ function verifyNativeAndLegacy() {
 }
 
 async function verifyLegacyTitlePolicy() {
-  const current = open(testedFactory), baseline = open(noIndexFactory), oldPolicy = open(policyFactory), pair = [current, baseline, oldPolicy];
+  const current = open(createMusicStore), baseline = open(noIndexFactory), oldPolicy = open(policyFactory), pair = [current, baseline, oldPolicy];
   const { ensureSchema: withoutIndex } = await import(moduleUrl(noIndexSchema, "schema.js"));
   for (const owner of pair) {
     seed(owner, ["a", "A", "B", "b", "z"].map(id => ({ id, title: "Shared", duration: 600000, displayArtist: "Same artist", artist: "a0", album: "al0", size: 7 })));
@@ -319,7 +314,7 @@ function verifyInitialization() {
 }
 
 function verifyScale() {
-  const baseline = open(noIndexFactory), current = open(testedFactory);
+  const baseline = open(noIndexFactory), current = open(createMusicStore);
   for (const owner of [baseline, current]) {
     seed(owner, []);
     owner.db.exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000)

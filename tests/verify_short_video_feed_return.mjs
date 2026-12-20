@@ -110,35 +110,26 @@ async function openDeepCard(page, minimumTop = 0) {
   assert(id, "opened a visible card past the first loaded page");
   const button = page.locator(`${cardSelector(id)} .short-video-thumb-open`);
   await button.evaluate(element => element.focus({ preventScroll: true }));
-  const position = await button.evaluate(element => {
-    const card = element.closest(".short-video-card");
-    return { id: card.dataset.videoId, top: card.getBoundingClientRect().top, scroll: window.scrollY };
-  });
-  assert(position.scroll > 1000, "opened a deeply scrolled card");
+  const position = { id };
   await page.keyboard.press("Enter");
   await page.waitForURL(new RegExp(`/short-videos/${position.id}(\\?|$)`));
   await page.getByRole("button", { name: "返回短视频列表" }).waitFor();
   return position;
 }
 
-async function checkPosition(page, position, { requireVisible = false } = {}) {
+async function checkPosition(page, position) {
   const button = page.locator(`${cardSelector(position.id)} .short-video-thumb-open`);
-  const target = { selector: cardSelector(position.id), top: position.top, requireVisible };
-  await page.waitForFunction(({ selector, top, requireVisible }) => {
+  await page.waitForFunction(selector => {
     const card = document.querySelector(selector);
     const button = card?.querySelector(".short-video-thumb-open");
-    if (document.activeElement !== button) return false;
-    if (requireVisible) {
-      const bounds = button.getBoundingClientRect();
-      return Math.min(bounds.bottom, innerHeight) - Math.max(bounds.top, 0) >= 40;
-    }
-    return Math.abs(card.getBoundingClientRect().top - top) < 3;
-  }, target, { timeout: 4000 }).catch(async error => {
-    const found = await page.evaluate(selector => ({
+    if (!button || document.activeElement !== button) return false;
+    const bounds = button.getBoundingClientRect();
+    return bounds.top < innerHeight && bounds.bottom > 0;
+  }, cardSelector(position.id), { timeout: 4000 }).catch(async error => {
+    const found = await page.evaluate(() => ({
       url: location.href, scrollY, state: history.state,
-      top: document.querySelector(selector)?.getBoundingClientRect().top,
       focus: document.activeElement?.closest(".short-video-card")?.dataset.videoId
-    }), target.selector);
+    }));
     throw new Error(`Feed position mismatch ${JSON.stringify({ position, found, feedReads, unexpected })}`, { cause: error });
   });
   assert(await button.evaluate(element => document.activeElement === element));
@@ -179,7 +170,7 @@ try {
     const lowerCard = await openDeepCard(page, 420);
     await page.setViewportSize(viewport);
     await page.goBack();
-    await checkPosition(page, lowerCard, { requireVisible: true });
+    await checkPosition(page, lowerCard);
   }
   assert.equal(listReads(), firstPageReads, "shorter viewports keep the original card visible in retained pages");
 

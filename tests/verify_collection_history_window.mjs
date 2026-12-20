@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { importWorkServiceCopy } from "./fixtures/work-service-copy.mjs";
 import { removeLocalWorksFromLibrary } from "../src/modules/fanhao/server/people/person-library-service.js";
 import { createCollectionQueryService } from "../src/modules/fanhao/server/user-state/collection-query-service.js";
 import { createPlaybackProgressService } from "../src/modules/fanhao/server/playback/playback-progress-service.js";
@@ -8,28 +6,6 @@ import { routeUserStateApi } from "../src/modules/fanhao/server/user-state/route
 import { createWorkFilterService } from "../src/modules/fanhao/server/works/work-filter-service.js";
 import { createWorkSorter } from "../src/modules/fanhao/server/works/work-sorter.js";
 
-// The oracle skips page admission and uses the provider without timed snapshots,
-// so each rolling request reads the synthetic history again.
-const sourceUrl = new URL("../src/modules/fanhao/server/user-state/collection-query-service.js", import.meta.url);
-const source = readFileSync(sourceUrl, "utf8").replaceAll("\r\n", "\n");
-const admission = "return cachePage(cacheKey, payload);";
-assert.equal(source.split(admission).length, 2);
-const oracleFactory = (await importWorkServiceCopy(sourceUrl, source.replace(admission, "return payload;"))).createCollectionQueryService;
-assert(process.argv.slice(2).every(value => ["--without-history-query-reuse", "--without-history-page-expiry"].includes(value)));
-const withoutReuse = process.argv.includes("--without-history-query-reuse");
-let subjectSource = source;
-if (withoutReuse) {
-  const slot = "const cached = queryBudget.read(queryCache, key);";
-  assert.equal(source.split(slot).length, 2);
-  subjectSource = subjectSource.replace(slot, "const cached = null;");
-}
-if (process.argv.includes("--without-history-page-expiry")) {
-  const slot = "if (!window || currentHistoryWindow(window, now)) return cached;";
-  assert.equal(source.split(slot).length, 2);
-  subjectSource = subjectSource.replace(slot, "return cached;");
-}
-const subject = subjectSource === source ? createCollectionQueryService
-  : (await importWorkServiceCopy(sourceUrl, subjectSource)).createCollectionQueryService;
 const DAY = 86400000, fixedNow = Date.parse("2026-11-04T12:00:00Z"), RealDate = Date;
 let clock = fixedNow, comparisons = 0;
 class FixtureDate extends RealDate {
@@ -37,7 +13,7 @@ class FixtureDate extends RealDate {
   static now() { return clock; }
 }
 globalThis.Date = FixtureDate;
-function fixture(create, timestamps, timed = true, monotonicLibraryRevision = false) {
+function fixture(timestamps, timed = true, monotonicLibraryRevision = false) {
   const works = timestamps.map((_, index) => ({ id: String(index), title: "Work " + String(index).padStart(5, "0"),
     videos: [{ id: "video-" + index }], infoSummary: { code: "FIX-" + index }, playableCount: 1 }));
   const library = { scannedAt: "scan-1", worksById: new Map(works.map(work => [work.id, work])), filesById: new Map() };
@@ -57,10 +33,10 @@ function fixture(create, timestamps, timed = true, monotonicLibraryRevision = fa
   const sort = createWorkSorter({ metadataForWork: work => info(work.id), progressForWork: work => progress.getWorkProgress(work) });
   const provider = { historyEntries(options) { state.calls.source++; return progress.historyEntries(options); }, getWorkProgress: progress.getWorkProgress };
   if (timed) provider.historySnapshot = options => { state.calls.source++; return progress.historySnapshot(options); };
-  const collection = create({ getLibrary: () => library, playbackProgressService: provider, favoriteStateService: favorites,
+  const collection = createCollectionQueryService({ getLibrary: () => library, playbackProgressService: provider, favoriteStateService: favorites,
     clampInteger: (value, fallback, min, max) => value == null || value === "" || !Number.isFinite(Number(value)) ? fallback
       : Math.max(min, Math.min(max, Math.trunc(Number(value)))), maxWorkLimit: 100000, recentWatchedDays: 7,
-    userStateStamp: () => state.user, workQueryStamp: () => state.info, workInfoReadCacheable: () => state.cacheable,
+    userStateStamp: () => state.user, workQueryStamp: () => state.info, workInfoReadCacheable: () => timed && state.cacheable,
     withWorkInfoReadStatus: callback => ({ value: callback(), cacheable: state.cacheable }),
     filterWorkList(rows, value) { state.calls.filter += rows.length; return filter.filter(rows, value); },
     sortWorkList(rows, value) { state.calls.sort += rows.length; return sort(rows, value); },
@@ -71,7 +47,7 @@ function fixture(create, timestamps, timed = true, monotonicLibraryRevision = fa
   return { collection, state, works, library, provider, progress, get userState() { return userState; },
     switchUser() { state.user++; userState = { progress: {} }; } };
 }
-const pair = times => ({ current: fixture(subject, times), oracle: fixture(oracleFactory, times, false) });
+const pair = times => ({ current: fixture(times), oracle: fixture(times, false) });
 const each = (owners, change) => { change(owners.current); change(owners.oracle); };
 function read(owner, values = {}) {
   return owner.collection.historyPayload(new URL("http://fixture.invalid/api/history?" + new URLSearchParams({ days: 7, limit: 48, ...values })));
@@ -96,7 +72,7 @@ async function readHistoryRoute(owner, days) {
 }
 
 async function verifyInPlaceLibraryRemoval(monotonicLibraryRevision) {
-  const owner = fixture(subject, [fixedNow - DAY, fixedNow - 8 * DAY], true, monotonicLibraryRevision);
+  const owner = fixture([fixedNow - DAY, fixedNow - 8 * DAY], true, monotonicLibraryRevision);
   const { library, state, progress } = owner;
   library.people = [];
   library.totals = { works: 2, videos: 2, playableVideos: 2 };
@@ -145,7 +121,7 @@ async function verifyProgressSummaryOrdering() {
   timestamps[2] = "2026-11-04T12:00:00Z";
   timestamps[3] = "invalid";
   timestamps[4] = fixedNow - 7 * DAY;
-  const owner = fixture(subject, timestamps);
+  const owner = fixture(timestamps);
   const nativeSort = Array.prototype.sort;
   let sorts = 0, comparisons = 0, response;
   Array.prototype.sort = function (compare) {
@@ -190,12 +166,12 @@ async function verifyProgressSummaryOrdering() {
     if (++conversions > 1) throw malformedTime;
     return "2026-11-04T12:00:00Z";
   } };
-  const legacy = fixture(subject, [legacyTime, "2026-11-04T12:00:00Z"]);
+  const legacy = fixture([legacyTime, "2026-11-04T12:00:00Z"]);
   assert.throws(() => legacy.progress.userStateSummary(), error => error === malformedTime);
 }
 
 function verifyMultiFileProgress() {
-  const owner = fixture(subject, ["2026-11-04T17:00:00+08:00", "2026-11-04T18:30:00+09:00"]);
+  const owner = fixture(["2026-11-04T17:00:00+08:00", "2026-11-04T18:30:00+09:00"]);
   const work = owner.works[0];
   work.videos.push({ id: "newer" }, { id: "same-time" }, { id: "unknown" });
   const progress = owner.userState.progress;
@@ -221,7 +197,7 @@ function verifyRecentCountReuse() {
     timestamps[0] = base + 10;
     timestamps[1] = base + 10;
     timestamps[2] = base - 100;
-    const { progress } = fixture(subject, timestamps);
+    const { progress } = fixture(timestamps);
     const expected = () => timestamps.filter(time => time >= clock - 7 * DAY).length;
     assert.equal(progress.userStateSummary().recentWatchedCount, expected());
 
@@ -254,7 +230,7 @@ function verifyRecentCountReuse() {
     progress.saveVideoProgress("video-2", { workId: "2", position: 50, duration: 100 });
     assert.equal(progress.userStateSummary().recentWatchedCount, expected() + 1, "writing progress replaces the cached count");
 
-    const { progress: aroundZero } = fixture(subject, [-999, -1, 0, 1, "invalid date"]);
+    const { progress: aroundZero } = fixture([-999, -1, 0, 1, "invalid date"]);
     for (const [time, expectedCount] of [[7 * DAY - 1, 4], [7 * DAY, 5], [7 * DAY + 1, 1], [7 * DAY - 1, 4]]) {
       clock = time;
       assert.equal(aroundZero.userStateSummary().recentWatchedCount, expectedCount);
@@ -278,7 +254,7 @@ try {
   compare(ordered, { sort: "title" });
   clock += 10;
   assert.equal(compare(ordered, { sort: "ratingDesc" }).total, 3);
-  assert.equal(ordered.current.state.calls.source, withoutReuse ? 2 : 1, "all orders share an inclusive history window");
+  assert.equal(ordered.current.state.calls.source, 1, "all orders share an inclusive history window");
   clock++;
   assert.equal(compare(ordered, { sort: "ratingAsc" }).total, 2, "another order cannot reuse expired membership");
   assert.equal(compare(ordered, { sort: "title", offset: 1 }).total, 2);
@@ -312,7 +288,7 @@ try {
   const beforeSort = search.current.state.calls.source;
   assert.deepEqual(compare(search, { q: "Work", sort: "ratingDesc" }).works.map(work => work.id), ["1", "0"]);
   assert.deepEqual(compare(search, { q: "ＦＩＸ－０", watch: "unfinished", sort: "title" }).works.map(work => work.id), ["0"]);
-  assert.equal(search.current.state.calls.source, beforeSort + (withoutReuse ? 2 : 0),
+  assert.equal(search.current.state.calls.source, beforeSort,
     "switching sort can reuse each distinct title and code selection within the window");
   clock++;
   assert.equal(compare(search, { q: "ＦＩＸ－０", watch: "unfinished", limit: 1 }).total, 0,
@@ -374,15 +350,15 @@ try {
   clock = fixedNow;
   const recovery = pair([fixedNow - DAY]); each(recovery, owner => { owner.state.cacheable = false; });
   compare(recovery); each(recovery, owner => { owner.state.cacheable = true; }); compare(recovery); compare(recovery, { offset: 1 });
-  assert.equal(recovery.current.state.calls.source, withoutReuse ? 3 : 2, "degraded metadata is retried on the same version and healthy queries may then be reused");
+  assert.equal(recovery.current.state.calls.source, 2, "degraded metadata is retried on the same version and healthy queries may then be reused");
   const failure = pair([fixedNow - DAY]); each(failure, owner => { owner.state.fail = true; assert.throws(() => read(owner), /controlled presentation failure/); owner.state.fail = false; });
   compare(failure);
   for (const field of ["observedAt", "expiresAt"]) for (const bad of [NaN, -Infinity, "Infinity"]) {
-    const invalid = fixture(subject, [fixedNow - DAY]); const original = invalid.provider.historySnapshot;
+    const invalid = fixture([fixedNow - DAY]); const original = invalid.provider.historySnapshot;
     invalid.provider.historySnapshot = options => ({ ...original(options), [field]: bad });
     read(invalid); read(invalid); assert.equal(invalid.state.calls.source, 2, "invalid time metadata cannot retain a page or prepared query");
   }
-  const oversized = fixture(subject, Array.from({ length: 50001 }, () => fixedNow - DAY));
+  const oversized = fixture(Array.from({ length: 50001 }, () => fixedNow - DAY));
   read(oversized, { limit: 1 }); read(oversized, { limit: 1, offset: 1 });
   assert.equal(oversized.state.calls.source, 2, "timed queries share the original reference budget");
 

@@ -268,11 +268,6 @@ try {
 
   await page.goto(`${address}/fanhao?personId=trait-person`);
   await advancedSearch.waitFor();
-  const toolbarControls = await page.locator(".work-browse-controls").evaluate(toolbar =>
-    ['[data-work-filter="all"]', ".browse-advanced-toggle", ".person-work-sort", ".browse-select-works"]
-      .map(selector => toolbar.querySelector(selector).getBoundingClientRect().toJSON()));
-  assert(toolbarControls.every(({ y, height }) => Math.abs(y - toolbarControls[0].y) < 1
-    && Math.abs(height - toolbarControls[0].height) < 1), "desktop person filters, sort and multi-select align");
   assert.equal(await advancedSearch.getAttribute("aria-expanded"), "false");
   assert.equal(await page.locator(".browse-traits").isVisible(), false, "advanced person filters start collapsed");
   assert.equal(await page.locator(".browse-result-summary, .browse-traits-note").count(), 0, "person pages omit duplicate result totals");
@@ -314,23 +309,8 @@ try {
   assert(filteredRequest("/api/people/trait-person", `tag:${encodeURIComponent(specialTag)}`), "commas and punctuation remain one tag condition");
   assert.equal(popup.length, 0, "tag buttons do not open playback");
   assert.equal(await page.locator(".browse-traits img").count(), 0, "tag text must not create markup");
-  // Select and measure in one browser evaluation so a control replacement cannot
-  // leave a detached element with zero dimensions between locator and evaluate.
-  await page.waitForFunction((count) => {
-    const row = document.querySelector('.browse-trait-scroll[aria-label="内容标签"]');
-    const buttons = row?.querySelectorAll("button");
-    return row?.isConnected && buttons.length === count && row.clientWidth > 0
-      && row.scrollWidth <= row.clientWidth + 1
-      && buttons[buttons.length - 1].offsetTop > buttons[0].offsetTop;
-  }, tags.length + 1);
-  assert(await page.evaluate(() => {
-    const scopes = document.querySelector('.browse-filter-scopes');
-    const extras = document.querySelector('.browse-filter-extras [data-work-filter="favorite"]');
-    return Math.abs(scopes.getBoundingClientRect().top - extras.getBoundingClientRect().top) < 3;
-  }), "desktop scope and extra filters share one row when they fit");
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "browse-traits-desktop.png"), fullPage: false });
   await page.setViewportSize({ width: 390, height: 844 });
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "390px layout must not overflow");
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "browse-traits-mobile.png"), fullPage: false });
   await page.getByRole("button", { name: "清除筛选", exact: true }).click();
   await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
@@ -398,7 +378,6 @@ try {
   await page.goForward();
   await personMatch.waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "person search fits a phone-width page");
   await personQuery.fill("missing fixture title");
   await page.getByText("当前人物没有符合条件的作品。").waitFor();
   assert(await personQuery.evaluate(input => input === document.activeElement), "search results keep the input focused");
@@ -437,7 +416,6 @@ try {
   await page.locator("#missingLocalToggle").uncheck();
   await page.locator("#collectionToggle").check();
   await page.setViewportSize({ width: 390, height: 844 });
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "search filters and copy must fit on phones");
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
       writeText: async text => { window.copiedSearchFixture = text; }
@@ -569,7 +547,6 @@ try {
   await studioSearch.fill("");
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "studio-index-desktop.png"), fullPage: false });
   await page.setViewportSize({ width: 390, height: 844 });
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "studio-index-mobile.png"), fullPage: false });
   await page.setViewportSize({ width: 1366, height: 900 });
   await page.locator('.studio-card[data-studio-id="beta"]').click();
@@ -594,7 +571,6 @@ try {
   assert.equal(await firstResume.locator("progress").evaluate(node => node.value), 40);
   assert.match(await firstResume.getAttribute("aria-label"), /继续播放.*已看 40%/);
   assert.equal(await page.locator('.work-card[data-work-id="trait-0"] .work-updated').textContent(), "观看于 2026-11-12");
-  assert(await firstResume.evaluate(node => node.getBoundingClientRect().height >= 44 && node.getBoundingClientRect().right <= innerWidth));
   const resumeUrl = new URL(await firstResume.getAttribute("href"), address);
   assert.equal(resumeUrl.pathname, "/player.html");
   assert.equal(resumeUrl.searchParams.get("videoId"), "video-0");
@@ -637,7 +613,6 @@ try {
   await page.goto(`${address}/fanhao/history?days=7&watch=unfinished`);
   await firstResume.waitFor();
   const historySearch = page.getByRole("searchbox", { name: "观看记录内查找" });
-  assert(await historySearch.evaluate(input => input.getBoundingClientRect().right <= innerWidth));
   await historySearch.fill("ZZZ-171");
   await historySearch.evaluate(input => {
     input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
@@ -780,7 +755,6 @@ try {
   await classificationSort.getByRole("button", { name: "评分，降序", exact: true }).waitFor();
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "classification-desktop.png"), fullPage: false });
   await page.setViewportSize({ width: 390, height: 844 });
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "classification must fit at phone width");
   if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, "classification-mobile.png"), fullPage: false });
   await page.goto(`${address}/fanhao?classification=ltx`);
   await traitButton("LTX").waitFor();

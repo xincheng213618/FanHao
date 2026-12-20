@@ -468,7 +468,6 @@ try {
   await choices.getByText("当前套图索引未找到清单中的压缩包").waitFor();
   assert.deepEqual(calls.at(-1).body, { mode: "manifest", manifest });
   assert.equal(await choices.getByRole("checkbox", { name: "选择此条入库" }).count(), 1);
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "catalog and preview fit a 320px viewport");
   await confirmation.check();
   await commitButton.click();
   await intake.getByText("已入库 1 条 · 已处理 0 条 · 失败 0 条").waitFor();

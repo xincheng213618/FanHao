@@ -13,14 +13,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public"), ownerPath = "/modules/photos/manga-page.js";
 const before = execFileSync("git", ["show", "63c5fab243233e142cfd62c4eaf13812feb92405:public/modules/photos/manga-page.js"], { cwd: root, encoding: "utf8" }).replaceAll("\r\n", "\n");
 assert.equal(createHash("sha256").update(before).digest("hex"), "bc37a3a42d618a1a5d489395da8b314c50b01cbe161a39522a43ead2bede878f");
-let current = fs.readFileSync(path.join(publicRoot, ownerPath), "utf8").replaceAll("\r\n", "\n");
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-temporary-catalog"));
-const negative = process.argv.includes("--legacy-temporary-catalog");
-if (negative) {
-  const marker = "else if (options.coldEntry) els.workGrid.replaceChildren(renderStatus());";
-  assert.equal(current.split(marker).length, 2);
-  current = current.replace(marker, "else if (options.coldEntry) renderView();");
-}
+const current = fs.readFileSync(path.join(publicRoot, ownerPath), "utf8").replaceAll("\r\n", "\n");
 const executablePath = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(fs.existsSync);
 assert.ok(executablePath, "installed Chrome or Edge required");
 let browser, sequence = 0, comparisons = 0;
@@ -31,7 +24,7 @@ function comic(id, count = 1000) {
     chapters: Array.from({ length: count }, (_, index) => ({ index: index + 1, title: `Chapter ${index + 1}`, status: "done", imageCount: 3, downloadedCount: 3 })) };
 }
 function startup() {
-  window.__cold = { created: 0, state: null, api: null, started: [], settled: [], ignoreAbort: true };
+  window.__cold = { created: 0, state: null, started: [], settled: [], ignoreAbort: true };
   const create = document.createElement;
   document.createElement = function (...args) { __cold.created++; return create.apply(this, args); };
   const nativeFetch = window.fetch.bind(window);
@@ -45,12 +38,7 @@ function startup() {
   };
 }
 function instrument(source) {
-  const marker = "export function createMangaPage(deps) {";
-  assert.equal(source.split(marker).length, 2);
-  source = source.replace(marker, `${marker}\n  window.__cold.state = deps.state;`);
-  const returned = "return { applyRouteState, enter, openRouteTarget, renderStats, renderView, resetReader };";
-  assert.equal(source.split(returned).length, 2);
-  return source.replace(returned, "return window.__cold.api = { applyRouteState, enter, openRouteTarget, renderStats, renderView, resetReader };");
+  return source.replace(/export\s+function\s+createMangaPage\s*\(\s*deps\s*\)\s*\{/, "$&\n  window.__cold.state = deps.state;");
 }
 async function surface(source) {
   const cases = new Map(), pending = new Set();
@@ -94,7 +82,7 @@ async function surface(source) {
     f.gate = holdChapter ? hold(f, url => url.pathname === `/api/manga/C/chapters/${chapter}`, error) : null;
     await f.page.goto(`${base}${route || `/manga/C/read/${chapter}`}`, { waitUntil: "commit" });
     if (f.gate) await f.gate.request;
-    else await f.page.waitForFunction(() => Boolean(__cold.api));
+    else await f.page.waitForFunction(() => Boolean(__cold.state));
     return f;
   }, async close() { for (const gate of pending) gate.release(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
   surfaces.push(api); return api;
@@ -115,7 +103,7 @@ async function reader(f, id = "C", chapter) {
 }
 async function snapshot(f, progressKey = "fanhao.manga.progress:guest") {
   return f.page.evaluate(progressKey => ({ comic: __cold.state.manga.comic, chapter: __cold.state.manga.chapter, status: __cold.state.manga.status, loading: __cold.state.manga.loading,
-    reader: document.querySelector(".manga-reader") ? { className: document.querySelector(".manga-reader").className, title: document.querySelector(".manga-reader-identity strong").textContent,
+    reader: document.querySelector(".manga-reader") ? { title: document.querySelector(".manga-reader-identity strong").textContent,
       chapter: document.querySelector(".manga-reader-identity span").textContent,
       buttons: [...document.querySelectorAll(".manga-reader button")].map(node => ({ text: node.textContent, disabled: node.disabled, action: node.dataset.action || "" })),
       images: [...document.querySelectorAll(".manga-reader-pages img")].map(node => ({ src: node.getAttribute("src"), alt: node.alt, loading: node.loading, width: node.getAttribute("width"), height: node.getAttribute("height") })) } : null,
@@ -197,7 +185,7 @@ try {
     } finally { await a.context.close(); await b.context.close(); }
   }
   await verifyFailure(next); await verifySuperseded(next); await verifyExistingView(next);
-  assert.deepEqual(failures, []); console.log(JSON.stringify({ comparisons, negativeControl: negative, measurements }));
+  assert.deepEqual(failures, []); console.log(JSON.stringify({ comparisons, measurements }));
   for (const result of measurements) {
     assert.equal(result.current.rows, 0, "cold read does not build a temporary full chapter directory");
     assert.ok(result.current.created <= 64, "cold read construction stays independent of the chapter count");

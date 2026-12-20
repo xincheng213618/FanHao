@@ -13,13 +13,11 @@ import { createWorkInfoCacheFixture, createWorkInfoDatabase, createActorMovieFor
 
 // Native private SQLite plus actual provider, presentation, composition and
 // consumer modules. The negative control drops only the optional read state.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-poison"));
-const legacy = process.argv.includes("--legacy-poison");
 const fixtures = [], warnings = [], warn = console.warn;
 let comparisons = 0, fallbackComparisons = 0;
 console.warn = (...args) => warnings.push(args);
 function fixture(options = {}) {
-  const value = createWorkInfoCacheFixture({ connectStatus: !legacy, ...options });
+  const value = createWorkInfoCacheFixture({ connectStatus: true, ...options });
   fixtures.push(value); return value;
 }
 function equal(actual, expected, message, fallback = false) {
@@ -215,7 +213,7 @@ try {
     const actual = fixture(), expected = fixture(); fault(actual, "facet", phase);
     const request = workInfoUrl(filter);
     assert.equal(actual.query.listPayload(request).total, 0, "failed facet lookup retains the previous empty selection");
-    if (!legacy) assert.equal(actual.state.counts.facet, 1, "one operation reuses its failed facet map");
+    assert.equal(actual.state.counts.facet, 1, "one operation reuses its failed facet map");
     actual.state.failure = null;
     equal(actual.query.listPayload(request), expected.query.listPayload(request),
       "work-info cache recovery: same-stamp filter/source/page must retry the failed read");

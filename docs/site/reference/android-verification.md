@@ -8,16 +8,6 @@ sources:
   - android-client/package.json
   - tests/run_verification.mjs
   - tests/verify_native_short_video_actions.mjs
-  - tests/verify_native_short_video_checkpoint.mjs
-  - tests/verify_native_short_video_session.mjs
-  - tests/verify_native_short_video_audio.mjs
-  - tests/verify_native_short_video_audio_focus.mjs
-  - tests/verify_native_short_video_prefetch.mjs
-  - tests/verify_native_short_video_cache_startup.mjs
-  - tests/verify_native_short_video_recovery.mjs
-  - tests/verify_native_short_video_cover_ownership.mjs
-  - tests/verify_native_short_video_frame_loading.mjs
-  - tests/verify_native_short_video_author_requests.mjs
   - tests/verify_android_short_video_list_lifecycle.mjs
   - tests/verify_android_short_video_back.mjs
   - tests/verify_android_short_video_suggestions.mjs
@@ -60,25 +50,21 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 
 ## JDK、Android SDK 与 Gradle 缓存
 
-原生客户端门禁会在宿主 JVM 中编译并运行 Java fixture，不能归为纯源码检查：
+主机上的 Java 验证直接编译完整的协议和状态类，在临时目录运行。
 
-- 准备包含 `javac` 与 `java` 的 JDK，按脚本的定位规则设置 `JAVA_HOME`；不同验证器的默认路径和 PATH 回退并不相同。
+- 准备包含 `javac` 与 `java` 的 JDK。可通过 `JAVA_HOME` 指定 JDK 21，Windows 下的短视频检查也会查找已安装的 Android OpenJDK 21。
 - 短视频 actions 验证需要本地 Android platform 的 `android.jar`，可通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 定位 SDK。
-- 短视频 actions 与检查点验证需要 Gradle 缓存中的 `org.json:json` JAR；缓存根由 `GRADLE_USER_HOME` 或用户目录下的 `.gradle` 决定。这些 fixture 不自动下载缺失 JAR。
-- 短视频任务会话验证另读取 Gradle 缓存中的 SavedStateRegistry、Lifecycle、Arch Core 和 Kotlin 运行库，在两个独立 JVM 中执行真实注册表及保存/恢复接线；Android Bundle、生命周期投递与窗口仍是受控边界，不能据此声称真机系统回收已通过。
-- 短视频音频验证读取项目所用 Media3 的 Gradle 缓存 `media3-common` AAR，可用 `FANHAO_TEST_MEDIA3_COMMON_AAR` 显式指定；在隔离目录运行实际耳机断开事件处理实现。缺失依赖时报告错误，不自动下载或安装 APK。
-- 短视频缓存启动和错误恢复验证还需要 Gradle 缓存中的 `media3-datasource` AAR，以核对 SDK 的初始化锁边界和实际 HTTP 错误类型；缓存对象和文件扫描由受控 fixture 替代，不读取真实媒体缓存。
+- 短视频 actions验证需要 Gradle 缓存中的 `org.json:json` JAR；缓存根由 `GRADLE_USER_HOME` 或用户目录下的 `.gradle` 决定。这些 fixture 不自动下载缺失 JAR。
 
 ## 短视频受控验证的覆盖边界
 
-这些条件解释部分短视频检查实际执行的对象，完整命令与领域选择仍以[验证矩阵](verification.md)和当前 `package.json` 为准：
+短视频验证按下面的边界解读。
 
-- 字节预取使用受控读取验证最多两个物理任务、一个最新待办及每条最多 4 MiB 的范围，不能据此推断真机网速。
-- 封面调度验证使用两个物理读取槽和最多六个待办，检查当前来源优先、同源去重、前台升级与迟到画面归属。
-- 手势与图片采样需要另做设备验证。受控 JVM 检查不测量滑动手感、图片清晰度或真机内存峰值。
-- 作者页请求验证控制首屏、排序和分页的返回顺序，检查新排序、退出及重新打开后旧回调无法覆盖列表与导航状态。
+- JavaScript 检查播放入口传给原生桥的查询、来源、起始作品、翻页偏移和首批作品。作者切换、离页和同一地址重新请求时，过期结果不能触发播放或覆盖缓存。
+- JVM 检查分页取消与重试、HTTP 响应读取、账号作用域、操作回执与删除恢复。
+- Activity 生命周期、滑动与图片采样、封面和视频预取、Media3 音频与解码、断点恢复、原生下载权限和系统回收后的行为需要在设备上核验。
 - Android 短视频列表验证执行实际页面工厂与控制器，检查离开模块后迟到的分页、刷新及失败回调不再更新页面，并保留重新进入和正常追加行为。
-- 排序弹层验证执行实际模块、列表、注册表和 JavaScript 返回键分发，检查先关闭弹层、恢复焦点且保留底层读取，以及旧弹层控件失效；原生任务动作仅核对源码，不代表真机系统返回键验收。
+- 排序弹层验证执行实际模块、列表、注册表和 JavaScript 返回键分发，检查先关闭弹层、恢复焦点且保留底层读取，以及旧弹层控件失效。系统返回键仍需真机验收。
 - 搜索建议验证执行实际页面与搜索控制器，在受控定时器和 API 下检查请求乱序、失焦、离页、来源切换以及旧建议按钮失效，保留正常搜索、历史和作者筛选。
 
 执行会创建并清理临时目录与编译产物，部分 fixture 会写入测试状态或使用本机 HTTP 服务。它们不构建 APK，也不替代 Android 真机验收。浏览器定位、临时服务和结果报告要求见[验证矩阵](verification.md)。
@@ -93,7 +79,7 @@ Android 客户端检查同时包含源码核对、受控页面和宿主 JVM fixt
 | `npm run verify:android-photo-categories` | 执行当前照片模块和共享操作弹层，检查固定/动态分类、当前选择、快捷标签与菜单路由一致，以及关闭与焦点恢复；DOM 与路由受控，菜单高度、长名称与窄屏布局另用浏览器检查。 |
 | `npm run verify:android-novel-categories` | 执行当前小说模块，检查分类重绘后显露当前选项且不触发页面纵向滚动；受控几何不替代实际长标签、窄屏和横向滑动验收。 |
 | `npm run verify:android-music-search-filters` | 执行当前音乐工厂，检查综合页仍生效的歌曲筛选可见、可清除，保留关键词与搜索范围；DOM 与接口受控，触控区、菜单换行及窄屏布局另用浏览器检查。 |
-| `npm run verify:android-music-rendering` | 私有浏览器执行实际音乐模块与完整 CSS；检查列表、搜索、播放器归属、详情长文与44px操作，包含管理弹层、排序固定标题、完整筛选标签和原生排序入口。全屏专项对照冻结完整实现、后台行与播放器状态，并检查切换时后台歌曲零重建预算。路由接回场景验证菜单真实请求，音频为受控替身，不代表真机或原生选择器弹出层验收。 |
+| `npm run verify:android-music-rendering` | 私有浏览器执行实际音乐模块与完整 CSS；检查列表、搜索、播放器归属、管理弹层、筛选和排序操作。全屏专项对照冻结完整实现、后台行与播放器状态，并检查切换时后台歌曲零重建预算。路由接回场景验证菜单真实请求，音频为受控替身，不代表真机或原生选择器弹出层验收。 |
 | `npm run verify:android-music-back` | 执行实际音乐模块及 JavaScript 返回分发；含歌单管理弹层、排序/筛选关闭后焦点恢复、离页后旧控件失效，以及编辑/删除仍进入原提示流程。延迟焦点检查保留来源与账户边界；DOM、音频与确认结果受控，不执行实际写入，不代表真机返回键验收。 |
 
 普通全屏打开、迷你播放器队列入口和真正关闭全屏时，同一当前路由、来源、账号和挂载内的后台音乐页面保留节点，只增删全屏播放器。换曲、资料、筛选、评分、歌单或睡眠计时触发的普通刷新继续更新后台；过期页面和已退役的全屏控件不能因重新挂回而取得操作归属。

@@ -7,12 +7,11 @@ import { chromium } from "playwright-core";
 const chrome = [process.env.CHROME_PATH, "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "C:/Program Files/Microsoft/Edge/Application/msedge.exe"].filter(Boolean).find(file => fs.existsSync(file));
 assert(chrome, "Chrome or Edge is required for the Android search fixture");
-const baseline = process.argv.includes("--baseline"), delayMs = 155;
+const delayMs = 155;
 const service = spawn(process.execPath, ["tests/serve_android_gallery_navigation_fixture.mjs"], { cwd: new URL("../", import.meta.url), stdio: ["ignore", "pipe", "inherit"] });
 const exit = new Promise(resolve => service.once("exit", resolve));
 const endpoints = ["tracks", "artists", "albums", "lyrics/search"];
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const median = values => values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)];
 const isLookup = (request, endpoint, query) => {
   const url = new URL(request.url());
   return url.pathname === `/api/music/${endpoint}` && url.searchParams.get("q") === query;
@@ -32,78 +31,49 @@ try {
   const run = await created.json();
   browser = await chromium.launch({ executablePath: chrome, headless: true });
   for (const route of ["entry", "submit"]) {
-    const samples = [];
-    for (let index = 0; index < 3; index++) {
-      const query = route === "entry" ? "合成" : "合成歌手";
-      const lyric = `合成歌词命中：${query}`;
-      const page = await browser.newPage(mobile);
-      const faults = [], timing = new Map();
-      page.on("pageerror", error => faults.push(error.message));
-      try {
-        await page.route("**/*", async intercepted => {
-          const request = intercepted.request(), url = new URL(request.url());
-          if (url.origin !== origin || !["GET", "HEAD"].includes(request.method())) {
-            faults.push(`${request.method()} ${url.origin}${url.pathname}`);
-            return intercepted.abort();
-          }
-          const endpoint = url.pathname.replace(/^\/api\/music\//, "");
-          if (!endpoints.includes(endpoint) || url.searchParams.get("q") !== query) return intercepted.continue();
-          assert(!timing.has(endpoint), `one ${endpoint} read for ${query}`);
-          const record = { start: performance.now(), end: 0 };
-          timing.set(endpoint, record);
-          const [response] = await Promise.all([intercepted.fetch(), delay(delayMs)]);
-          record.end = performance.now();
-          if (endpoint !== "lyrics/search") return intercepted.fulfill({ response });
-          const payload = await response.json();
-          payload.total = 1;
-          payload.matches = [{ track: { id: "fixture-lyric-match", title: "合成命中歌曲", artist: "合成歌手" }, text: lyric, timeMs: 1250 }];
-          return intercepted.fulfill({ response, json: payload });
-        });
-        if (baseline) await page.route(url => url.pathname.endsWith("/modules/music/music-views.js"), async intercepted => {
-          const response = await intercepted.fetch();
-          const body = await response.text();
-          const marker = "  function startComprehensiveSearch(requestUrl, routeSignal) {";
-          assert.equal(body.split(marker).length, 2, "baseline disables only the early secondary requests");
-          await intercepted.fulfill({ response, body: body.replace(marker, `${marker}\n    return null;`) });
-        });
-        await page.addInitScript(({ query, lyric, submit }) => {
-          const result = window.searchTimings = {};
-          const inspect = () => {
-            const input = document.querySelector(".music-mobile-search-input");
-            if (input?.value !== query || (submit && !result.start)) return;
-            if (!result.songs && document.querySelector(".music-mobile-search-content-region .music-mobile-track[data-track-id]")) result.songs = performance.now();
-            if (!result.classified && document.querySelector(".music-mobile-search-artist-rail, .music-mobile-search-album-rail")) result.classified = performance.now();
-            if (!result.lyrics && [...document.querySelectorAll(".music-mobile-lyric-search-context")].some(node => node.textContent.includes(lyric))) result.lyrics = performance.now();
-          };
-          new MutationObserver(inspect).observe(document, { childList: true, subtree: true });
-          document.addEventListener("keydown", event => {
-            if (event.key === "Enter" && event.target.matches(".music-mobile-search-input") && event.target.value === query) result.start = performance.now();
-          }, true);
-        }, { query, lyric, submit: route === "submit" });
-        await page.goto(`${origin}${run.url}`);
-        if (route === "submit") {
-          await page.locator(".music-mobile-search-artist-rail").waitFor();
-          const input = page.locator(".music-mobile-search-input");
-          await input.fill(query);
-          await input.press("Enter");
+    const query = route === "entry" ? "合成" : "合成歌手";
+    const lyric = `合成歌词命中：${query}`;
+    const page = await browser.newPage(mobile);
+    const faults = [], timing = new Map();
+    page.on("pageerror", error => faults.push(error.message));
+    try {
+      await page.route("**/*", async intercepted => {
+        const request = intercepted.request(), url = new URL(request.url());
+        if (url.origin !== origin || !["GET", "HEAD"].includes(request.method())) {
+          faults.push(`${request.method()} ${url.origin}${url.pathname}`);
+          return intercepted.abort();
         }
-        await page.waitForFunction(() => searchTimings.songs && searchTimings.classified && searchTimings.lyrics);
-        assert.deepEqual(faults, []);
-        const tracks = timing.get("tracks");
-        assert.equal(timing.size, 4, "songs, artist, album and lyric endpoint set stays unchanged");
-        assert(endpoints.slice(1).every(endpoint => baseline ? timing.get(endpoint).start >= tracks.end : timing.get(endpoint).start < tracks.end),
-          "the secondary lookups either wait for tracks or start while its response is in flight");
-        const ui = await page.evaluate(() => searchTimings);
-        const start = ui.start || 0;
-        samples.push({ songs: ui.songs - start, classified: ui.classified - start, lyrics: ui.lyrics - start,
-          lastRequestStart: Math.max(...[...timing.values()].map(record => record.start)) - tracks.start });
-      } finally { await page.close(); }
-    }
-    console.log(JSON.stringify({ route, baseline, delayMs, samples, medians: Object.fromEntries(Object.keys(samples[0]).map(key => [key, median(samples.map(sample => sample[key]))])), reads: 4 }));
+        const endpoint = url.pathname.replace(/^\/api\/music\//, "");
+        if (!endpoints.includes(endpoint) || url.searchParams.get("q") !== query) return intercepted.continue();
+        assert(!timing.has(endpoint), `one ${endpoint} read for ${query}`);
+        const record = { start: performance.now(), end: 0 };
+        timing.set(endpoint, record);
+        const [response] = await Promise.all([intercepted.fetch(), delay(delayMs)]);
+        record.end = performance.now();
+        if (endpoint !== "lyrics/search") return intercepted.fulfill({ response });
+        const payload = await response.json();
+        payload.total = 1;
+        payload.matches = [{ track: { id: "fixture-lyric-match", title: "合成命中歌曲", artist: "合成歌手" }, text: lyric, timeMs: 1250 }];
+        return intercepted.fulfill({ response, json: payload });
+      });
+      await page.goto(`${origin}${run.url}`);
+      if (route === "submit") {
+        await page.locator(".music-mobile-search-artist-rail").waitFor();
+        const input = page.locator(".music-mobile-search-input");
+        await input.fill(query);
+        await input.press("Enter");
+      }
+      await page.locator(".music-mobile-search-content-region .music-mobile-track[data-track-id]").first().waitFor();
+      await page.locator(".music-mobile-search-artist-rail, .music-mobile-search-album-rail").first().waitFor();
+      await page.locator(".music-mobile-lyric-search-context").filter({ hasText: lyric }).first().waitFor();
+      assert.deepEqual(faults, []);
+      const tracks = timing.get("tracks");
+      assert.equal(timing.size, 4, "songs, artist, album and lyric endpoint set stays unchanged");
+      assert(endpoints.slice(1).every(endpoint => timing.get(endpoint).start < tracks.end),
+        "the secondary lookups start while its response is in flight");
+    } finally { await page.close(); }
   }
-  if (!baseline) {
-    for (const boundary of ["new query", "account", "tracks failure"]) await checkBoundary(origin, run.url, boundary);
-  }
+  for (const boundary of ["new query", "account", "tracks failure"]) await checkBoundary(origin, run.url, boundary);
 } finally {
   await browser?.close(); service.kill("SIGTERM"); await Promise.race([exit, delay(3000)]);
 }

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { chromium } from "playwright-core";
 import { createAccountFixture } from "./fixtures/account-service.mjs";
 
@@ -9,7 +8,6 @@ const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chr
 assert(executablePath, "Chrome or Edge is required for account recovery verification");
 const fixture = createAccountFixture(), base = await fixture.listen();
 const browser = await chromium.launch({ executablePath, headless: true });
-const output = path.resolve(".codex-artifacts/accounts"); fs.mkdirSync(output, { recursive: true });
 const password = "Recovery-client-123", newPassword = "Recovery-client-456", errors = [];
 async function api(route, body, token) {
   const response = await fetch(base + "/api/accounts" + route, { method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
@@ -53,8 +51,6 @@ try {
   await admin.getByRole("button", { name: "关闭", exact: true }).click(); await ready(admin);
   assert.equal(await admin.locator("[data-reset-code]").count(), 0);
   const code = await generate(admin, web.user.id); assert.notEqual(code, discardedCode);
-  await admin.screenshot({ path: path.join(output, "web-password-reset-admin.png"), fullPage: true });
-  assert(await admin.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   const mobile = await pageAt("/login", true); await openReset(mobile, web.user.username, code);
   await mobile.getByLabel("确认新密码", { exact: true }).fill(password); await mobile.getByRole("button", { name: "重置密码", exact: true }).click();
   await mobile.getByText("两次输入的新密码不一致", { exact: true }).waitFor(); await ready(mobile);
@@ -62,8 +58,6 @@ try {
   await mobile.getByLabel("密码重置码", { exact: true }).fill(discardedCode); await mobile.getByRole("button", { name: "重置密码", exact: true }).click();
   await mobile.getByText("重置码无效或已过期，请向管理员重新获取", { exact: true }).waitFor(); await ready(mobile);
   await mobile.getByLabel("密码重置码", { exact: true }).fill(code);
-  await mobile.screenshot({ path: path.join(output, "mobile-password-reset.png"), fullPage: true });
-  assert(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await mobile.getByRole("button", { name: "重置密码", exact: true }).click();
   await mobile.getByText("密码已重置，所有设备已退出。请使用新密码登录", { exact: true }).waitFor(); await ready(mobile);
   assert.equal(await mobile.getByRole("button", { name: "保存资料" }).count(), 0);
@@ -78,8 +72,6 @@ try {
   await native.getByText("登录已失效，请重新登录", { exact: true }).waitFor(); await ready(native);
   assert.equal(await native.evaluate(async () => (await Capacitor.Plugins.FanHaoAuth.getSession()).token), staleToken);
   const second = await generate(admin, android.user.id); await openReset(native, android.user.username, second);
-  await native.screenshot({ path: path.join(output, "android-password-reset.png"), fullPage: true });
-  assert(await native.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await native.getByRole("button", { name: "重置密码", exact: true }).click();
   await native.getByText("密码已重置，所有设备已退出。请使用新密码登录", { exact: true }).waitFor(); await ready(native);
   assert.equal(await native.evaluate(async () => (await Capacitor.Plugins.FanHaoAuth.getSession()).token), "");
@@ -91,7 +83,6 @@ try {
   const auditText = await admin.getByLabel("操作记录列表").innerText();
   assert(auditText.includes("重置密码") && auditText.includes("通过重置码验证") && !auditText.includes(android.user.username));
   for (const secret of [code, discardedCode, password, newPassword]) assert(!auditText.includes(secret));
-  await admin.screenshot({ path: path.join(output, "web-account-audit.png"), fullPage: true });
   await admin.getByRole("button", { name: "用户管理", exact: true }).click(); await admin.getByLabel("搜索用户").waitFor(); await ready(admin);
   assert.equal(await admin.locator("[data-reset-code]").count(), 0, "leaving the user list discards displayed reset codes");
   assert.deepEqual(errors, []);

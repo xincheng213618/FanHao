@@ -12,7 +12,6 @@ import { createWorkImageService } from "../src/modules/fanhao/server/works/image
 import { canonicalPersonId, createCanonicalPersonReader, ensurePersonIdentitySchema, findPersonByIdentity, mergePersonIdentities, previewPersonMerge, personLocations, bindPersonLocation } from "../src/modules/fanhao/server/people/person-identity.js";
 
 const serverSource = readFileSync(new URL("../server.js", import.meta.url), "utf8");
-const legacySearchSort = process.argv.includes("--legacy-search-sort");
 
 function serverFunction(name) {
   const start = serverSource.indexOf(`\nfunction ${name}(`);
@@ -154,28 +153,20 @@ function createSearchFixture(rows, redirects = []) {
         return { ...reader, displayName: measureDisplayName(reader.displayName) };
       }
     },
-    actorProfileDisplayName: pointReader.displayName
   });
   const source = serverFunction("searchPeople");
-  const currentComparator = "compareDisplayNames(displayNameForSort(a), displayNameForSort(b))";
-  const oldComparator = 'actorProfileDisplayName(a).localeCompare(actorProfileDisplayName(b), undefined, { numeric: true, sensitivity: "base" })';
-  const previousComparator = oldComparator.replaceAll("actorProfileDisplayName(", "displayNameForSort(");
-  assert(source.includes(currentComparator), "search sort negative control must target the current comparator");
-  const oldSource = source.replace(currentComparator, oldComparator);
-  vm.runInContext(legacySearchSort ? oldSource : source, context);
-  vm.runInContext(oldSource.replace("function searchPeople(", "function oldSearchPeople("), context);
-  vm.runInContext(source.replace(currentComparator, previousComparator).replace("function searchPeople(", "function pointSearchPeople("), context);
+  vm.runInContext(source, context);
   profile.rowsById();
   merge.maps();
   return {
-    run(query, old = false, pointNames = false) {
+    run(query, pointNames = false) {
       displayReads = new Map();
       sortIdentityGets = 0;
       identityGets = 0;
       profileReads = 0;
       aliasProjections = exactNormalizations = fuzzyNormalizations = 0;
       pointSearchNames = pointNames;
-      const payload = context[old ? "oldSearchPeople" : pointNames ? "pointSearchPeople" : "searchPeople"](query);
+      const payload = context.searchPeople(query);
       return {
         payload: JSON.parse(JSON.stringify(payload)), json: JSON.stringify(payload),
         displayReadCount: [...displayReads.values()].reduce((sum, count) => sum + count, 0),
@@ -232,7 +223,7 @@ function verifySearchDisplayNameReuse() {
   let fixture = createSearchFixture(rows, redirects);
   try {
     for (const query of ["Match", "Exact Alias", "Match-Person 16", "[Exact Alias]", "名字不存在"]) {
-      const before = fixture.run(query, false, true);
+      const before = fixture.run(query, true);
       const after = fixture.run(query);
       assert.equal(after.json, before.json, `${query}: batched name reads must preserve the full result`);
       assert(after.identityGets < 12, `${query}: scans, merge lookups and sorting must share bounded identity reads`);
@@ -242,14 +233,10 @@ function verifySearchDisplayNameReuse() {
       }
     }
     for (const [query, expectedPeople] of [["Match", 3600], ["Exact Alias", 400]]) {
-      const before = fixture.run(query, true);
       const after = fixture.run(query);
-      assert.equal(after.json, before.json, `${query}: complete actual search response must retain the old order and fields`);
       assert.equal(after.displayReadCount, expectedPeople, `${query}: tie sorting must read each participating person once`);
       assert.equal(after.maxPersonReads, 1, `${query}: exact/fuzzy must share a request-local object cache`);
       assert.equal(after.sortIdentityGets, 0, `${query}: sorting must use the same profile and identity snapshot`);
-      assert(before.displayReadCount > expectedPeople * 5, `${query}: old comparator must reproduce repeated actual profile reads`);
-      console.log(`person-search-sort: query=${query}, old-display-reads=${before.displayReadCount}, current=${after.displayReadCount}, old-identity-gets=${before.sortIdentityGets}, current=${after.sortIdentityGets}`);
     }
   } finally { fixture.close(); }
 
@@ -302,7 +289,7 @@ function verifySearchDisplayNameReuse() {
     assert.deepEqual(after.payload.fuzzy.map((person) => person.id), ["1", "2", "3"]);
     const readError = Object.assign(new Error("private fixture sort read failure"), { code: "FIXTURE_SQL_READ" });
     fixture.failSortRead(readError);
-    assert.throws(() => fixture.run("Match", false, true), (error) => error === readError);
+    assert.throws(() => fixture.run("Match", true), (error) => error === readError);
     assert.equal(fixture.run("Match").json, after.json, "batched sorting no longer depends on point reads");
     fixture.failSortRead(null);
     fixture.failIdentityBatch(readError);
@@ -311,11 +298,11 @@ function verifySearchDisplayNameReuse() {
     assert(fallback.identityGets > after.identityGets);
     fixture.failIdentityBatch(null);
     fixture.makeCycle();
-    for (const query of ["Match", "名字不存在"]) for (const old of [true, false]) {
-      assert.throws(() => fixture.run(query, old), { code: "PERSON_REDIRECT_CYCLE", message: "人物合并关系存在循环" });
+    for (const query of ["Match", "名字不存在"]) for (const pointNames of [true, false]) {
+      assert.throws(() => fixture.run(query, pointNames), { code: "PERSON_REDIRECT_CYCLE", message: "人物合并关系存在循环" });
     }
   } finally { fixture.close(); }
-  console.log("Person search sorting verification passed: full old-response oracle, bounded lazy reads, empty names, shared exact/fuzzy, fresh profiles/merges/connections, cycle and SQL errors.");
+  console.log("Person search sorting verification passed: point and batch responses, bounded lazy reads, empty names, shared exact/fuzzy, fresh profiles/merges/connections, cycle and SQL errors.");
 }
 
 function verifySearchNameSnapshotReuse() {
@@ -333,7 +320,7 @@ function verifySearchNameSnapshotReuse() {
   const coldQuery = "名字不存在";
   function verify(query) {
     const actual = live.run(query);
-    assert.equal(actual.json, oracle.run(query, false, true).json, query + " retains the complete point-reader response");
+    assert.equal(actual.json, oracle.run(query, true).json, query + " retains the complete point-reader response");
     return actual;
   }
   try {

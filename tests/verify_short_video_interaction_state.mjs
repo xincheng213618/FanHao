@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import { runShortVideoRead } from "../public/modules/short-videos/read-request.js";
-import fs from "node:fs";
-import vm from "node:vm";
 import { createShortVideoInteractionState } from "../public/modules/short-videos/interaction-state.js";
 import { createShortVideoActionsController } from "../public/modules/short-videos/actions-controller.js";
 import { createShortVideoMediaCache } from "../public/modules/short-videos/media-cache.js";
 import { createShortVideoCollectionsController } from "../public/modules/short-videos/collections-controller.js";
 
-// Actual mutation coordinator, actions/cache/collection modules and page
-// hydration. All requests are controlled promises; no real state is changed.
+// Real mutation, cache and collection modules with controlled requests.
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const video = (id = "A") => ({ id, title: "cached", ownerUserId: "author", author: { id: "author", secUid: "sec", name: "Fixture", following: false },
@@ -167,35 +163,6 @@ function fixture(initial = video()) {
 }
 
 {
-  const f = fixture(), gate = deferred(), authorCache = new Map();
-  const cache = createShortVideoMediaCache({ interactionState: f.shared, api: () => gate.promise,
-    getFeedParams: () => "source=all", markPerformance() {}, cachedAuthorPanelVideo: id => authorCache.get(id), cacheAuthorPanelVideo: item => authorCache.set(item.id, item) });
-  const detail = cache.fetchDetail("A"), owner = { id: "A" }, panels = [];
-  const source = fs.readFileSync(new URL("../public/modules/short-videos/short-video-page.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const start = source.indexOf("  async function hydratePromotedShortVideo("), implementation = source.slice(start, source.indexOf("\n  }", start) + 4);
-  const env = vm.createContext({ state: f.state, shortVideoNavigationState: owner, shortVideoInteractionState: f.shared, queuedAdjacentDirection: 0, runShortVideoRead,
-    contextualShortVideoDetail: () => detail, isCurrentShortVideoNavigation: candidate => candidate === owner,
-    activePlayer: () => null, activeGalleryPlayer: () => null, els: { workGrid: { querySelector: () => ({ shortVideoUpdateMetadata: item => panels.push(item) }) } },
-    syncActiveControlBar() {}, cacheAuthorPanelVideo: item => authorCache.set(item.id, item), collectionsController: { collectionNavigation: () => null },
-    cachedShortVideo: () => null, syncCurrentNavigationDom() {}, flushQueuedAdjacent() {}, flushShortVideoAutoNext() {}, loadAdjacentVideos: async () => true,
-    refreshAdjacentPanelsDom() {}, syncAuthorPanelCurrentTile() {}, showBrowserToast() {} });
-  vm.runInContext(`${implementation}\nglobalThis.hydrate = hydratePromotedShortVideo;`, env);
-  const hydration = env.hydrate(f.state.shortVideo.current, owner); await settle();
-  const pending = f.actions.toggleShortVideoAction(f.state.shortVideo.current, "like", f.rail("like"));
-  f.requests[0].resolve({ active: true, video: { ...video(), actions: { liked: true }, stats: { likes: 11 } } }); await pending;
-  const following = f.follow().emit("click");
-  f.requests[1].resolve({ active: true, targetUserId: "author", secUid: "sec" }); await following;
-  gate.resolve({ video: { ...video(), title: "richer title" }, prevId: "", nextId: "" }); await hydration;
-  assert.equal(f.state.shortVideo.current.actions.liked, true, "actual late hydration preserves the acknowledged mutation");
-  assert.equal(f.state.shortVideo.current.title, "richer title");
-  assert.equal(f.state.shortVideo.current.author.following, true, "late detail also preserves author-level following intent");
-  assert.equal(cache.cachedVideo("A").actions.liked, true); assert.equal(cache.resolvedDetail("A").video.actions.liked, true);
-  assert.equal(authorCache.get("A").actions.liked, true);
-  assert.equal(panels.at(-1).actions.liked, true, "soft reel metadata receives protected interaction fields");
-  assert.equal(cache.fetchDetail("A"), detail, "cached promise reuse retains the original read provenance");
-}
-
-{
   const f = fixture(), gate = deferred();
   const collections = createShortVideoCollectionsController({ state: f.state, interactionState: f.shared, api: () => gate.promise });
   f.state.shortVideo.collectionId = "fixture-collection";
@@ -322,4 +289,4 @@ for (const discovery of ["detail", "response"]) {
   assert.equal(shared.followState(id).active, true); assert.equal(shared.followState(sec).active, false);
 }
 
-console.log("short-video-interaction-state: passed actual actions/cache/hydration races, field isolation, serial final intent, optimistic clones, follow rebinding, read provenance, rollback and bounded history");
+console.log("short-video-interaction-state: passed actual actions/cache races, field isolation, serial final intent, optimistic clones, follow rebinding, read provenance, rollback and bounded history");

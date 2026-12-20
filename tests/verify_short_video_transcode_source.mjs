@@ -8,11 +8,7 @@ import vm from "node:vm";
 // without executing its tests. Runtime builders, queues and lifecycle remain
 // actual source; all FileHandles, hardlinks and cache publications below are
 // real files under the fixture's verified temporary root. No FFmpeg or service.
-const fixtureUrl = new URL("./verify_short_video_media_representation.mjs", import.meta.url);
-const prefix = fs.readFileSync(fixtureUrl, "utf8").replace(/\r\n/g, "\n").split("\ntry {")[0]
-  .replaceAll("import.meta.url", JSON.stringify(fixtureUrl.href))
-  .replace(/from "(\.\.\/[^\"]+)"/g, (_match, relative) => `from ${JSON.stringify(new URL(relative, fixtureUrl).href)}`);
-const { fixture, deferred, tempRoot, take } = await import(`data:text/javascript;base64,${Buffer.from(`${prefix}\nexport {fixture,deferred,tempRoot,take};`).toString("base64")}`);
+import { fixture, deferred, tempRoot, take } from "./verify_short_video_media_representation.mjs";
 let cases = 0;
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const flush = async () => { for (let index = 0; index < 20; index++) await Promise.resolve(); };

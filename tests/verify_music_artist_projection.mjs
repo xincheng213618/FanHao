@@ -8,8 +8,6 @@ import { MUSIC_FACET_CACHE } from "../src/modules/music/server/constants.js";
 
 // Actual store, publication, serializers and private native SQLite only.
 // No worker, application database, service or media files participate.
-assert(process.argv.slice(2).every(arg => arg === "--legacy-wide-artists"));
-const negative = process.argv.includes("--legacy-wide-artists");
 const storePath = new URL("../src/modules/music/server/store.js", import.meta.url);
 const facetPath = new URL("../src/modules/music/server/facets.js", import.meta.url);
 const source = readFileSync(storePath, "utf8").replaceAll("\r\n", "\n");
@@ -23,9 +21,6 @@ function restore(text, changes) {
     assert.equal(previous.split(current).length, 2, "one complete original SQL/prepare slot");
     previous = previous.replace(current, old);
   }
-  let roundTrip = previous;
-  for (const [current, old] of changes.toReversed()) roundTrip = roundTrip.replace(old, current);
-  assert.equal(roundTrip, text, "only the captured former prepares/projections change, byte-for-byte");
   return previous;
 }
 // Independent pre-change prepares: keep the prior no-query name projection,
@@ -47,17 +42,6 @@ const oldStore = restore(source, [
 ]);
 const { createMusicStore: previousStore } = await import(moduleUrl(imports(oldStore, storePath, oldFacetUrl)));
 const { artistFacet: previousFacet } = await import(oldFacetUrl);
-let subjectStore = createMusicStore, subjectFacet = artistFacet;
-if (negative) {
-  const slot = "export function prepareArtistFacet(db, sql) {\n";
-  assert.equal(facets.split(slot).length, 2);
-  const changed = facets.replace(slot, slot + '  return db.prepare(sql.replace(ARTIST_FACET_COLUMNS, "*"));\n');
-  assert.equal(changed.replace(slot + '  return db.prepare(sql.replace(ARTIST_FACET_COLUMNS, "*"));\n', slot), facets,
-    "negative changes only the new artist projection helper");
-  const url = moduleUrl(imports(changed, facetPath));
-  ({ createMusicStore: subjectStore } = await import(moduleUrl(imports(source, storePath, url))));
-  ({ artistFacet: subjectFacet } = await import(url));
-}
 
 const prepare = DatabaseSync.prototype.prepare, clock = Date.now;
 const connections = [], owners = [];
@@ -109,7 +93,7 @@ function open(factory, facet) {
   const owner = { store, facet, db: connections.at(-1) };
   owners.push(owner); return owner;
 }
-function pair() { return { old: open(previousStore, previousFacet), current: open(subjectStore, subjectFacet) }; }
+function pair() { return { old: open(previousStore, previousFacet), current: open(createMusicStore, artistFacet) }; }
 function seed(owner, count = 100, width = 180, reverse = false) {
   const names = ["测试歌手2", "测试歌手10", "TEST2", "test2", "Test10", "_%'歌手", "🎵", "　", "待识别", "王菲"];
   const artists = Array.from({ length: count }, (_, i) => ({ id: "a" + i, name: names[i] || "歌手 " + i,
@@ -225,10 +209,10 @@ try {
       owner.db.exec(`ALTER TABLE music_artists RENAME COLUMN ${optional} TO private_legacy_${optional}`);
     });
     for (const [params, label] of [[{ sort: "count" }, "count"], [{ sort: "name", q: "歌" }, "query/name"]])
-      compare(legacy, owner => owner.store.listArtists(url(params)), "native missing optional " + optional + label, negative ? 0 : 1);
-    compare(legacy, owner => owner.facet(owner.db, "", "a99"), "native missing optional selected " + optional, negative ? 0 : 1);
+      compare(legacy, owner => owner.store.listArtists(url(params)), "native missing optional " + optional + label, 1);
+    compare(legacy, owner => owner.facet(owner.db, "", "a99"), "native missing optional selected " + optional, 1);
     const result = compare(legacy, owner => owner.store.suggest("测试"), "native missing optional suggest " + optional,
-      negative ? 0 : 2); // Direct and shared related-artist statements each retry once.
+      2); // Direct and shared related-artist statements each retry once.
     assert.equal(result.after.unusedBytes, result.before.unusedBytes, "fallback preserves the actual former wide rows");
   }
   const closed = pair(); each(closed, owner => { seed(owner); owner.facet(owner.db); owner.db.close(); });
@@ -246,7 +230,7 @@ try {
   ]) { const { before, after } = compare(scale, operation, label);
     distributions.push({ label, rows: after.rows, previousFields: before.fields, fields: after.fields, previousUnusedBytes: before.unusedBytes, unusedBytes: after.unusedBytes }); }
   console.log(JSON.stringify({ musicArtistProjectionOracles: "ok", responseOracles, planOracles, errorOracles,
-    privateDatabases: owners.length, negative, distributions }));
+    privateDatabases: owners.length, distributions }));
   // Deterministic payload gate follows every complete-response, plan and error
   // oracle. Timing is deliberately not used as a correctness requirement.
   for (const value of distributions) {

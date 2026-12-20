@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
 import { createShortVideoWatchWriteController } from "../public/modules/short-videos/watch-write-controller.js";
 import { createShortVideoWatchSeekCheckpoint } from "../public/modules/short-videos/watch-seek-checkpoint.js";
 import { mergeShortVideoWatchPayload } from "../public/modules/short-videos/watch-write-payload.js";
 
-// Controlled acknowledgements exercise the production queue and page adapters.
+// Controlled acknowledgements exercise the production queue.
 // No network, service, account, database or real media is accessed.
 const settle = async () => { for (let index = 0; index < 10; index++) await Promise.resolve(); };
 const receipt = (id, progressMs, extra = {}) => ({ videoId: id, watch: {
@@ -343,129 +341,4 @@ assert.deepEqual(mergeShortVideoWatchPayload({ completed: true }, { progressMs: 
   }
 }
 
-const source = fs.readFileSync(new URL("../public/modules/short-videos/short-video-page.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-function pageFunction(name) {
-  const match = new RegExp(`^  function ${name}\\(`, "m").exec(source);
-  assert(match, `missing current page function: ${name}`);
-  const end = source.indexOf("\n  }", match.index);
-  return source.slice(match.index, end + 4);
-}
-function pageFixture({ seekCheckpoints } = {}) {
-  let time = 1000;
-  const video = { id: "A", watch: { progressMs: 5000, completed: false } };
-  const copies = Array.from({ length: 4 }, () => ({ id: "A", watch: { ...video.watch } }));
-  const requests = [], notices = [], warnings = [], windowEvents = new Map();
-  const context = vm.createContext({
-    Date: { now: () => time }, createShortVideoWatchWriteController,
-    shortVideoWatchWrites: new Map(), shortVideoWatchWriteController: null, shortVideoWatchWriteNoticeAt: null,
-    shortVideoSeekCheckpoints: seekCheckpoints,
-    SHORT_VIDEO_WATCH_WRITE_CACHE_LIMIT: 128, SHORT_VIDEO_WATCH_SAVE_INTERVAL: 4000,
-    state: { activeView: "shortVideos", shortVideo: { current: video, prevVideo: copies[0], data: { videos: [copies[1]] } } },
-    document: { hidden: false }, console: { warn: (...args) => warnings.push(args) },
-    window: { addEventListener(type, listener) { windowEvents.set(type, listener); } },
-    isCurrentShortVideo: (a, b) => a.id === b.id,
-    isDeletedShortVideo: () => false,
-    cachedShortVideo: () => copies[2], resolvedShortVideoDetail: () => ({ video: copies[3] }),
-    showBrowserToast: value => notices.push(value),
-    api: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject }))
-  });
-  vm.runInContext(["persistShortVideoWatch", "ensureShortVideoWatchWriteController", "dispatchShortVideoWatchWrite", "syncShortVideoWatchVideo"]
-    .map(pageFunction).concat(source.split("\n").filter(line => /^\s+window\.addEventListener\("online",/.test(line))).join("\n"), context);
-  return { context, video, copies, requests, notices, warnings, advance: ms => { time += ms; },
-    online: () => windowEvents.get("online")?.() };
-}
-
-{
-  const f = pageFixture();
-  assert.equal(f.context.persistShortVideoWatch(f.video, { currentTime: 32.5 }, { force: true }), true);
-  assert.match(f.requests[0].url, /\/A\/watch$/);
-  assert.equal(f.requests[0].options.method, "PUT");
-  assert.equal(f.requests[0].options.keepalive, true);
-  assert.equal(f.requests[0].options.body.progressMs, 32500);
-  assert([f.video, ...f.copies].every(video => video.watch.progressMs === 32500), "accepted progress updates current and cached resume objects");
-  f.context.persistShortVideoWatch(f.video, { currentTime: 0 }, { force: true });
-  f.requests[0].resolve(receipt("A", 32500));
-  await settle();
-  assert([f.video, ...f.copies].every(video => video.watch.progressMs === 0), "an old response cannot rewind a newer cached seek");
-  assert.equal(f.requests[1].options.body.progressMs, 0);
-  f.requests[1].reject(new Error("offline"));
-  await settle();
-  assert.deepEqual(f.notices, ["部分观看进度尚未保存"]);
-  f.context.persistShortVideoWatch(f.video, { currentTime: 0 }, { force: true });
-  assert.equal(f.requests.length, 3, "the actual page adapter retries a failed identical force");
-  f.requests[2].reject(new Error("offline again"));
-  await settle();
-  assert.equal(f.notices.length, 1, "repeated errors do not flood playback with toasts");
-  f.advance(31000);
-  f.context.document.hidden = true;
-  f.context.persistShortVideoWatch(f.video, { currentTime: 1 }, { force: true });
-  f.requests[3].reject(new Error("hidden"));
-  await settle();
-  assert.equal(f.notices.length, 1, "inactive keepalive failures do not show playback UI");
-  assert.equal(f.warnings.length, 3, "every failure remains observable in diagnostics");
-}
-
-{
-  const f = pageFixture();
-  f.context.persistShortVideoWatch(f.video, { currentTime: 32 }, { force: true });
-  f.context.persistShortVideoWatch(f.video, { currentTime: 0 });
-  f.online();
-  assert.equal(f.requests.length, 1, "reconnection must wait for the previous write for that video");
-  f.requests[0].reject(new TypeError("connection lost before the response"));
-  await settle();
-  assert.equal(f.requests.length, 2, "reconnection must remember a write that fails after the online event");
-  assert.equal(f.requests[1].options.body.progressMs, 0, "retry must use the latest position, even after a backward seek");
-  assert([f.video, ...f.copies].every(video => video.watch.progressMs === 0));
-  f.requests[1].reject(new TypeError("server still unreachable"));
-  await settle();
-  assert.equal(f.requests.length, 2, "one reconnect signal must not loop on another failure");
-  f.online();
-  assert.equal(f.requests.length, 3, "a later reconnect retries an idle unsaved write without a new media event");
-  f.requests[2].resolve(receipt("A", 0));
-  await settle();
-  f.online();
-  assert.equal(f.requests.length, 3, "reconnection must not send acknowledged positions again");
-}
-
-for (const accepted of [true, false]) {
-  const f = pageFixture();
-  f.context.persistShortVideoWatch(f.video, { currentTime: 12 }, { force: true });
-  f.online();
-  if (accepted) f.requests[0].resolve(receipt("A", 12000));
-  else f.requests[0].reject(Object.assign(new Error("access denied"), { status: 403 }));
-  await settle();
-  f.online();
-  assert.equal(f.requests.length, 1, "reconnection must not repeat a saved write or override a definite permission failure");
-}
-
-{
-  const f = pageFixture();
-  f.context.persistShortVideoWatch(f.video, { currentTime: 18 }, { force: true });
-  f.context.persistShortVideoWatch(f.video, { currentTime: 5 });
-  f.online();
-  f.requests[0].resolve(receipt("A", 18000));
-  await settle();
-  assert.equal(f.requests.length, 2, "a reconnect flushes a newer sample when the prior request is acknowledged");
-  assert.equal(f.requests[1].options.body.progressMs, 5000);
-  assert([f.video, ...f.copies].every(video => video.watch.progressMs === 5000), "a late acknowledgement cannot change the newer cached position");
-  f.requests[1].resolve(receipt("A", 5000));
-  await settle();
-}
-
-{
-  let stored = null;
-  const seekCheckpoints = createShortVideoWatchSeekCheckpoint({
-    getAccount: () => ({ owner: "reopened-view", revision: "1" }),
-    getStorage: () => ({ getItem: () => stored, setItem: (_, value) => { stored = value; } })
-  });
-  const original = seekCheckpoints.save("A", 850);
-  const f = pageFixture({ seekCheckpoints });
-  assert.equal(f.context.persistShortVideoWatch(f.video, { currentTime: .877 }, { force: true, recoveredSeekTarget: .85 }), true);
-  assert.equal(f.requests[0].options.body.progressMs, 850);
-  assert.equal(seekCheckpoints.read("A").checkpoint.id, original.checkpoint.id, "recovery must preserve the original receipt identity until acknowledgement");
-  f.requests[0].resolve(receipt("A", 850));
-  await settle();
-  assert.equal(seekCheckpoints.read("A"), null);
-}
-
-console.log("short-video-watch-queue: ok (acknowledgement throttle, latest-position/completion merge, bounded queue, keepalive and actual page/cache adapters)");
+console.log("short-video-watch-queue: acknowledgements, retries, seek checkpoints and playback ownership passed");

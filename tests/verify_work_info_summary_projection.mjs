@@ -6,21 +6,8 @@ import { createWorkPresenterService } from "../src/modules/fanhao/server/works/p
 
 // Native SQLite, real query text, actual presenter and production wrappers.
 // No service process or application database participates in this fixture.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-projection"));
-const legacy = process.argv.includes("--legacy-projection");
-const presenterUrl = new URL("../src/modules/fanhao/server/works/presenter-service.js", import.meta.url);
-let previousPresenterSource = fs.readFileSync(presenterUrl, "utf8");
-previousPresenterSource = previousPresenterSource.replace('"../../../../../lib/work-traits.js"',
-  JSON.stringify(new URL("../lib/work-traits.js", import.meta.url).href));
-for (const text of ["{ includeMetadata: false }", "{ includeMetadata: includeFiles }"]) {
-  const call = `workInfoDetailRow(work.id, ${text})`;
-  assert.equal(previousPresenterSource.split(call).length, 2);
-  previousPresenterSource = previousPresenterSource.replace(call, "workInfoDetailRow(work.id)");
-}
-const { createWorkPresenterService: previousPresenter } = await import(`data:text/javascript;base64,${Buffer.from(previousPresenterSource).toString("base64")}`);
 const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
 const wrappers = server.slice(server.indexOf("function workInfoDetailRow("), server.indexOf("function studioCatalogStamp("));
-assert.ok(wrappers.includes("function prewarmWorkInfoDetails("));
 const connect = new Function("workInfoService", wrappers + "\nreturn { workInfoDetailRow, prewarmWorkInfoDetails };");
 const db = new DatabaseSync(":memory:");
 const ids = Array.from({ length: 900 }, (_, i) => String(i + 1));
@@ -64,7 +51,7 @@ try {
   }
   db.exec("DELETE FROM works WHERE id=901;UPDATE works SET status='missing' WHERE id=902;UPDATE works SET raw_text=NULL,fields_json=NULL WHERE id=898;UPDATE works SET raw_text=zeroblob(32768) WHERE id=899;");
   db.exec("INSERT INTO work_people VALUES(1,2,'actor');INSERT INTO work_makers VALUES(1,1,'maker'),(1,2,'label');INSERT INTO work_series VALUES(1,1);INSERT INTO work_external_refs VALUES(1,'javdb-video','https://example.test/work');COMMIT");
-  const old = fixture(true), next = fixture(legacy);
+  const old = fixture(true), next = fixture(false);
   const works = ids.map(work);
   const previousRows = old.service.prewarmDetailRows(ids);
   next.adapter.prewarmWorkInfoDetails(works);
@@ -125,7 +112,7 @@ function fixture(full) {
     workInfoDetailRow: id => service.detailRow(id),
     prewarmWorkInfoDetails: works => service.prewarmDetailRows(works.map(item => item.id))
   } : connect(service);
-  target.presenter = (full ? previousPresenter : createWorkPresenterService)({
+  target.presenter = createWorkPresenterService({
     getLibrary: () => ({ peopleById: new Map() }), displayPersonForWork: () => ({ id: "1", name: "Actor" }),
     actorProfileRow: () => null, publicActorProfile: () => null, publicCoreWorkCover: () => null,
     manualCoverStateService: { manualCoverForWork: () => null }, favoriteStateService: { publicFavoriteForWork: () => null },

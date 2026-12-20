@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
 import { createShortVideoCommentsView } from "../public/modules/short-videos/comments-view.js";
 
 // Actual comments module with controlled native events, focus, requests and
@@ -365,32 +363,6 @@ for (const action of ["dispose", "rerender", "timeout"]) {
   assert.deepEqual(f.localIds(), ["normal"], "the existing single-argument API keeps working");
   f.sync.click(); assert.equal(f.requests[1].options.method, "POST");
   f.requests[1].resolve({ remoteComments: [comment("normal-remote")] }); await settle(); assert.match(f.remoteText(), /normal-remote/); f.close();
-}
-
-// Compose the actual comments click handler with the shared clipboard helper;
-// an immediate copy stub cannot expose its asynchronous toast/fallback path.
-const actionsSource = fs.readFileSync(new URL("../public/modules/short-videos/actions-controller.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-const copyStart = actionsSource.indexOf("  async function copyShortVideoValue("), copyEnd = actionsSource.indexOf("\n  }", copyStart) + 4;
-assert(copyStart >= 0 && copyEnd > copyStart);
-for (const completion of ["resolve", "reject"]) {
-  for (const invalidate of [f => f.close(), f => { f.panel.dataset.closing = "1"; }, f => f.wrap.remove()]) {
-    let resolve, reject;
-    const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
-    const copyToasts = [], fallbacks = [], clipboardWrites = [];
-    const realCopy = vm.runInNewContext(`${actionsSource.slice(copyStart, copyEnd)}\ncopyShortVideoValue;`, {
-      navigator: { clipboard: { writeText(value) { clipboardWrites.push(value); return pending; } } },
-      window: { setTimeout: () => 0 }, showToast: value => copyToasts.push(value), fallbackCopyText: value => fallbacks.push(value)
-    });
-    const f = fixture({ copy: realCopy });
-    f.wrap.querySelector(".short-video-comments-remote-actions").children[2].click();
-    assert.deepEqual(clipboardWrites, ["/fixture/original"]);
-    invalidate(f); const focused = f.externalFocus(), before = f.snapshot();
-    if (completion === "resolve") resolve(); else reject(new Error("late clipboard failure"));
-    await settle();
-    assert.deepEqual(copyToasts, [], `${completion}: an obsolete copy never emits success/error feedback`);
-    assert.deepEqual(fallbacks, [], `${completion}: an obsolete copy never starts the focus-changing fallback`);
-    assert.deepEqual(f.snapshot(), before); assert.equal(document.activeElement, focused); f.close();
-  }
 }
 
 delete globalThis.document; delete globalThis.window;

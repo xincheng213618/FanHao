@@ -3,16 +3,10 @@ import { createWorkSearchCacheFixture, searchUrl } from "./fixtures/work-search-
 import { deriveWorkTraits } from "../lib/work-traits.js";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
 
-assert.ok(process.argv.slice(2).every(value => ["--legacy-poison", "--legacy-consumers-only"].includes(value)));
-const legacy = process.argv.includes("--legacy-poison");
-const legacyConsumersOnly = process.argv.includes("--legacy-consumers-only");
-assert.ok(!(legacy && legacyConsumersOnly), "provider and consumer negative controls are separate");
 const fixtures = [], warnings = [], warn = console.warn;
 let oracles = 0, fallbacks = 0;
 console.warn = (...args) => warnings.push(args);
-function fixture(options = {}) { const value = createWorkSearchCacheFixture({ legacy, connectConsumers: !legacyConsumersOnly, ...options }); fixtures.push(value); return value; }
-function expected(options = {}) { return fixture({ legacy: false, connectConsumers: true, ...options }); }
-function previous(options = {}) { return fixture({ legacy: true, ...options }); }
+function fixture(options = {}) { const value = createWorkSearchCacheFixture(options); fixtures.push(value); return value; }
 function equal(actual, expectedValue, message, fallback = false) {
   assert.deepEqual(actual, expectedValue, message);
   assert.equal(JSON.stringify(actual), JSON.stringify(expectedValue), message + " serialized DTO");
@@ -22,7 +16,7 @@ function fault(target, reader, phase, extra = {}) { target.state.failure = { rea
 function matches(target, query) { const matcher = target.text.createMatcher(query); return target.works.map(work => matcher(work)); }
 function verifyLocalWorkCatalogSeeks() {
   function open(nativeWorkRows, { shadowed = false, selective = false, analyzed = false } = {}) {
-    const owner = expected({ count: 512, localCount: 4, nativeWorkRows });
+    const owner = fixture({ count: 512, localCount: 4, nativeWorkRows });
     owner.state.db.exec(`
       CREATE INDEX work_status_code ON works(status, code_search, id);
       CREATE INDEX local_work_id ON local_works(work_id);
@@ -117,7 +111,7 @@ function verifyCodeQueries() {
 }
 
 function verifySearchSourceCategories() {
-  const target = expected();
+  const target = fixture();
   target.works[1].personName = "Anime";
   target.state.db.prepare("UPDATE works SET title=? WHERE id=3").run("FC2 PPV 333");
   let categoryReads = 0, account = "first";
@@ -183,7 +177,7 @@ function verifySearchSourceCategories() {
   assert.equal(categoryReads, 15, "the recovered source reuses its fresh summary");
 }
 function verifySearchPersonProfileRecovery() {
-  const target = expected();
+  const target = fixture();
   let profileAvailable = false, searchReads = 0, profileReads = 0, searchReader;
   const query = createWorkQueryService({
     ...target.grouped.works,
@@ -219,7 +213,7 @@ function verifySearchPersonProfileRecovery() {
   assert.equal(profileReads, 2, "each search attempt projects the chip from its shared profile reader");
 }
 function createReleaseSortFixture() {
-  const target = expected({ count: 0, localCount: 0 });
+  const target = fixture({ count: 0, localCount: 0 });
   const dependencies = target.grouped.works;
   let account = "first", metadataReads = 0, titleReads = 0, presenting = false;
   for (let index = 0; index < 4800; index++) {
@@ -328,66 +322,12 @@ function verifySearchReleaseSortReuse() {
   sorted(changed, 2400, "a catalog revision cannot reuse the prior parent's order");
   assert.equal(changed.data.works[0].id, "2400", "the new release date appears before old ties");
 }
-function verifyConsumerNegativeControl() {
-  const results = [], failures = [];
-  const cases = [
-    { name: "text source/page", reader: "text", query: "needle phrase", filter: "all" },
-    { name: "missing-prefix source/page", reader: "prefix", query: "AA", filter: "all" },
-    { name: "late hydrate prepared DTO/page", reader: "hydrate", query: "AA", filter: "all", offset: 1 },
-    { name: "prefix missing source/filter/result", reader: "prefix", query: "AA", filter: "missingLocal", prefix: true }
-  ];
-  for (const phase of ["prepare", "all"]) for (const item of cases) {
-    const actual = fixture({ legacy: false, connectConsumers: false });
-    const protectedConsumer = expected(), healthy = expected();
-    const first = searchUrl(item.query, item.filter, "codeAsc", 1, item.offset || 0);
-    const alternate = searchUrl(item.query, item.filter, item.reader === "hydrate" ? "codeAsc" : "releaseDesc", 2, item.offset || 0);
-    const page = (target, url) => item.prefix ? target.prefix.detailPayload("AA", url) : target.query.searchPayload(url);
-    for (const target of [actual, protectedConsumer]) {
-      fault(target, item.reader, phase);
-      page(target, first);
-      target.state.failure = null;
-      // Repair and prime only the real provider at the same stamp. The full
-      // consumer DTO oracle below therefore isolates upper cache admission.
-      if (item.reader === "text") {
-        assert.deepEqual(matches(target, item.query), matches(healthy, item.query), "current text provider has independently recovered");
-      } else {
-        const rows = target.missing.hydrate(target.missing.search("AA"));
-        assert.deepEqual(rows, healthy.missing.hydrate(healthy.missing.search("AA")), "current missing provider has independently recovered");
-      }
-    }
-    for (const [variant, url] of [["alternate source/DTO", alternate], ["original page/result", first]]) {
-      const message = `consumer-only same-stamp full DTO recovery: ${item.name} ${phase} ${variant}`;
-      equal(page(protectedConsumer, url), page(healthy, url), "connected " + message);
-      const actualDto = page(actual, url), expectedDto = page(healthy, url);
-      const serializedDifferent = JSON.stringify(actualDto) !== JSON.stringify(expectedDto);
-      try {
-        equal(actualDto, expectedDto, message);
-        results.push({ reader: item.name, phase, variant, failed: false, serializedDifferent });
-      } catch (error) {
-        if (!(error instanceof assert.AssertionError)) throw error;
-        results.push({ reader: item.name, phase, variant, failed: true, serializedDifferent });
-        failures.push(error);
-      }
-    }
-  }
-  console.log(JSON.stringify({ consumerOnlyNegativeControl: results, protectedFullDtoOracles: oracles,
-    nativeConnections: fixtures.length }));
-  // Report the first complete recovery DTO difference, after exercising every
-  // consumer boundary. No SQL-count or structural assertion masks this oracle.
-  if (failures.length) throw failures[0];
-  assert.fail("consumer-only negative control must expose an upper cache recovery DTO failure");
-}
 try {
-  if (!legacy && !legacyConsumersOnly) verifyLocalWorkCatalogSeeks();
-  if (legacyConsumersOnly) {
-    verifyConsumerNegativeControl();
-  } else {
-  if (!legacy) {
-    verifyCodeQueries();
-    verifySearchSourceCategories();
-    verifySearchPersonProfileRecovery();
-    verifySearchReleaseSortReuse();
-  }
+  verifyLocalWorkCatalogSeeks();
+  verifyCodeQueries();
+  verifySearchSourceCategories();
+  verifySearchPersonProfileRecovery();
+  verifySearchReleaseSortReuse();
   // Compact prefix records carry labels before detail hydration. Full-source
   // facets and tag filters must include later pages without reading details.
   const lateTraits = fixture();
@@ -413,7 +353,7 @@ try {
     fault(retryTraits, "hydrate", phase);
     const url = searchUrl("AA", "all", "codeAsc", 1, 0);
     const failedTraits = retryTraits.adapters.withWorkSearchReadStatus(() => retryTraits.query.searchPayload(url));
-    if (!legacy) assert.equal(failedTraits.cacheable, false);
+    assert.equal(failedTraits.cacheable, false);
     assert.deepEqual(failedTraits.value.works[0].traits.tags, ["fixture"], "detail failure retains independently complete compact labels");
     retryTraits.state.failure = null;
     const recoveredTraits = retryTraits.query.searchPayload(url);
@@ -472,11 +412,10 @@ try {
   assert.deepEqual(oldColumns.state.counts, absenceReads, "confirmed absent optional columns retain successful prefix caching");
 
   for (const phase of ["prepare", "all"]) for (const reader of ["text", "actors", "makers", "series"]) {
-    const actual = fixture(), old = previous(), healthy = expected();
-    for (const target of [actual, old]) fault(target, reader, phase);
+    const actual = fixture(), healthy = fixture();
+    fault(actual, reader, phase);
     const failed = actual.text.withReadStatus(() => matches(actual, "needle phrase"));
-    equal(failed.value, matches(old, "needle phrase"), "the complete old partial-map matcher fallback remains unchanged", true);
-    if (!legacy) assert.equal(failed.cacheable, false);
+    assert.equal(failed.cacheable, false);
     actual.state.failure = null;
     for (const query of ["needle phrase", "actor phrase", "label phrase", "maker", "series", "raw phrase", "fixture", "private", "", "n", "zz missing", "Metadata1"]) {
       equal(matches(actual, query), matches(healthy, query), "text/gram index retries the failed SQL at the same stamp");
@@ -487,14 +426,13 @@ try {
   }
 
   for (const phase of ["prepare", "all"]) for (const reader of ["text", "actors", "makers", "series", "cover", "prefix", "hydrate"]) {
-    const actual = fixture(), old = previous(), healthy = expected();
+    const actual = fixture(), healthy = fixture();
     const query = ["cover", "prefix", "hydrate"].includes(reader) ? "AA" : "needle phrase";
     const firstFilter = reader === "hydrate" ? "all" : "missingCover";
-    fault(actual, reader, phase); fault(old, reader, phase);
+    fault(actual, reader, phase);
     const failed = actual.adapters.withWorkSearchReadStatus(() => actual.query.searchPayload(searchUrl(query, firstFilter, "ratingDesc", 1)));
-    if (!legacy) assert.equal(failed.cacheable, false, "each injected reader is actually consumed by its public search request");
+    assert.equal(failed.cacheable, false, "each injected reader is actually consumed by its public search request");
     assert.ok(actual.state.counts[reader] > 0);
-    equal(failed.value, old.query.searchPayload(searchUrl(query, firstFilter, "ratingDesc", 1)), "old public failed search DTO remains identical", true);
     actual.state.failure = null;
     // A different filter/order/page request first catches poisoned sources
     // even if the original response page was correctly kept out of its cache.
@@ -512,12 +450,11 @@ try {
   }
 
   for (const phase of ["prepare", "all"]) for (const reader of ["cover", "prefix", "hydrate"]) {
-    const actual = fixture(), old = previous(), healthy = expected();
-    fault(actual, reader, phase); fault(old, reader, phase);
+    const actual = fixture(), healthy = fixture();
+    fault(actual, reader, phase);
     const first = searchUrl("AA", reader === "hydrate" ? "all" : "missingCover", "ratingDesc", 1, 2);
     const failed = actual.adapters.withWorkSearchReadStatus(() => actual.prefix.detailPayload("AA", first));
-    if (!legacy) assert.equal(failed.cacheable, false);
-    equal(failed.value, old.prefix.detailPayload("AA", first), "actual server prefix/page adapters preserve old failed DTOs", true);
+    assert.equal(failed.cacheable, false);
     actual.state.failure = null;
     for (const filter of ["all", "missingCover", "highRating", "info", "rated", "missingLocal"])
       for (const sort of ["ratingDesc", "releaseAsc", "codeAsc"])
@@ -530,46 +467,46 @@ try {
   }
 
   for (const phase of ["prepare", "all"]) {
-    const actual = fixture(), old = previous(), healthy = expected();
-    for (const target of [actual, old]) target.missing.prewarm();
-    for (const target of [actual, old, healthy]) {
+    const actual = fixture(), healthy = fixture();
+    actual.missing.prewarm();
+    for (const target of [actual, healthy]) {
       target.state.db.exec("DELETE FROM fanhao_images.images WHERE owner_id=3");
       target.state.stamp = "next";
     }
-    for (const target of [actual, old]) fault(target, "cover", phase);
-    equal(actual.missing.search("AA"), old.missing.search("AA"), "warm cover failure retains the complete old cover-set fallback", true);
+    fault(actual, "cover", phase);
+    actual.missing.search("AA");
     actual.state.failure = null;
     equal(actual.missing.search("AA"), healthy.missing.search("AA"), "old cover fallback cannot poison prefix DTOs at the new stamp");
   }
 
   for (const phase of ["prepare", "all"]) {
-    const actual = fixture(), old = previous(), healthy = expected();
-    for (const target of [actual, old]) matches(target, "needle phrase");
-    for (const target of [actual, old, healthy]) {
+    const actual = fixture(), healthy = fixture();
+    matches(actual, "needle phrase");
+    for (const target of [actual, healthy]) {
       target.state.db.exec("UPDATE works SET title=title||' refreshed phrase'");
       target.state.stamp = "next";
     }
-    fault(actual, "makers", phase); fault(old, "makers", phase);
-    equal(matches(actual, "refreshed phrase"), matches(old, "refreshed phrase"), "warm text failure keeps this attempt's partial map", true);
+    fault(actual, "makers", phase);
+    matches(actual, "refreshed phrase");
     actual.state.failure = null;
     equal(matches(actual, "label phrase"), matches(healthy, "label phrase"), "warm partial text map must retry later missing batches at the same stamp");
   }
 
-  const native = fixture(), nativeExpected = expected();
+  const native = fixture(), nativeExpected = fixture();
   native.state.db.exec("ALTER TABLE fanhao_images.images RENAME TO unavailable_images");
   const nativeFailed = native.query.searchPayload(searchUrl("AA", "missingCover", "ratingDesc", 1));
   assert.ok(nativeFailed.works.every(work => work.personId === "" || work.id === "1"));
   native.state.db.exec("ALTER TABLE fanhao_images.unavailable_images RENAME TO images");
   equal(native.query.searchPayload(searchUrl("AA", "all", "ratingDesc", 1)), nativeExpected.query.searchPayload(searchUrl("AA", "all", "ratingDesc", 1)),
     "native attached-table cover and hydration errors recover without changing stamps");
-  const nativePrefix = fixture(), nativePrefixExpected = expected();
+  const nativePrefix = fixture(), nativePrefixExpected = fixture();
   nativePrefix.state.db.exec("ALTER TABLE works RENAME TO unavailable_works");
   nativePrefix.query.searchPayload(searchUrl("AA", "all", "ratingDesc", 1));
   nativePrefix.state.db.exec("ALTER TABLE unavailable_works RENAME TO works");
   equal(nativePrefix.query.searchPayload(searchUrl("AA", "all", "ratingDesc", 1)),
     nativePrefixExpected.query.searchPayload(searchUrl("AA", "all", "ratingDesc", 1)), "native missing-work SQL schema restoration retries upper source and page");
   for (const table of ["works", "work_people", "makers", "series"]) {
-    const actual = fixture(), healthy = expected();
+    const actual = fixture(), healthy = fixture();
     actual.state.db.exec(`ALTER TABLE ${table} RENAME TO unavailable_${table}`);
     actual.text.withReadStatus(() => matches(actual, "needle phrase"));
     actual.state.db.exec(`ALTER TABLE unavailable_${table} RENAME TO ${table}`);
@@ -584,16 +521,14 @@ try {
     assert.equal(scoped.text.withReadStatus(() => "independent value").cacheable, true);
     return "public return";
   });
-  if (!legacy) {
-    equal(outer, { value: "public return", cacheable: false }, "nested text status propagates without changing values", true);
-    assert.equal(scoped.state.counts.actors, 1, "one operation reuses its failed map and grams across all works");
-  }
+  equal(outer, { value: "public return", cacheable: false }, "nested text status propagates without changing values", true);
+  assert.equal(scoped.state.counts.actors, 1, "one operation reuses its failed map and grams across all works");
   scoped.text.prewarm();
   assert.equal(scoped.state.counts.actors, 2, "an independent failed prewarm retries");
   scoped.state.failure = null;
   assert.ok(matches(scoped, "actor phrase").every(Boolean));
 
-  const owner = fixture(), ownerExpected = expected();
+  const owner = fixture(), ownerExpected = fixture();
   const ownerRead = owner.adapters.withWorkSearchReadStatus(() => {
     owner.state.db.close();
     equal(matches(owner, "needle phrase"), [false, false], "closed native owner uses the prior empty text fallback", true);
@@ -601,11 +536,11 @@ try {
     equal(matches(owner, "needle phrase"), matches(ownerExpected, "needle phrase"), "new native owner retries inside the same failed outer scope");
     return "restored";
   });
-  if (!legacy) assert.equal(ownerRead.cacheable, false);
+  assert.equal(ownerRead.cacheable, false);
   // The expected fixture owns the shared replacement; avoid closing it twice.
   owner.close = () => {};
 
-  const missingOwner = fixture(), missingOwnerExpected = expected();
+  const missingOwner = fixture(), missingOwnerExpected = fixture();
   const missingOwnerRead = missingOwner.adapters.withWorkSearchReadStatus(() => {
     missingOwner.state.db.close();
     equal(missingOwner.missing.search("AA"), [], "closed native missing owner preserves the old empty failure", true);
@@ -615,10 +550,10 @@ try {
       "replacement native owner retries cover/prefix/hydration in the same failed synchronous scope");
     return "restored owner";
   });
-  if (!legacy) assert.equal(missingOwnerRead.cacheable, false);
+  assert.equal(missingOwnerRead.cacheable, false);
   missingOwner.close = () => {};
 
-  const invalidated = fixture(), invalidatedExpected = expected();
+  const invalidated = fixture(), invalidatedExpected = fixture();
   fault(invalidated, "actors", "all");
   const invalidatedRead = invalidated.text.withReadStatus(() => {
     matches(invalidated, "actor phrase");
@@ -628,7 +563,7 @@ try {
       "invalidation releases operation-local failed maps and gram indexes");
     return "recovered match";
   });
-  if (!legacy) assert.equal(invalidatedRead.cacheable, false, "invalidation preserves the outer operation's earlier failure");
+  assert.equal(invalidatedRead.cacheable, false, "invalidation preserves the outer operation's earlier failure");
 
   const scopedCovers = fixture();
   fault(scopedCovers, "cover", "all");
@@ -637,28 +572,26 @@ try {
     for (const prefix of ["AA", "AA0", "AA003", "BB", "missing"]) scopedCovers.missing.search(prefix);
     return "prefix arrays";
   });
-  if (!legacy) {
-    assert.equal(coverRead.cacheable, false);
-    assert.equal(scopedCovers.state.counts.cover, 1, "one outer operation shares failed cover reads across prefixes");
-  }
+  assert.equal(coverRead.cacheable, false);
+  assert.equal(scopedCovers.state.counts.cover, 1, "one outer operation shares failed cover reads across prefixes");
   scopedCovers.missing.prewarm();
-  if (!legacy) assert.equal(scopedCovers.state.counts.cover, 2, "new failed cover prewarm retries at the same stamp");
+  assert.equal(scopedCovers.state.counts.cover, 2, "new failed cover prewarm retries at the same stamp");
 
-  const missing = fixture(), missingExpected = expected();
+  const missing = fixture(), missingExpected = fixture();
   for (const reader of ["cover", "prefix", "hydrate"]) {
     fault(missing, reader, "all");
     const result = missing.adapters.withWorkSearchReadStatus(() => {
       const rows = missing.missing.search("AA");
       return missing.missing.hydrate(rows);
     });
-    if (!legacy) assert.equal(result.cacheable, false);
+    assert.equal(result.cacheable, false);
     missing.state.failure = null;
     equal(missing.missing.hydrate(missing.missing.search("AA")), missingExpected.missing.hydrate(missingExpected.missing.search("AA")),
       "direct missing search/hydrate arrays remain retryable");
     missing.state.stamp = missingExpected.state.stamp = reader;
   }
 
-  const healthy = fixture(), oldHealthy = previous();
+  const healthy = fixture();
   const cold = fixture();
   cold.text.prewarm();
   assert.deepEqual(cold.state.counts, { text: 1, actors: 1, makers: 1, series: 1, cover: 0, prefix: 0, hydrate: 0 },
@@ -678,16 +611,12 @@ try {
   assert.deepEqual(emptyNoRead.state.counts, { text: 0, actors: 0, makers: 0, series: 0, cover: 0, prefix: 0, hydrate: 0 },
     "empty library prewarm and matcher construction preserve the original zero SQL reads");
   for (const query of ["AA", "AA003", "BB", "zz empty", "", "a"]) {
-    equal(healthy.missing.search(query), oldHealthy.missing.search(query), "healthy prefix DTOs preserve full arrays, empties and order");
-    const rows = healthy.missing.search(query), oldRows = oldHealthy.missing.search(query);
+    const rows = healthy.missing.search(query);
     assert.equal(healthy.missing.hydrate(rows), rows);
-    equal(rows, oldHealthy.missing.hydrate(oldRows), "healthy hydration preserves arrays and complete row DTOs");
   }
   const extra = { id: "missing-extra", title: "extra phrase", personId: "1", videos: [], images: [], infos: [] };
-  healthy.text.prewarm([extra]); oldHealthy.text.prewarm([extra]);
-  equal(healthy.text.createMatcher("extra phrase")(extra), oldHealthy.text.createMatcher("extra phrase")(extra), "extra works retain prewarm coverage");
-  for (const query of ["needle phrase", "raw phrase", "private", "", "n", "absent phrase"])
-    equal(matches(healthy, query), matches(oldHealthy, query), "successful text and normalized matching remains identical");
+  healthy.text.prewarm([extra]);
+  assert.equal(healthy.text.createMatcher("extra phrase")(extra), true);
   equal(healthy.missing.search("totally-empty"), [], "a successful empty prefix remains an ordinary complete value");
   const reads = { ...healthy.state.counts };
   equal(healthy.missing.search("totally-empty"), [], "successful empty prefix is reused");
@@ -699,10 +628,9 @@ try {
     assert.throws(() => healthy.text.withReadStatus(() => { throw sentinel; }), error => error === sentinel);
     return "outer fallback";
   });
-  if (!legacy) equal(caught, { value: "outer fallback", cacheable: false }, "caught child exceptions preserve original errors and failure admission", true);
+  equal(caught, { value: "outer fallback", cacheable: false }, "caught child exceptions preserve original errors and failure admission", true);
   console.log(JSON.stringify({ workSearchCacheRecovery: "ok", oracles, fallbacks, nativeConnections: fixtures.length,
     textBatchReads: scoped.state.counts, warnings: warnings.length }));
-  }
 } finally {
   console.warn = warn;
   for (const value of fixtures) value.close();

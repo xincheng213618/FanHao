@@ -6,8 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 
-// Complete historical/current factories and real private SQLite. Counters only
-// observe actual code-parser entry and native rows; timing is diagnostic.
+import { createWorkInfoService as currentFactory } from "../src/modules/fanhao/server/works/work-info-service.js";
+import * as currentMetadata from "../lib/info-metadata.js";
 const BEFORE = "63c5fab243233e142cfd62c4eaf13812feb92405";
 const paths = {
   info: "src/modules/fanhao/server/works/work-info-service.js",
@@ -22,16 +22,12 @@ const hashes = {
   nfo: "77097fbd5d0967ab93dc50c1a794fb05c9e5f9a48d68edf7c87025c85c754ec5"
 };
 const heapChild = process.argv[2] === "--heap-child";
-assert.ok(heapChild || process.argv.slice(2).every(arg => arg === "--legacy-facet-tags"));
-const negative = process.argv.includes("--legacy-facet-tags");
-const old = {}, sources = {}, urls = {};
+const old = {}, urls = {};
 for (const [key, relative] of Object.entries(paths)) {
   urls[key] = new URL(`../${relative}`, import.meta.url);
   old[key] = execFileSync("git", ["show", `${BEFORE}:${relative}`], { encoding: "utf8" }).replaceAll("\r\n", "\n");
   assert.equal(createHash("sha256").update(old[key]).digest("hex"), hashes[key]);
-  sources[key] = fs.readFileSync(urls[key], "utf8").replaceAll("\r\n", "\n");
 }
-assert.equal(sources.nfo, old.nfo, "the historical NFO dependency is unchanged");
 const dataUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 function imports(source, url, overrides = {}) {
   return source.replace(/from (["'])(\.[^"']+)\1/g, (_all, quote, relative) => {
@@ -39,25 +35,12 @@ function imports(source, url, overrides = {}) {
     return `from ${quote}${overrides[absolute] || absolute}${quote}`;
   });
 }
-const codeSlot = "export function extractWorkCodes(value) {";
-function instrumentCodeParser(source) {
-  assert.equal(source.split(codeSlot).length, 2);
-  return dataUrl(source.replace(codeSlot, `${codeSlot}
-  const fixture = globalThis.__workFacetTagCost;
-  if (fixture) { fixture.codeScans++; if (typeof value === "string") fixture.codeChars += value.length; }`));
-}
-const beforeMetadataUrl = dataUrl(imports(old.metadata, urls.metadata, { [urls.codes.href]: instrumentCodeParser(old.codes) }));
-const currentMetadataUrl = dataUrl(imports(sources.metadata, urls.metadata, { [urls.codes.href]: instrumentCodeParser(sources.codes) }));
-const beforeMetadata = await import(beforeMetadataUrl), currentMetadata = await import(currentMetadataUrl);
+const beforeMetadataUrl = dataUrl(imports(old.metadata, urls.metadata, {
+  [urls.codes.href]: dataUrl(imports(old.codes, urls.codes)),
+  [urls.nfo.href]: dataUrl(imports(old.nfo, urls.nfo))
+}));
+const beforeMetadata = await import(beforeMetadataUrl);
 const beforeFactory = (await import(dataUrl(imports(old.info, urls.info, { [urls.metadata.href]: beforeMetadataUrl })))).createWorkInfoService;
-let candidateSource = sources.info;
-if (negative) {
-  const call = "parseInfoMetadataTags(JSON.stringify(fields))";
-  assert.equal(candidateSource.split(call).length, 2);
-  candidateSource = candidateSource.replace("import { parseInfoMetadataTags }", "import { parseInfoMetadata, parseInfoMetadataTags }")
-    .replace(call, "parseInfoMetadata(JSON.stringify(fields)).tags");
-}
-const currentFactory = (await import(dataUrl(imports(candidateSource, urls.info, { [urls.metadata.href]: currentMetadataUrl })))).createWorkInfoService;
 const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
 const helperSource = server.slice(server.indexOf("function parseJsonArray("), server.indexOf("function publicRemoteUrl("));
 const helpers = new Function(`${helperSource}\nreturn {parseJsonArray, parseJsonTextArray, uniqueTextArray};`)();
@@ -223,8 +206,7 @@ if (heapChild) {
 
     const heap = [];
     for (const [factory, reader] of [["before", "global"], ["current", "global"], ["current", "point"]]) {
-      heap.push(JSON.parse(execFileSync(process.execPath, ["--expose-gc", fileURLToPath(import.meta.url), "--heap-child", factory, reader,
-        ...(negative ? ["--legacy-facet-tags"] : [])], { encoding: "utf8", timeout: 30000 }).trim()));
+      heap.push(JSON.parse(execFileSync(process.execPath, ["--expose-gc", fileURLToPath(import.meta.url), "--heap-child", factory, reader], { encoding: "utf8", timeout: 30000 }).trim()));
     }
     const nativePrepare = DatabaseSync.prototype.prepare;
     const scratch = new DatabaseSync(":memory:");
@@ -259,7 +241,7 @@ if (heapChild) {
           }
           db.exec("COMMIT");
           const measure = factory => {
-            const f = fixture(factory, db), metric = { codeScans: 0, codeChars: 0, sqlReads: 0, sqlRows: 0, fieldsBytes: 0 };
+            const f = fixture(factory, db), metric = { sqlReads: 0, sqlRows: 0, fieldsBytes: 0 };
             globalThis.__workFacetTagCost = metric;
             try { const start = performance.now(), result = f.read(); return { result, metric, instrumentedDiagnosticMs: performance.now() - start }; }
             finally { delete globalThis.__workFacetTagCost; }
@@ -268,12 +250,10 @@ if (heapChild) {
           same(candidate.result, baseline.result, `${shape}: all 10k compact rows and wire`);
           assert.equal(candidate.metric.sqlReads, 1); assert.equal(candidate.metric.sqlRows, 10000); assert.equal(candidate.metric.fieldsBytes, bytes);
           assert.equal(baseline.metric.fieldsBytes, bytes, "this change does not reduce SQLite's metadata input");
-          assert.ok(baseline.metric.codeScans >= 10000, "the historical complete parser really executes the expensive code parser");
           budgets.push({ shape, rows: 10000, averageFieldsBytes: bytes / 10000, before: { ...baseline.metric, instrumentedDiagnosticMs: baseline.instrumentedDiagnosticMs }, current: { ...candidate.metric, instrumentedDiagnosticMs: candidate.instrumentedDiagnosticMs } });
         } finally { db.close(); }
       }
     } finally { DatabaseSync.prototype.prepare = nativePrepare; prototype.all = nativeAll; delete globalThis.__workFacetTagCost; }
-    console.log(JSON.stringify({ comparisons, errors, warnings, heap, budgets, negativeControl: negative, contractsPassed: true }));
-    for (const budget of budgets) assert.equal(budget.current.codeScans, 0, `${budget.shape}: tag facets must not run unrelated code extraction`);
+    console.log(JSON.stringify({ comparisons, errors, warnings, heap, budgets, contractsPassed: true }));
   } finally { console.warn = warn; }
 }

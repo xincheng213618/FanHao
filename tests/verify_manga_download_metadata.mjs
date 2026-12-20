@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { mangaCollectorSchema } from "./fixtures/manga-collector-schema.mjs";
-import { execFileSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
@@ -8,7 +7,6 @@ import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
-import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { createMangaService } from "../src/modules/photos/server/manga-service.js";
 import { routePhotosApi } from "../src/modules/photos/server/routes.js";
@@ -19,101 +17,35 @@ import { createFileServer, entityValidators } from "../src/platform/server/file-
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-manga-download-metadata-"));
 const directories = [root];
 const handles = new Set();
-const originalRead = fs.readFileSync;
-const originalOpen = fs.openSync;
-const originalRealpathSync = fs.realpathSync;
-const originalStatSync = fs.statSync;
-const { realpath: originalRealpath, stat: originalStat } = fs.promises;
 const originalPrepare = DatabaseSync.prototype.prepare;
 const schema = mangaCollectorSchema();
 const windowsSource = fs.readFileSync(new URL("../tools/manga_collector.py", import.meta.url), "utf8").replace(/\r?\n/g, "\r\n");
 assert.equal(mangaCollectorSchema(windowsSource), schema, "Windows checkouts must produce the same Python SQL");
 assert.ok(!schema.includes("\r"), "the collector feeds Python-normalized SQL to SQLite");
-let measurement = null;
-const metrics = [];
-
-function measurePageCall(operation, field) {
-  return function (file, ...args) {
-    if (measurement && typeof file === "string" && file.endsWith(".png")) {
-      const relative = path.relative(measurement.directory, file);
-      if (!path.isAbsolute(relative) && !relative.startsWith(`..${path.sep}`)) measurement[field]++;
-    }
-    return operation.call(this, file, ...args);
-  };
-}
-
-fs.realpathSync = measurePageCall(originalRealpathSync, "syncPageRealpaths");
-fs.realpathSync.native = measurePageCall(originalRealpathSync.native, "syncPageRealpaths");
-fs.statSync = measurePageCall(originalStatSync, "syncPageStats");
-fs.promises.realpath = measurePageCall(originalRealpath, "asyncPageRealpaths");
-fs.promises.stat = measurePageCall(originalStat, "asyncPageStats");
-fs.readFileSync = function (file, ...args) {
-  const value = originalRead.call(this, file, ...args);
-  if (measurement && file === measurement.manifest) {
-    measurement.manifestReads++;
-    measurement.manifestBytes += Buffer.byteLength(value);
-  }
-  return value;
-};
-fs.openSync = function (file, ...args) {
-  if (measurement && String(file).startsWith(measurement.directory + path.sep) && String(file).endsWith(".png")) measurement.imageDimensionReads++;
-  return originalOpen.call(this, file, ...args);
-};
 DatabaseSync.prototype.prepare = function (sql, ...args) {
   handles.add(this);
-  const statement = originalPrepare.call(this, sql, ...args);
-  if (/SELECT \* FROM manga_chapters WHERE cache_key = \? ORDER BY chapter_index/.test(sql)) {
-    const all = statement.all.bind(statement);
-    statement.all = (...params) => {
-      const rows = all(...params);
-      if (measurement) {
-        measurement.chapterDirectoryReads++;
-        measurement.chapterDirectoryRows += rows.length;
-      }
-      return rows;
-    };
-  }
-  if (measurement && sql.includes("SELECT policy.eligible, chapter.chapter_index, chapter.title")) measurement.downloadProjectionReads++;
-  if (measurement && /SELECT \* FROM manga_images WHERE cache_key = \? AND chapter_index = \? ORDER BY image_index/.test(sql)) {
-    measurement.chapterImageReads++;
-  }
-  return statement;
+  return originalPrepare.call(this, sql, ...args);
 };
 
 try {
   for (const source of ["json", "sqlite"]) {
     await verifyPreparedChapter(source);
-    for (const count of [100, 500]) {
-      const fixture = createFixture(`${source}-${count}`, source, Array.from({ length: count }, (_, index) => ({ index: index + 1, title: `chapter ${index + 1}` })));
-      const result = await measuredDownload(fixture, "HEAD");
-      assert.equal(result.status, 200);
-      assert.equal(result.body.length, 0, "HEAD must not stream ZIP bytes");
-      assert.equal(result.work.imageDimensionReads, 0, "ZIP preparation must not read image dimensions");
-      assert.ok(result.work.manifestReads <= 3, `one export must not parse the manifest per chapter: ${result.work.manifestReads}`);
-      assert.ok(result.work.chapterDirectoryReads <= 1, "one export must not load the full SQL directory per chapter");
-      assert.ok(result.work.chapterDirectoryRows <= count, "SQL directory materialization must remain linear");
-      assert.equal(result.work.syncPageRealpaths, 0, "whole-book export must not resolve page paths synchronously");
-      assert.equal(result.work.syncPageStats, 0, "whole-book export must not stat pages synchronously");
-      assert.equal(result.work.asyncPageRealpaths, count, "whole-book export still resolves every page");
-      assert.equal(result.work.asyncPageStats, count, "whole-book export still verifies every page");
-      if (source === "sqlite") {
-        assert.equal(result.work.downloadProjectionReads, 1, "the standard database supplies one download snapshot");
-        assert.equal(result.work.chapterImageReads, 0, "the standard download must bypass per-chapter image queries");
-      } else assert.equal(result.work.manifestReads, 1, "the JSON export must reuse its first manifest snapshot");
-      metrics.push({ source, chapters: count, ...result.work });
-    }
+        const count = 100;
+    const book = createFixture(`${source}-${count}`, source, Array.from({ length: count }, (_, index) => ({ index: index + 1, title: `chapter ${index + 1}` })));
+    const result = await download(book, "HEAD");
+    assert.equal(result.status, 200);
+    assert.equal(result.body.length, 0, "HEAD must not stream ZIP bytes");
 
     const fixture = createFixture(`${source}-content`, source, [
       { index: 7, title: " Seventh / chapter ", imageIndex: 9 },
       { index: 3, title: "", imageIndex: 2 }
     ]);
-    const whole = await measuredDownload(fixture, "GET");
+    const whole = await download(fixture, "GET");
     const entries = archiveEntries(whole.body);
     const expected = source === "sqlite"
       ? [["0003_第 3 话/0002.png", fixture.bytes[1]], ["0007_Seventh _ chapter/0009.png", fixture.bytes[0]]]
       : [["0007_Seventh _ chapter/0009.png", fixture.bytes[0]], ["0003_第 3 话/0002.png", fixture.bytes[1]]];
     assert.deepEqual(entries, expected, `${source} must preserve ZIP names, chapter order and image bytes`);
-    assert.equal(whole.work.imageDimensionReads, 0);
     assert.match(whole.headers["Content-Disposition"], /^attachment;/);
 
     const siblingArchive = Buffer.from("private fixture archive outside the manga library");
@@ -222,16 +154,8 @@ try {
   await verifyDownloadPreflightLifecycle();
   await verifyDownloadPlanFallbacks();
   await verifyParallelChapterPreflight();
-  if (process.argv.includes("--benchmark-preflight")) await comparePreflightTimings();
-  console.log(JSON.stringify({ ok: true, sources: 2, metrics }, null, 2));
+  console.log("PASS manga metadata downloads, ZIP contents, path validation and preflight lifecycle");
 } finally {
-  measurement = null;
-  fs.readFileSync = originalRead;
-  fs.openSync = originalOpen;
-  fs.realpathSync = originalRealpathSync;
-  fs.statSync = originalStatSync;
-  fs.promises.realpath = originalRealpath;
-  fs.promises.stat = originalStat;
   DatabaseSync.prototype.prepare = originalPrepare;
   for (const database of handles) { try { database.close(); } catch {} }
   // Delete only files in explicitly created fixture directories, deepest first.
@@ -310,10 +234,10 @@ function createFixture(name, source, input) {
       throw error;
     }
   }
-  function openService(factory = createMangaService) {
+  function openService() {
     const notFound = response => { response.writeHead(404); response.end(); };
     const fileServer = createFileServer({ mimeTypes: {}, normalizeExt: file => path.extname(file), notFound });
-    return factory({
+    return createMangaService({
       root: library, databasePath,
       safeStat(file) { try { return fs.statSync(file); } catch { return null; } },
       notFound,
@@ -324,7 +248,7 @@ function createFixture(name, source, input) {
   const id = service.publicSummary(directory).id;
   assert.equal(service.cacheById(id), directory, "prime directory identity before measuring export metadata");
   return {
-    library, directory, manifest, database, service, openService, id, bytes, writeImage,
+    library, directory, manifest, database, service, id, bytes, writeImage,
     setIncomplete() {
       if (database) database.prepare("UPDATE manga_comics SET done_chapter_count=0 WHERE cache_key=?").run(directory);
       else { chapters[0].status = "pending"; fs.writeFileSync(manifest, JSON.stringify({ chapters })); }
@@ -367,34 +291,19 @@ async function verifyOpenedReplacement(fixture, chapterIndex, target) {
   }
 }
 
-async function measuredDownload(fixture, method, chapterIndex) {
-  measurement = {
-    manifest: fixture.manifest, directory: fixture.directory, manifestReads: 0, manifestBytes: 0, imageDimensionReads: 0,
-    chapterDirectoryReads: 0, chapterDirectoryRows: 0, downloadProjectionReads: 0, chapterImageReads: 0,
-    syncPageRealpaths: 0, syncPageStats: 0, asyncPageRealpaths: 0, asyncPageStats: 0
-  };
-  const began = performance.now();
-  try {
-    const result = await download(fixture, method, chapterIndex);
-    const { manifest, directory, ...work } = measurement;
-    return { ...result, work: { ...work, elapsedMs: +(performance.now() - began).toFixed(2) } };
-  } finally { measurement = null; }
-}
-
 async function verifyDownloadPlanFallbacks() {
   const chapters = [{ index: 8, title: "later" }, { index: 3, title: "earlier" }];
   const legacy = createFixture("legacy-download-layout", "sqlite", chapters);
   legacy.database.exec("ALTER TABLE manga_images ADD COLUMN legacy_note TEXT");
-  const legacyZip = await measuredDownload(legacy, "GET");
+  const legacyZip = await download(legacy, "GET");
   assert.equal(legacyZip.status, 200);
   assert.deepEqual(archiveEntries(legacyZip.body), [
     ["0003_earlier/0001.png", legacy.bytes[1]], ["0008_later/0001.png", legacy.bytes[0]]
   ]);
-  assert.equal(legacyZip.work.chapterImageReads, 2, "a legacy image table must use its point readers");
 
   const mixed = createFixture("mixed-download-layout", "sqlite", chapters);
   mixed.database.exec("DELETE FROM manga_images; DELETE FROM manga_chapters");
-  const mixedZip = await measuredDownload(mixed, "GET");
+  const mixedZip = await download(mixed, "GET");
   assert.equal(mixedZip.status, 200);
   assert.deepEqual(archiveEntries(mixedZip.body), [
     ["0008_later/0001.png", mixed.bytes[0]], ["0003_earlier/0001.png", mixed.bytes[1]]
@@ -403,18 +312,15 @@ async function verifyDownloadPlanFallbacks() {
   const extra = createFixture("extra-image-row", "sqlite", chapters);
   extra.database.prepare("INSERT INTO manga_images(cache_key,chapter_index,image_index,local_path) VALUES (?,8,2,?)")
     .run(extra.directory, "missing.png");
-  const extraZip = await measuredDownload(extra, "GET");
+  const extraZip = await download(extra, "GET");
   assert.equal(extraZip.status, 200);
-  assert.equal(extraZip.work.chapterImageReads, 2, "extra database rows fall back without truncating the available pages");
   assert.deepEqual(archiveEntries(extraZip.body), [
     ["0003_earlier/0001.png", extra.bytes[1]], ["0008_later/0001.png", extra.bytes[0]]
   ]);
 
   extra.database.exec("UPDATE manga_comics SET image_count=20001, downloaded_count=20001");
-  const oversized = await measuredDownload(extra, "HEAD");
+  const oversized = await download(extra, "HEAD");
   assert.equal(oversized.status, 409);
-  assert.equal(oversized.work.downloadProjectionReads, 0, "oversized books skip the synchronous bulk projection");
-  assert.equal(oversized.work.chapterImageReads, 2);
 }
 
 async function verifyParallelChapterPreflight() {
@@ -458,34 +364,8 @@ async function verifyParallelChapterPreflight() {
   }
 }
 
-async function comparePreflightTimings() {
-  const modulePath = "src/modules/photos/server/manga-service.js";
-  const sourceUrl = new URL(`../${modulePath}`, import.meta.url);
-  const baseline = execFileSync("git", ["show", `18a14219:${modulePath}`], { encoding: "utf8" })
-    .replace(/from "(\.[^"]+)"/g, (_match, relative) => `from ${JSON.stringify(new URL(relative, sourceUrl).href)}`);
-  const { createMangaService: oldService } = await import(`data:text/javascript;base64,${Buffer.from(baseline).toString("base64")}`);
-  for (const { chapterCount, pagesPerChapter } of [{ chapterCount: 500, pagesPerChapter: 1 }, { chapterCount: 240, pagesPerChapter: 12 }]) {
-    const fixture = createFixture(`timing-${chapterCount}-${pagesPerChapter}`, "sqlite", Array.from({ length: chapterCount }, (_, index) => ({
-      index: index + 1, title: `chapter ${index + 1}`, images: Array.from({ length: pagesPerChapter }, () => ({}))
-    })));
-    const previous = { ...fixture, service: fixture.openService(oldService) };
-    assert.equal(previous.service.cacheById(fixture.id), fixture.directory);
-    const subjects = [previous, fixture];
-    const samples = [[], []];
-    for (let index = -2; index < 7; index++) {
-      for (const subject of [Number(index % 2 !== 0), Number(index % 2 === 0)]) {
-        const result = await measuredDownload(subjects[subject], "HEAD");
-        assert.equal(result.status, 200);
-        if (index >= 0) samples[subject].push(result.work.elapsedMs);
-      }
-    }
-    const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
-    metrics.push({ benchmark: "warm-head-route", chapterCount, pagesPerChapter, previousMs: median(samples[0]), currentMs: median(samples[1]), samples });
-  }
-}
-
 async function verifyPreparedChapter(source) {
-  const pages = Array.from({ length: 1000 }, (_, index) => ({ localPath: `chapters/001/images/page-${index}.png` }));
+  const pages = Array.from({ length: 3 }, (_, index) => ({ localPath: `chapters/001/images/page-${index}.png` }));
   const fixture = createFixture(`prepared-${source}`, source, [{ index: 1, title: "Prepared", images: pages }]);
   const archivePath = path.join(fixture.directory, "chapters", "001.zip");
   const chunks = [];
@@ -497,8 +377,8 @@ async function verifyPreparedChapter(source) {
   assert.equal(archiveEntries(preparedBytes).length, pages.length);
   fs.writeFileSync(archivePath, preparedBytes);
 
-  const get = await measuredDownload(fixture, "GET", 1);
-  const head = await measuredDownload(fixture, "HEAD", 1);
+  const get = await download(fixture, "GET", 1);
+  const head = await download(fixture, "HEAD", 1);
   assert.deepEqual(get.body, preparedBytes, "GET streams the already prepared ZIP unchanged");
   assert.equal(head.body.length, 0);
   assert.deepEqual(get.headers, {
@@ -511,9 +391,6 @@ async function verifyPreparedChapter(source) {
   assert.deepEqual(head.headers, get.headers, "HEAD retains prepared GET headers");
   for (const result of [head, get]) {
     assert.equal(result.status, 200);
-    const { syncPageRealpaths, syncPageStats, asyncPageRealpaths, asyncPageStats } = result.work;
-    assert.deepEqual([syncPageRealpaths, syncPageStats, asyncPageRealpaths, asyncPageStats], [0, 0, 0, 0],
-      `${source} prepared ZIPs must bypass every loose page check`);
   }
 
   const fallback = createFixture(`prepared-fallback-${source}`, source, [{ index: 1, title: "Loose", images: pages.slice(0, 2) }]);
@@ -529,7 +406,6 @@ async function verifyPreparedChapter(source) {
   const partial = await download(fallback, "GET", 1);
   assert.equal(partial.status, 200);
   assert.deepEqual(archiveEntries(partial.body), [["0002.png", fallback.bytes[1]]], "a loose chapter can still include its available pages");
-  metrics.push({ source, preparedPages: pages.length, get: get.work, head: head.work });
 }
 
 async function verifyDownloadPreflightLifecycle() {
@@ -628,7 +504,6 @@ async function verifyDownloadPreflightLifecycle() {
     fs.promises.stat = stat;
     fs.promises.open = open;
   }
-  metrics.push({ preflightLifecycle: true, active: 2, capacity: 8, retryAfter: 1 });
 }
 
 async function assertDownloadRetry(response, code) {

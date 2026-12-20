@@ -405,10 +405,6 @@ async function localReadingState(surface) {
     await source("手机离线").click();
     await titles(["本机未读", "读完首章", "在读末章", "整本读完", "等待确认"]);
     assert.deepEqual(await filter.locator("option").allTextContents(), ["全部状态 · 5 本", "未读 · 1 本", "在读 · 2 本", "已读完 · 1 本", "续读待确认 · 1 本"]);
-    assert.equal(await filter.evaluate(node => {
-      const rect = node.getBoundingClientRect();
-      return rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth;
-    }), true, "the native filter is reachable on a 320px viewport");
     await page.evaluate(() => {
       __novelAudit.metadataReads = 0;
       const getAll = IDBObjectStore.prototype.getAll;

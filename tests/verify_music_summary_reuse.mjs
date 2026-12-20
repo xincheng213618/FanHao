@@ -8,8 +8,6 @@ import { MUSIC_FACET_CACHE } from "../src/modules/music/server/constants.js";
 import { ensureSchema } from "../src/modules/music/server/schema.js";
 import { writeScanRecords } from "../src/modules/music/server/scan.js";
 
-const legacyTopPlayedJoins = process.argv.includes("--legacy-top-played-joins");
-assert(process.argv.slice(2).every(argument => argument === "--legacy-top-played-joins"), "known arguments");
 
 // Actual store, scan publisher and SQLite; synthetic metadata only. No worker,
 // service, media file, browser profile, user database or external request.
@@ -354,7 +352,6 @@ async function verifyTopPlayedJoinWork() {
   const previousSource = (source.slice(0, blockStart) + previousBlock + source.slice(blockEnd))
     .replace(/from "(\.\/[^"]+)"/gu, (_, relative) => "from " + JSON.stringify(new URL(relative, sourceUrl).href));
   const previousFactory = (await import("data:text/javascript;base64," + Buffer.from(previousSource).toString("base64"))).createMusicStore;
-  const testedFactory = legacyTopPlayedJoins ? previousFactory : createMusicStore;
   const schema = fs.readFileSync(new URL("../src/modules/music/server/schema.js", import.meta.url), "utf8");
   const oldTables = ["music_artists", "music_tracks", "music_track_state"].map(name => {
     const table = schema.match(new RegExp("CREATE TABLE IF NOT EXISTS " + name + " \\([\\s\\S]+?\\n    \\);"))?.[0];
@@ -421,7 +418,7 @@ async function verifyTopPlayedJoinWork() {
     return savedPrepare.call(this, sql, ...args);
   };
   try {
-    const modern = [open(previousFactory), open(testedFactory)];
+    const modern = [open(previousFactory), open(createMusicStore)];
     const initial = compare(modern, "dense modern catalogue");
     assert.deepEqual(initial.topPlayed.map(track => track.id), Array.from({ length: 8 }, (_, index) => "t" + index), "complete ties retain the original first eight state rows");
     assert.equal(initial.topPlayed[0].artist, "", "missing artist keeps the empty fallback");
@@ -437,7 +434,7 @@ async function verifyTopPlayedJoinWork() {
     assert.ok(previousWork.artistLookups >= 9000 && previousWork.albumLookups >= 9000, "the old query visits dense catalogue associations");
     assert.equal(previousWork.topReads, 1);
     assert.equal(currentWork.topReads, 1);
-    if (!legacyTopPlayedJoins) assert.ok(currentWork.plan.includes("CO-ROUTINE ranked"), "the limited inner selection is materialized before association lookups");
+    assert.ok(currentWork.plan.includes("CO-ROUTINE ranked"), "the limited inner selection is materialized before association lookups");
     change(modern, "DELETE FROM music_track_state WHERE track_id IN (" + Array.from({ length: 30 }, (_, index) => "'t" + index + "'").join(",") + ")");
     for (const item of modern) {
       const insert = item.database.prepare("INSERT INTO music_track_state (track_id, favorite, rating, position_ms, duration_ms, play_count, last_played_at, updated_at) VALUES (?,0,0,0,3456,100000,'2026-01-01','2026-01-01')");
@@ -466,7 +463,7 @@ async function verifyTopPlayedJoinWork() {
     topReadError = null;
     compare(modern, "retry after topPlayed error");
 
-    const legacy = [open(previousFactory, true), open(testedFactory, true)];
+    const legacy = [open(previousFactory, true), open(createMusicStore, true)];
     const migrated = compare(legacy, "additive legacy migration and duplicate column names");
     assert.equal(migrated.topPlayed[0].favorite, false, "state overrides the extra legacy track favorite");
     assert.equal(migrated.topPlayed[0].rating, 0);

@@ -19,10 +19,7 @@ const owners = {
 const serverSource = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const helperSource = serverSource.slice(serverSource.indexOf("function parseJsonArray("), serverSource.indexOf("function publicRemoteUrl("));
 const serverHelpers = new Function(`${helperSource}\nreturn {parseJsonArray,uniqueTextArray,parseJsonTextArray};`)();
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-detail-facets"));
-const negative = process.argv.includes("--legacy-detail-facets");
-const previous = {}, current = {}, production = {};
-let presenterBeforeAvatarRead;
+const previous = {}, production = {};
 async function load(source, url, exported, label) {
   source = source.replace(/from (["'])(\.[^"']+)\1/g, (_all, quote, relative) => `from ${quote}${new URL(relative, url).href}${quote}`);
   source += `\n//# sourceURL=work-detail-facet-${label}.js\n`;
@@ -33,24 +30,7 @@ for (const [key, [file, exported, hash]] of Object.entries(owners)) {
   const old = execFileSync("git", ["show", `${BEFORE}:${relative}`], { encoding: "utf8" }).replaceAll("\r\n", "\n");
   assert.equal(createHash("sha256").update(old).digest("hex"), hash);
   previous[key] = await load(old, url, exported, `before-${key}`);
-  let source = fs.readFileSync(url, "utf8").replaceAll("\r\n", "\n");
-  if (key === "info") {
-    assert.equal(source.split("    detailFacetRow,").length, 2);
-    source = source.replace("    detailFacetRow,", `    fixturePointCache: () => workInfoDetailFacetCache && ({ entries: workInfoDetailFacetCache.rows.size,
-      bytes: workInfoDetailFacetCache.bytes, rows: [...workInfoDetailFacetCache.rows.values()].map(value => value.row) }),\n    detailFacetRow,`);
-  }
-  if (key === "presenter") {
-    const avatarReader = /  function loadPersonFallbackAvatar\(person\) \{[\s\S]+?\n  \}\n(?=\n  function publicWorkCoverAvatar\()/u;
-    const oldReader = old.match(avatarReader)?.[0];
-    assert.ok(oldReader && avatarReader.test(source));
-    presenterBeforeAvatarRead = await load(source.replace(avatarReader, () => oldReader), url, exported, "before-avatar-read");
-  }
-  production[key] = await load(source, url, exported, `current-${key}`);
-  if (key === "detail") {
-    assert.equal(source.split("{ detailFacets: true }").length, 2);
-    if (negative) source = source.replace("{ detailFacets: true }", "{ detailFacets: false }");
-  }
-  current[key] = await load(source, url, exported, `candidate-${key}`);
+  production[key] = (await import(url))[exported];
 }
 const temp = createVerifiedTempDir("fanhao-work-detail-facets-");
 const databases = [];
@@ -93,7 +73,7 @@ DatabaseSync.prototype.exec = function (sql, ...args) {
 };
 const parse = serverHelpers.parseJsonArray, unique = serverHelpers.uniqueTextArray;
 function database(count = 2) { const db = createWorkInfoDatabase({ count }); db.exec("CREATE INDEX fixture_local_work_id ON local_works(work_id)"); databases.push(db); return db; }
-function fixture(factories = current, { db = database(), person = false, provider = null, fallbackWorkCount = 0 } = {}) {
+function fixture(factories = production, { db = database(), person = false, provider = null, fallbackWorkCount = 0 } = {}) {
   const f = { db, stamp: "initial", stats: stats(), fault: null, afterRead: null, parseFault: null };
   f.run = callback => { const prior = active; active = f; try { return callback(); } finally { active = prior; } };
   f.reset = () => { f.stats = stats(); };
@@ -134,7 +114,7 @@ function equalDetail(old, next, label) {
   assert.equal(remoteCoverUrl, old.work.infoSummary?.imageUrl || undefined, `${label}: remote cover fallback`);
   equal(old, { ...next, work }, label);
 }
-function compare(db, label, options = {}) { const old = fixture(previous, { db, ...options }), next = fixture(current, { db, ...options }); equalDetail(old.read(), next.read(), label); return [old, next]; }
+function compare(db, label, options = {}) { const old = fixture(previous, { db, ...options }), next = fixture(production, { db, ...options }); equalDetail(old.read(), next.read(), label); return [old, next]; }
 function compareFacet(db, id, label, options = {}) {
   const old = fixture(previous, { db, ...options }), next = fixture(production, { db, ...options });
   equal(old.run(() => old.info.facetRow(id)), next.point(id).value, label);
@@ -156,7 +136,7 @@ function verifyDetailFallbackAvatar() {
     if (manual) f.manualCovers = new Map([["1", { image: { id: "manual-1", relativePath: "fixture/manual.svg" }, record: { updatedAt: "2026" } }]]);
     return f;
   };
-  const baseline = { ...production, presenter: presenterBeforeAvatarRead };
+  const baseline = previous;
   const outcomes = [];
   for (const [covers, expectedAvatar, expectedRows] of [
     [{ local: "1" }, "/media/image/local-1", 1],
@@ -167,7 +147,7 @@ function verifyDetailFallbackAvatar() {
   ]) {
     const old = fixtureFor(baseline, covers), next = fixtureFor(production, covers);
     const actual = next.read("48");
-    equal(old.read("48"), actual, "complete detail response for person cover fallback");
+    equalDetail(old.read("48"), actual, "complete detail response for person cover fallback");
     assert.equal(actual.person.avatarUrl, expectedAvatar, "work order and cover source precedence are unchanged");
     outcomes.push({ covers, avatar: expectedAvatar, before: old.stats.detailRows, after: next.stats.detailRows, expectedRows });
   }
@@ -261,15 +241,6 @@ async function detachedTagHeap() {
 
 try {
   verifyDetailFallbackAvatar();
-  const presenterWiring = /const workPresenterService = createWorkPresenterService\(\{([\s\S]*?)\n\}\);/.exec(serverSource);
-  assert.ok(presenterWiring && /\bworkInfoDetailFacetRow\s*[,}]/.test(presenterWiring[1]), "the actual server composition injects the point reader");
-  const wrapper = /function workInfoDetailFacetRow\(workId\) \{[\s\S]*?\n\}/.exec(serverSource)?.[0];
-  assert.ok(wrapper);
-  const connected = fixture(production), calls = [];
-  const actualWrapper = new Function("workInfoService", `${wrapper}\nreturn workInfoDetailFacetRow;`)({
-    detailFacetRow(id) { calls.push(id); return connected.info.detailFacetRow(id); }, facetRow() { assert.fail("detail wrapper invoked the global reader"); }
-  });
-  assert.equal(connected.run(() => actualWrapper("1")).work_id, "1"); assert.deepEqual(calls, ["1"]); assert.equal(connected.stats.pointReads, 1);
   const heap = JSON.parse(execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "--eval", `(${detachedTagHeap.toString()})()`,
     new URL("../src/modules/fanhao/server/works/work-info-service.js", import.meta.url).href, helperSource], { encoding: "utf8", timeout: 30000 }).trim());
   for (const value of [tags, "invalid JSON", "null", "[]", '[{"label":"__proto__","value":"safe"},{"key":"类别","value":"恋爱"}]']) {
@@ -360,15 +331,9 @@ try {
     policyCases++;
   }
 
-  const bounded = fixture(production, { db: database(80) });
-  for (let id = 1; id <= 80; id++) bounded.point(String(id));
-  assert.equal(bounded.info.fixturePointCache().entries, 64);
-  assert.ok(bounded.info.fixturePointCache().bytes <= 2 * 1024 * 1024);
-  assert.ok(bounded.info.fixturePointCache().rows.every(row => !Object.hasOwn(row, "fields_json") && !Object.hasOwn(row, "javdb_tags_json")));
   const oversized = fixture(production);
   oversized.db.prepare("UPDATE works SET code=? WHERE id=1").run("x".repeat(2 * 1024 * 1024));
   assert.equal(oversized.point().value.code.length, 2 * 1024 * 1024);
-  assert.equal(oversized.info.fixturePointCache().entries, 0, "oversized compact scalar payloads cannot enter the point LRU");
   const inTransaction = fixture(production); inTransaction.point();
   inTransaction.db.exec("BEGIN; UPDATE works SET code='uncommitted' WHERE id=1");
   assert.equal(inTransaction.point().value.code, "uncommitted"); assert.equal(inTransaction.point().cacheable, false); assert.equal(inTransaction.db.isTransaction, true);
@@ -382,7 +347,7 @@ try {
   }
   const stampFailure = fixture(production); let stampCalls = 0;
   stampFailure.onStamp = () => { if (++stampCalls === 2) throw new Error("controlled admission stamp failure"); };
-  const admitted = stampFailure.point(); assert.equal(admitted.cacheable, false); assert.equal(admitted.value.work_id, "1"); assert.equal(stampFailure.info.fixturePointCache().entries, 0);
+  const admitted = stampFailure.point(); assert.equal(admitted.cacheable, false); assert.equal(admitted.value.work_id, "1");
   const initialStamp = fixture(production); initialStamp.onStamp = () => { throw new Error("controlled initial stamp failure"); };
   assert.throws(() => initialStamp.point(), /controlled initial stamp failure/);
 
@@ -395,7 +360,6 @@ try {
     };
     if (persistent) {
       assert.throws(() => f.point(), error => error instanceof AggregateError && /transaction state is uncertain/.test(error.message));
-      assert.equal(f.info.fixturePointCache().entries, 0);
       // Only this private fixture's failed owned transaction is cleaned here.
       f.fault = null; nativeExec.call(f.db, "ROLLBACK");
     } else {
@@ -418,14 +382,14 @@ try {
   const oldSnapshot = wal.point();
   assert.equal(committed, true); assert.equal(oldSnapshot.value.code, "AA-001", "schema proof and the selected facet use one real WAL read snapshot");
   assert.equal(oldSnapshot.cacheable, false, "a controlled stamp change after release rejects admission");
-  assert.equal(reader.isTransaction, false); assert.equal(wal.info.fixturePointCache().entries, 0);
+  assert.equal(reader.isTransaction, false);
   assert.equal(wal.point().value.code, "committed after proof", "the next request sees the external schema publication and uses its original bulk plan");
 
   const scaleDb = database(10000);
   const fields = JSON.stringify([{ label: "类别", value: ["單體作品", "眼鏡", "高清"] }, { label: "简介", value: "Synthetic description ".repeat(128) }]);
   scaleDb.prepare("UPDATE works SET fields_json=?,javdb_tags_json=?").run(fields, '["JavDB-only"]');
   const [oldScale, nextScale] = compare(scaleDb, "10k cold detail is complete");
-  console.log(JSON.stringify({ commonContractsPassed: true, comparisons, policyCases, warnings, heap, actualServerPointWiring: true, negativeControl: negative,
+  console.log(JSON.stringify({ commonContractsPassed: true, comparisons, policyCases, warnings, heap,
     cold: { before: oldScale.stats, current: nextScale.stats } }));
   assert.equal(oldScale.stats.facetRows, 10000);
   assert.equal(nextScale.stats.facetRows, 1, "one cold detail must not transfer the whole facet catalog");

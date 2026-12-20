@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
@@ -8,7 +7,6 @@ import { fileURLToPath } from "node:url";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
 
-assert(process.argv.slice(2).every(value => value === "--legacy-movie-bulk"), "known arguments");
 const project = fileURLToPath(new URL("../", import.meta.url));
 const paths = {
   metadata: "src/modules/media/server/gallery-metadata-service.js",
@@ -18,11 +16,10 @@ const hashes = {
   metadata: "e24a2f4c74c3b0a4539bf5ee3bb9eec65f3497d16e2adb5d2ff844d88bbfe0d4",
   library: "30bef6e506a38bda3e4ee7eca57b3b9ba435ecbdffaf3d6a4de89b2e2666b4d2"
 };
-const old = {}, sources = {};
+const old = {};
 for (const [kind, relative] of Object.entries(paths)) {
   old[kind] = execFileSync("git", ["show", `63c5fab243233e142cfd62c4eaf13812feb92405:${relative}`], { cwd: project, encoding: "utf8" }).replace(/\r\n/g, "\n");
   assert.equal(crypto.createHash("sha256").update(old[kind]).digest("hex"), hashes[kind], `fixed complete ${kind} owner`);
-  sources[kind] = fs.readFileSync(path.join(project, relative), "utf8").replace(/\r\n/g, "\n");
 }
 async function factory(kind, source) {
   const owner = new URL(paths[kind], new URL("../", import.meta.url));
@@ -31,10 +28,9 @@ async function factory(kind, source) {
   return module[kind === "metadata" ? "createGalleryMetadataService" : "createImageLibraryService"];
 }
 const previous = { metadata: await factory("metadata", old.metadata), library: await factory("library", old.library) };
-const slot = "  function beginMovieListRead() {";
-assert.equal(sources.metadata.split(slot).length, 2, "one optional movie read mechanism boundary");
-const fallbackSource = sources.metadata.replace(slot, `${slot}\n    return null; // Controlled complete bulk publication fallback.`);
-const current = { metadata: await factory("metadata", process.argv.includes("--legacy-movie-bulk") ? fallbackSource : sources.metadata), library: await factory("library", sources.library) };
+import { createGalleryMetadataService } from "../src/modules/media/server/gallery-metadata-service.js";
+import { createImageLibraryService } from "../src/modules/content-index/server/image-library-service.js";
+const current = { metadata: createGalleryMetadataService, library: createImageLibraryService };
 const temporary = createVerifiedTempDir("fanhao-movie-cold-projection-");
 const environments = [], originalPrepare = DatabaseSync.prototype.prepare, originalExec = DatabaseSync.prototype.exec, originalParse = JSON.parse;
 let work = null, fault = null, afterRead = null, comparisons = 0, errors = 0;
@@ -298,7 +294,6 @@ function verifyOpaqueProvidersAndHiddenColumns() {
 }
 function verifyOptionalFailuresAndSynchronousErrors() {
   const env = environment({ count: 13000 });
-  const disabled = process.argv.includes("--legacy-movie-bulk");
   const expected = normalized(env.before.library.itemsPayload(request({ sort: "size" })));
   const cases = [
     ["prepare", sql => /AS declaration/u.test(sql), "schema prepare"],
@@ -316,7 +311,7 @@ function verifyOptionalFailuresAndSynchronousErrors() {
     const stamp = env.after.metadata.listRevision("movie"); env.resetIndexReads();
     fault = { phase, matches, error: new Error(`synthetic ${label} failure`) };
     const actual = normalized(env.after.library.itemsPayload(request({ sort: "size" })));
-    assert.equal(Boolean(fault), disabled, `${label} targets the optional mechanism, not the established bulk fallback`); fault = null;
+    assert.equal(Boolean(fault), false, `${label} targets the optional mechanism, not the established bulk fallback`); fault = null;
     assert.deepEqual(actual, expected, label); assert.equal(JSON.stringify(actual), JSON.stringify(expected), label);
     assert.equal(env.indexReads, 1, "fallback reuses the one request's index instead of rescanning/refreshing");
     assert.equal(env.db.isTransaction, false, `${label} leaves no owned transaction behind`);

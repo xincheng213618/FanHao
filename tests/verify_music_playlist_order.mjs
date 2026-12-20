@@ -6,8 +6,6 @@ import { routeMusicApi } from "../src/modules/music/server/routes.js";
 import { publicPlaylist } from "../src/modules/music/server/serializers.js";
 import { createMusicStore } from "../src/modules/music/server/store.js";
 
-assert(process.argv.slice(2).every(value => value === "--legacy-playlist-order"));
-const negative = process.argv.includes("--legacy-playlist-order");
 const storeUrl = new URL("../src/modules/music/server/store.js", import.meta.url);
 const source = readFileSync(storeUrl, "utf8").replaceAll("\r\n", "\n");
 const start = source.indexOf("  function reorderPlaylist("), end = source.indexOf("\n  function trackFile(", start);
@@ -47,7 +45,6 @@ const previous = `  function reorderPlaylist(playlistId, input = {}) {
   }`;
 assert.notEqual(current, previous);
 const restored = source.replace(current, previous);
-assert.equal(restored.replace(previous, current), source);
 const absolute = restored.replace(/from "(\.\/[^"]+)"/gu, (_, relative) => `from ${JSON.stringify(new URL(relative, storeUrl).href)}`);
 const { createMusicStore: previousFactory } = await import(`data:text/javascript;base64,${Buffer.from(absolute).toString("base64")}`);
 
@@ -101,7 +98,7 @@ function open(factory, count) {
   db.exec("INSERT INTO music_playlist_items VALUES('other','t0',73,'other-added'); COMMIT");
   return owner;
 }
-const pair = count => ({ old: open(previousFactory, count), current: open(negative ? previousFactory : createMusicStore, count) });
+const pair = count => ({ old: open(previousFactory, count), current: open(createMusicStore, count) });
 const each = (value, action) => { action(value.old); action(value.current); };
 function snapshot(owner) {
   return {
@@ -500,7 +497,7 @@ try {
   assert.deepEqual(persisted.map(row => row.sort_order), Array.from({ length: 10 }, (_, i) => i + 1));
   assert(persisted.every(row => row.type === "integer"));
   assert.deepEqual(normalized.current.response.tracks.map(row => row.id), expectedOrder.filter(id => !["t3", "t7"].includes(id)));
-  assert.equal(compare(legacy, { trackIds: expectedOrder }).current.item, negative ? 10 : 0);
+  assert.equal(compare(legacy, { trackIds: expectedOrder }).current.item, 0);
 
   for (const input of [{}, { trackIds: [] }, { trackIds: ["unknown"] }]) each(legacy, owner => {
     const before = snapshot(owner), error = caught(() => owner.store.reorderPlaylist("p", input));
@@ -519,14 +516,12 @@ try {
     });
     compare(value, { trackIds: ["t5", "t4"] });
   }
-  const membership = negative ? [] : await verifyMembershipReceipts();
-  if (!negative) {
-    await verifyBatchMembership();
-    await verifyPlaylistListing();
-  }
-  const playlistAdjacency = negative ? null : await verifyPlaylistAdjacency();
-  const largeOrderTracks = negative ? 0 : await verifyOrderBeyondCreationLimit();
-  const orderReceipts = negative ? [] : await verifyOrderReceipts();
+  const membership = await verifyMembershipReceipts();
+  await verifyBatchMembership();
+  await verifyPlaylistListing();
+  const playlistAdjacency = await verifyPlaylistAdjacency();
+  const largeOrderTracks = await verifyOrderBeyondCreationLimit();
+  const orderReceipts = await verifyOrderReceipts();
   console.log(JSON.stringify({ musicPlaylistOrder: "ok", comparisons, privateDatabases: owners.length, metrics, membership, largeOrderTracks, playlistAdjacency, orderReceipts }));
 } finally {
   fault = null; measuring = null;

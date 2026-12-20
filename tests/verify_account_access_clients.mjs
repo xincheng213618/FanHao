@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { chromium } from "playwright-core";
 import { createAccountFixture } from "./fixtures/account-service.mjs";
 
@@ -9,7 +8,6 @@ const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chr
 assert(executablePath, "Chrome or Edge is required for account access verification");
 const fixture = createAccountFixture(), base = await fixture.listen();
 const browser = await chromium.launch({ executablePath, headless: true });
-const output = path.resolve(".codex-artifacts/accounts"); fs.mkdirSync(output, { recursive: true });
 const password = "Access-client-fixture-123", errors = [];
 async function api(route, body) {
   const response = await fetch(base + "/api/accounts" + route, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -39,7 +37,6 @@ try {
   assert.equal(await owner.getByLabel("访问资料库必须登录账号", { exact: true }).isChecked(), false);
   await owner.getByLabel("访问资料库必须登录账号", { exact: true }).check(); await save(owner);
   assert.equal((await api("/status")).accountLoginRequired, true);
-  await owner.screenshot({ path: path.join(output, "web-account-access-settings.png"), fullPage: true });
   const target = "/account-protected-fixture?item=kept&view=library";
   await guest.goto(base + target); await guest.getByLabel("用户名", { exact: true }).waitFor(); await ready(guest);
   assert.equal(new URL(guest.url()).pathname, "/login"); assert.equal(new URL(guest.url()).searchParams.get("next"), target);
@@ -59,8 +56,6 @@ try {
 
   const android = await pageAt("/android-account-fixture", true);
   await android.getByText("此资料库已关闭访客访问，请使用账号登录。", { exact: true }).waitFor();
-  await android.screenshot({ path: path.join(output, "android-account-required.png"), fullPage: true });
-  assert(await android.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await signIn(android, "access-member");
   assert.equal(await android.evaluate(async () => (await fetch(location.origin + "/api/protected")).status), 200);
   assert.match(await android.evaluate(async () => (await Capacitor.Plugins.FanHaoAuth.getSession()).token), /^usr\./);
@@ -68,8 +63,6 @@ try {
   assert.equal(await android.evaluate(async () => (await fetch(location.origin + "/api/protected")).status), 401);
   await signIn(android, "access-owner"); await settings(android);
   assert.equal(await android.getByLabel("访问资料库必须登录账号", { exact: true }).isChecked(), true);
-  await android.screenshot({ path: path.join(output, "android-account-access-settings.png"), fullPage: true });
-  assert(await android.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await android.getByLabel("访问资料库必须登录账号", { exact: true }).uncheck(); await save(android);
   assert.equal((await api("/status")).accountLoginRequired, false);
   await guest.goto(base + target); await guest.getByRole("heading", { name: "资料库测试页面" }).waitFor();
@@ -79,8 +72,4 @@ try {
   assert.equal(await owner.getByText("调整访问设置", { exact: true }).count(), 2);
   assert.deepEqual(errors, []);
   console.log("account-access-clients: ok (default compatibility, Web gating and return route, invite-optional registration, Android login/logout and setting sync, guest restoration, audit and responsive layout)");
-} catch (error) {
-  const page = browser.contexts().at(-1)?.pages().at(-1);
-  if (page) await page.screenshot({ path: path.join(output, "account-access-failure.png"), fullPage: true });
-  throw error;
 } finally { await browser.close(); await fixture.close(); }

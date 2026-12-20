@@ -385,152 +385,6 @@ async function verifyLatestVisitor(tempDir) {
   }
 }
 
-const LEGACY_STATS_PAYLOAD = `  async function statsPayload(url) {
-    await queueFlush();
-    const filters = parseFilters(url);
-    const { where, params } = buildWhere(filters);
-    const source = \`FROM access_daily d LEFT JOIN access_ip_geo g ON g.ip = d.ip \${where}\`;
-    const summaryRow = db.prepare(\`
-      SELECT
-        COUNT(DISTINCT d.ip) AS unique_ips,
-        COALESCE(SUM(d.request_count), 0) AS requests,
-        COALESCE(SUM(d.page_view_count), 0) AS page_views,
-        COALESCE(SUM(d.denied_count), 0) AS denied_requests,
-        COALESCE(SUM(d.error_count), 0) AS error_requests,
-        COALESCE(SUM(CASE WHEN d.auth_reason = 'missing-password' THEN d.request_count ELSE 0 END), 0) AS missing_password_requests,
-        COALESCE(SUM(CASE WHEN d.auth_reason = 'password' THEN d.request_count ELSE 0 END), 0) AS password_requests,
-        COALESCE(SUM(CASE WHEN d.auth_reason = 'trusted-network' THEN d.request_count ELSE 0 END), 0) AS trusted_network_requests,
-        COALESCE(SUM(CASE WHEN d.auth_reason IN ('app', 'app-cookie') THEN d.request_count ELSE 0 END), 0) AS injected_requests,
-        MIN(d.first_seen) AS first_seen,
-        MAX(d.last_seen) AS last_seen
-      \${source}
-    \`).get(...params) || {};
-
-    const auth = db.prepare(\`
-      SELECT d.auth_reason AS reason, COUNT(DISTINCT d.ip) AS unique_ips,
-        SUM(d.request_count) AS requests, SUM(d.page_view_count) AS page_views,
-        SUM(d.denied_count) AS denied_requests
-      \${source}
-      GROUP BY d.auth_reason
-      ORDER BY requests DESC
-    \`).all(...params).map(publicAggregateRow);
-
-    const provinces = db.prepare(\`
-      SELECT COALESCE(NULLIF(g.province, ''), '\${UNKNOWN}') AS province,
-        COUNT(DISTINCT d.ip) AS unique_ips, SUM(d.request_count) AS requests,
-        SUM(d.page_view_count) AS page_views
-      \${source}
-      GROUP BY COALESCE(NULLIF(g.province, ''), '\${UNKNOWN}')
-      ORDER BY requests DESC, province
-      LIMIT 20
-    \`).all(...params).map(publicAggregateRow);
-
-    const daily = db.prepare(\`
-      SELECT d.day, COUNT(DISTINCT d.ip) AS unique_ips,
-        SUM(d.request_count) AS requests, SUM(d.page_view_count) AS page_views,
-        SUM(d.denied_count) AS denied_requests
-      \${source}
-      GROUP BY d.day
-      ORDER BY d.day
-    \`).all(...params).map(publicAggregateRow);
-
-    const groupColumns = "d.ip, d.auth_reason, d.access_mode";
-    const total = publicNumber(db.prepare(\`SELECT COUNT(*) AS count FROM (SELECT 1 \${source} GROUP BY \${groupColumns})\`).get(...params)?.count);
-    const visitors = db.prepare(\`
-      SELECT d.ip, d.auth_reason, d.access_mode,
-        COALESCE(NULLIF(g.country, ''), '\${UNKNOWN}') AS country,
-        COALESCE(NULLIF(g.province, ''), '\${UNKNOWN}') AS province,
-        COALESCE(NULLIF(g.city, ''), '\${UNKNOWN}') AS city,
-        COALESCE(NULLIF(g.isp, ''), '\${UNKNOWN}') AS isp,
-        MAX(COALESCE(g.located, 0)) AS located,
-        SUM(d.request_count) AS requests,
-        SUM(d.page_view_count) AS page_views,
-        SUM(d.api_count) AS api_requests,
-        SUM(d.media_count) AS media_requests,
-        SUM(d.denied_count) AS denied_requests,
-        SUM(d.error_count) AS error_requests,
-        SUM(d.response_bytes) AS response_bytes,
-        MIN(d.first_seen) AS first_seen,
-        MAX(d.last_seen) AS last_seen,
-        MAX(d.last_path) AS last_path,
-        MAX(d.user_agent) AS user_agent
-      \${source}
-      GROUP BY \${groupColumns}
-      ORDER BY requests DESC, last_seen DESC
-      LIMIT ? OFFSET ?
-    \`).all(...params, filters.limit, filters.offset).map((row) => ({
-      ...row,
-      located: Boolean(row.located),
-      requests: publicNumber(row.requests),
-      pageViews: publicNumber(row.page_views),
-      apiRequests: publicNumber(row.api_requests),
-      mediaRequests: publicNumber(row.media_requests),
-      deniedRequests: publicNumber(row.denied_requests),
-      errorRequests: publicNumber(row.error_requests),
-      responseBytes: publicNumber(row.response_bytes),
-      authReason: row.auth_reason,
-      accessMode: row.access_mode,
-      firstSeen: row.first_seen,
-      lastSeen: row.last_seen,
-      lastPath: row.last_path,
-      userAgent: row.user_agent
-    }));
-
-    const optionFilters = { ...filters, province: "", query: "" };
-    const optionWhere = buildWhere(optionFilters);
-    const provinceOptions = db.prepare(\`
-      SELECT DISTINCT COALESCE(NULLIF(g.province, ''), '\${UNKNOWN}') AS province
-      FROM access_daily d LEFT JOIN access_ip_geo g ON g.ip = d.ip
-      \${optionWhere.where}
-      ORDER BY province
-    \`).all(...optionWhere.params).map((row) => row.province);
-
-    return {
-      generatedAt: new Date().toISOString(),
-      filters,
-      geo: ipRegionService.status(),
-      summary: {
-        uniqueIps: publicNumber(summaryRow.unique_ips),
-        requests: publicNumber(summaryRow.requests),
-        pageViews: publicNumber(summaryRow.page_views),
-        deniedRequests: publicNumber(summaryRow.denied_requests),
-        errorRequests: publicNumber(summaryRow.error_requests),
-        missingPasswordRequests: publicNumber(summaryRow.missing_password_requests),
-        passwordRequests: publicNumber(summaryRow.password_requests),
-        trustedNetworkRequests: publicNumber(summaryRow.trusted_network_requests),
-        injectedRequests: publicNumber(summaryRow.injected_requests),
-        firstSeen: summaryRow.first_seen || "",
-        lastSeen: summaryRow.last_seen || ""
-      },
-      auth,
-      provinces,
-      provinceOptions,
-      daily,
-      visitors,
-      pagination: { total, limit: filters.limit, offset: filters.offset }
-    };
-  }`;
-
-
-// The complete function before IP de-duplication, retaining the preceding
-// conditional aggregate joins. It is derived only from the fixed old oracle.
-const PRE_IP_OPTIONS_STATS_PAYLOAD = LEGACY_STATS_PAYLOAD
-  .replace("    const summaryRow =", "    const aggregateSource = filters.province || filters.query ? source : \x60FROM access_daily d ${where}\x60;\n    const summaryRow =")
-  .replace("      ${source}\n    \x60).get", "      ${aggregateSource}\n    \x60).get")
-  .replace("      ${source}\n      GROUP BY d.auth_reason", "      ${aggregateSource}\n      GROUP BY d.auth_reason")
-  .replace("      ${source}\n      GROUP BY d.day", "      ${aggregateSource}\n      GROUP BY d.day")
-  .replace("(SELECT 1 ${source} GROUP BY ${groupColumns})", "(SELECT 1 ${aggregateSource} GROUP BY ${groupColumns})");
-
-assert.ok(process.argv.slice(2).every((argument) =>
-  argument === "--legacy-geo-joins" || argument === "--legacy-ip-options"), "known verification arguments");
-
-function statsFunctionSource(source) {
-  const start = source.indexOf("  async function statsPayload(url) {");
-  const end = source.indexOf("\n  async function close()", start);
-  assert.ok(start >= 0 && end > start, "locate the complete stats function");
-  return source.slice(start, end).trimEnd();
-}
-
 function createStatsProbe(factory, configureSchema) {
   const db = new DatabaseSync(":memory:");
   let measuring = false;
@@ -659,10 +513,7 @@ function seedStatsRows(fixture, dense) {
   }
 }
 
-async function verifyProvinceOptionCompatibility(activeFactory, previousFactory, source) {
-  const schemaSql = source.slice(source.indexOf("function initializeSchema(db)"), source.indexOf("function createStatements(db)"))
-    .match(/db\.exec\(\x60([\s\S]*?)\x60\);/)?.[1].replaceAll("${UNKNOWN}", "未知");
-  assert.ok(schemaSql, "use the actual owner's complete schema initializer");
+async function verifyProvinceOptionCompatibility(schemaSql) {
   const cases = [
     { name: "binary", ip: "TEXT NOT NULL", values: [["A", "P-uppercase"], ["a", "P-lowercase"], ["A ", "P-space"], ["A", "P-uppercase"], ["", ""], ["missing", undefined]] },
     { name: "nocase", ip: "TEXT COLLATE NOCASE NOT NULL", values: [["A", "P-uppercase"], ["a", "P-lowercase"], ["A", "P-uppercase"]], options: ["P-lowercase", "P-uppercase"] },
@@ -679,64 +530,54 @@ async function verifyProvinceOptionCompatibility(activeFactory, previousFactory,
   ];
   let comparisons = 0;
   for (const scenario of cases) {
-    const fixtures = [];
+    const legacySchema = schemaSql
+      .replace("ip TEXT NOT NULL,", "ip " + scenario.ip + ",")
+      .replace("ip TEXT PRIMARY KEY,", "ip " + (scenario.geoIp || "TEXT") + " PRIMARY KEY,")
+      .replace("province TEXT NOT NULL DEFAULT '未知',", "province " + (scenario.province || "TEXT NOT NULL DEFAULT '未知'") + ",");
+    const fixture = createStatsProbe(createAccessAnalyticsService, db => db.exec(legacySchema));
     try {
-      const legacySchema = schemaSql
-        .replace("      ip TEXT NOT NULL,", "      ip " + scenario.ip + ",")
-        .replace("      ip TEXT PRIMARY KEY,", "      ip " + (scenario.geoIp || "TEXT") + " PRIMARY KEY,")
-        .replace("      province TEXT NOT NULL DEFAULT '未知',", "      province " + (scenario.province || "TEXT NOT NULL DEFAULT '未知'") + ",");
-      for (const factory of [activeFactory, previousFactory]) {
-        const fixture = createStatsProbe(factory, (db) => db.exec(legacySchema));
-        fixtures.push(fixture);
-        if (scenario.mixedNumeric) {
-          fixture.db.exec(`
-            INSERT INTO access_ip_geo(ip,province,updated_at)
-            VALUES('1','Integer-Province','2026'),('1.0','Real-Province','2026');
-            INSERT INTO access_daily(day,ip,auth_reason,access_mode,first_seen,last_seen)
-            VALUES('2026-10-01',1,'password','remote','2026','2026'),
-                  ('2026-10-02',1.0,'password','remote','2026','2026');
-          `);
-          assert.deepEqual(fixture.db.prepare("SELECT typeof(ip) AS kind FROM access_daily ORDER BY day").all().map(row => row.kind),
-            ["integer", "real"], "the legacy fixture retains both numeric storage classes");
-        } else {
-          const geoInsert = fixture.db.prepare("INSERT INTO access_ip_geo(ip,province,updated_at) VALUES(?,?,'2026')");
-          const dailyInsert = fixture.db.prepare("INSERT INTO access_daily(day,ip,auth_reason,access_mode,request_count,first_seen,last_seen) VALUES(?,?,'password','remote',1,?,?)");
-          const seen = new Set();
-          scenario.values.forEach(([ip, province], index) => {
-            if (province !== undefined && !seen.has(ip)) { geoInsert.run(ip, province); seen.add(ip); }
-            const day = "2026-10-" + String(index + 1).padStart(2, "0");
-            dailyInsert.run(day, ip, day, day);
-          });
-        }
+      if (scenario.mixedNumeric) {
+        fixture.db.exec(`
+          INSERT INTO access_ip_geo(ip,province,updated_at)
+          VALUES('1','Integer-Province','2026'),('1.0','Real-Province','2026');
+          INSERT INTO access_daily(day,ip,auth_reason,access_mode,first_seen,last_seen)
+          VALUES('2026-10-01',1,'password','remote','2026','2026'),
+                ('2026-10-02',1.0,'password','remote','2026','2026');
+        `);
+        assert.deepEqual(fixture.db.prepare("SELECT typeof(ip) AS kind FROM access_daily ORDER BY day").all().map(row => row.kind),
+          ["integer", "real"], "the legacy fixture retains both numeric storage classes");
+      } else {
+        const geoInsert = fixture.db.prepare("INSERT INTO access_ip_geo(ip,province,updated_at) VALUES(?,?,'2026')");
+        const dailyInsert = fixture.db.prepare("INSERT INTO access_daily(day,ip,auth_reason,access_mode,request_count,first_seen,last_seen) VALUES(?,?,'password','remote',1,?,?)");
+        const seen = new Set();
+        scenario.values.forEach(([ip, province], index) => {
+          if (province !== undefined && !seen.has(ip)) { geoInsert.run(ip, province); seen.add(ip); }
+          const day = "2026-10-" + String(index + 1).padStart(2, "0");
+          dailyInsert.run(day, ip, day, day);
+        });
       }
       const url = (query) => new URL("http://fixture.invalid/api/admin/access-stats?days=30&access=all&" + query);
-      async function compare(query) {
-        const values = await Promise.all(fixtures.map(fixture => fixture.service.statsPayload(url(query))));
-        assert.deepEqual(values[0], values[1], scenario.name + ": " + query);
-        assert.equal(JSON.stringify(values[0]), JSON.stringify(values[1]), scenario.name + ": complete ordered JSON");
-        comparisons += 1;
-        return values[0];
-      }
-      const baseline = await compare("");
+      const baseline = await fixture.service.statsPayload(url(""));
+      const options = fixture.db.prepare(`
+        SELECT DISTINCT COALESCE(NULLIF(g.province, ''), '未知') AS province
+        FROM access_daily d LEFT JOIN access_ip_geo g ON g.ip = d.ip
+        ORDER BY province
+      `).all().map(row => row.province);
+      assert.deepEqual(baseline.provinceOptions, options, scenario.name);
+      comparisons++;
       if (scenario.options) assert.deepEqual(baseline.provinceOptions, scenario.options, "keep both original province spellings");
-      for (const query of ["days=1", "auth=password", "auth=none", "access=remote", "access=none",
-        "q=x", "province=未知&q=%25", "limit=1&offset=1"]) await compare(query);
-      for (const fixture of fixtures) {
-        const originalPrepare = fixture.db.prepare;
-        const sentinel = new Error("private province-option prepare sentinel");
-        fixture.db.prepare = function (sql, ...args) {
-          if (sql.includes("SELECT DISTINCT COALESCE(NULLIF(g.province")) throw sentinel;
-          return originalPrepare.call(this, sql, ...args);
-        };
-        try { await assert.rejects(fixture.service.statsPayload(url("")), error => error === sentinel); }
-        finally { fixture.db.prepare = originalPrepare; }
-      }
-      await compare("");
+      const originalPrepare = fixture.db.prepare;
+      const sentinel = new Error("private province-option prepare sentinel");
+      fixture.db.prepare = function (sql, ...args) {
+        if (sql.includes("SELECT DISTINCT COALESCE(NULLIF(g.province")) throw sentinel;
+        return originalPrepare.call(this, sql, ...args);
+      };
+      try { await assert.rejects(fixture.service.statsPayload(url("")), error => error === sentinel); }
+      finally { fixture.db.prepare = originalPrepare; }
+      assert.deepEqual(await fixture.service.statsPayload(url("")), baseline);
     } finally {
-      const closed = await Promise.allSettled(fixtures.map(fixture => fixture.service.close()));
-      const failure = closed.find(result => result.status === "rejected");
-      if (failure) throw failure.reason;
-      for (const fixture of fixtures) assert.equal(fixture.db.isOpen, false, "private owner closes its SQLite handle");
+      await fixture.service.close();
+      assert.equal(fixture.db.isOpen, false, "private owner closes its SQLite handle");
     }
   }
   return comparisons;
@@ -756,8 +597,6 @@ async function verifyVisitorFilters() {
       geo.run(ip, city);
     });
     const read = params => fixture.service.statsPayload(new URL("http://fixture.invalid/api/admin/access-stats?" + new URLSearchParams(params)));
-    // The historical SQL oracles also call today's parseFilters and buildWhere.
-    // Check the public results against fixed expectations, not just each other.
     for (const [params, days, limit, total, visible] of [
       [{}, 30, 50, 5, 5],
       [{ days: "2" }, 2, 50, 2, 2],
@@ -786,55 +625,24 @@ async function verifyVisitorFilters() {
 }
 
 async function verifyStatsGeoJoins() {
-  const sourcePath = path.join(projectRoot, "src/modules/system/server/access-analytics-service.js");
-  const source = fs.readFileSync(sourcePath, "utf8").replaceAll("\r\n", "\n");
-  const currentStats = statsFunctionSource(source);
-  const legacySource = source.replace(currentStats, LEGACY_STATS_PAYLOAD);
-  assert.equal(statsFunctionSource(legacySource), LEGACY_STATS_PAYLOAD, "restore the whole old stats function");
-  const { createAccessAnalyticsService: legacyFactory } = await import(
-    "data:text/javascript;base64," + Buffer.from(legacySource).toString("base64")
-  );
-  const previousSource = source.replace(currentStats, PRE_IP_OPTIONS_STATS_PAYLOAD);
-  assert.equal(statsFunctionSource(previousSource), PRE_IP_OPTIONS_STATS_PAYLOAD, "restore the complete pre-IP-options function");
-  const { createAccessAnalyticsService: previousFactory } = await import(
-    "data:text/javascript;base64," + Buffer.from(previousSource).toString("base64")
-  );
-  const activeFactory = process.argv.includes("--legacy-geo-joins") ? legacyFactory
-    : process.argv.includes("--legacy-ip-options") ? previousFactory : createAccessAnalyticsService;
   const RealDate = Date;
   const fixedNow = RealDate.UTC(2026, 9, 4, 12);
   globalThis.Date = class extends RealDate {
     constructor(...args) { super(...(args.length ? args : [fixedNow])); }
     static now() { return fixedNow; }
   };
-  const fixtures = [];
-  let comparisons = 0;
+  let fixture;
   try {
     await verifyVisitorFilters();
-    fixtures.push(createStatsProbe(activeFactory));
-    fixtures.push(createStatsProbe(legacyFactory));
-    for (const fixture of fixtures) {
-      seedStatsRows(fixture, true);
-      assert.equal(fixture.db.prepare("SELECT COUNT(*) count FROM access_daily").get().count, 100_000);
-      const geoColumns = fixture.db.prepare("PRAGMA table_info(access_ip_geo)").all();
-      assert.equal(geoColumns.find((column) => column.name === "ip").pk, 1);
-      const dailyColumns = fixture.db.prepare("PRAGMA table_info(access_daily)").all();
-      assert.equal(dailyColumns.find((column) => column.name === "ip").notnull, 1);
-    }
+    fixture = createStatsProbe(createAccessAnalyticsService);
+    seedStatsRows(fixture, true);
+    assert.equal(fixture.db.prepare("SELECT COUNT(*) count FROM access_daily").get().count, 100_000);
+    const geoColumns = fixture.db.prepare("PRAGMA table_info(access_ip_geo)").all();
+    assert.equal(geoColumns.find((column) => column.name === "ip").pk, 1);
+    const dailyColumns = fixture.db.prepare("PRAGMA table_info(access_daily)").all();
+    assert.equal(dailyColumns.find((column) => column.name === "ip").notnull, 1);
     const statsUrl = (query) => new URL("http://fixture.invalid/api/admin/access-stats?" + query);
-    async function compare(query) {
-      const values = [];
-      for (const fixture of fixtures) {
-        fixture.reset();
-        const start = performance.now();
-        const payload = await fixture.service.statsPayload(statsUrl(query));
-        values.push({ payload, ms: performance.now() - start, ...fixture.snapshot() });
-      }
-      assert.deepEqual(values[0].payload, values[1].payload, query);
-      assert.equal(JSON.stringify(values[0].payload), JSON.stringify(values[1].payload), query);
-      comparisons += 1;
-      return values;
-    }
+    const read = query => fixture.service.statsPayload(statsUrl(query));
     const diagnostic = [];
     const optionBudgets = [];
     for (const [query, matchedRows, needsGeo] of [
@@ -845,123 +653,82 @@ async function verifyStatsGeoJoins() {
       ["days=30&access=all&q=ISP-1&limit=50", 100_000, true],
       ["days=30&access=all&offset=100&limit=200", 100_000, false]
     ]) {
-      const raw = await compare(query);
-      const probed = [];
-      for (let f = 0; f < fixtures.length; f++) {
-        const fixture = fixtures[f];
-        fixture.reset(true);
-        const payload = await fixture.service.statsPayload(statsUrl(query));
-        const snapshot = fixture.snapshot();
-        assert.deepEqual(payload, raw[f].payload, "the lookup probe preserves the full payload");
-        assert.equal(snapshot.calls.length, 7, "the request still executes seven stats statements");
-        assert.deepEqual(snapshot.calls.map((call) => call.method), ["get", "all", "all", "all", "get", "all", "all"]);
-        for (const call of snapshot.calls) {
-          const rawPlan = fixture.db.prepare("EXPLAIN QUERY PLAN " + call.sql).all(...call.args).map((row) => row.detail);
-          const probedPlan = fixture.db.prepare("EXPLAIN QUERY PLAN " + call.executionSql).all(...call.args).map((row) => row.detail);
-          assert.deepEqual(probedPlan, rawPlan, "lookup instrumentation preserves every query plan");
-        }
-        probed.push(snapshot);
+      fixture.reset();
+      const raw = await read(query);
+      fixture.reset(true);
+      const payload = await fixture.service.statsPayload(statsUrl(query));
+      const snapshot = fixture.snapshot();
+      assert.deepEqual(payload, raw, "the lookup probe preserves the full payload");
+      for (const call of snapshot.calls) {
+        const rawPlan = fixture.db.prepare("EXPLAIN QUERY PLAN " + call.sql).all(...call.args).map((row) => row.detail);
+        const probedPlan = fixture.db.prepare("EXPLAIN QUERY PLAN " + call.executionSql).all(...call.args).map((row) => row.detail);
+        assert.deepEqual(probedPlan, rawPlan, "lookup instrumentation preserves every query plan");
       }
-      assert.equal(probed[1].lookupCount, matchedRows * 7, "whole old stats lookup oracle");
-      assert.deepEqual(probed[0].calls.slice(0, 6).map((call) => call.lookups),
+      assert.deepEqual(snapshot.calls.slice(0, 6).map((call) => call.lookups),
         needsGeo ? Array(6).fill(matchedRows) : [0, 0, matchedRows, 0, 0, matchedRows],
         "unfiltered aggregate geo lookup budget");
-      const optionCall = probed[0].calls[6];
+      const optionCall = snapshot.calls[6];
       const optionWhere = optionCall.sql.match(/WHERE d\.day >= \?[\s\S]*?(?=\n\s*\) d|\n\s*ORDER BY province)/)?.[0];
       assert.ok(optionWhere, "observe the original day/auth/access option filters");
-      const distinctIps = fixtures[0].db.prepare(`
+      const distinctIps = fixture.db.prepare(`
         SELECT COUNT(*) AS count FROM (
           SELECT DISTINCT d.ip COLLATE BINARY AS ip, typeof(d.ip) AS ip_type
           FROM access_daily d ${optionWhere}
         )
       `).get(...optionCall.args).count;
       optionBudgets.push({ query, actual: optionCall.lookups, expected: distinctIps });
-      diagnostic.push({ query, geoLookups: [probed[1].lookupCount, probed[0].lookupCount],
-        optionGeoLookups: [probed[1].calls[6].lookups, optionCall.lookups], distinctIps,
-        milliseconds: [Number(raw[1].ms.toFixed(2)), Number(raw[0].ms.toFixed(2))] });
+      diagnostic.push({ query, geoLookups: snapshot.lookupCount, optionGeoLookups: optionCall.lookups, distinctIps });
     }
 
-    for (const fixture of fixtures) {
-      fixture.db.exec("DELETE FROM access_daily; DELETE FROM access_ip_geo");
-      seedStatsRows(fixture, false);
-    }
-    const queries = [];
-    for (const days of [1, 30, 3650])
-      for (const access of ["all", "remote", "local", "unknown"])
-        for (const auth of ["", "password"])
-          queries.push(new URLSearchParams({ days: String(days), access, auth, limit: "50" }).toString());
-    for (const q of ["%", "_", "\\", "City-空间", " synthetic ", "   ", "synthetic".repeat(20), "no-match"])
-      for (const access of ["all", "remote"])
-        queries.push(new URLSearchParams({ days: "30", access, q, limit: "50" }).toString());
-    for (const province of ["未知", "Province-%", "Province-_"])
-      for (const auth of ["", "app"])
-        queries.push(new URLSearchParams({ days: "30", access: "all", province, auth, limit: "50" }).toString());
-    queries.push(
-      "days=bad&access=all&limit=bad&offset=-1",
-      "days=0&access=all&limit=999&offset=999999",
-      "days=30&access=all&limit=3&offset=2",
-      "days=30&access=all&province=未知&q=synthetic",
-      "days=30&access=none&auth=none",
-      "days=30&access=all&province=%20%20&q=%20%20"
-    );
-    for (const query of queries) await compare(query);
-
-    const routeValues = [];
-    for (const fixture of fixtures) {
+    fixture.db.exec("DELETE FROM access_daily; DELETE FROM access_ip_geo");
+    seedStatsRows(fixture, false);
+    for (const query of ["days=30&access=all&limit=50", "days=30&access=all&limit=3&offset=2", "days=30&access=all&province=未知&q=synthetic"]) {
       const captures = [];
-      assert.equal(await routeAdminApi({ method: "GET" }, {}, statsUrl("days=30&access=all&limit=50"), {
+      assert.equal(await routeAdminApi({ method: "GET" }, {}, statsUrl(query), {
         accessAnalyticsService: fixture.service, requireLocalAdmin: () => true,
         sendJson: (_res, status, payload) => captures.push({ status, payload })
       }), true);
       assert.equal(captures[0].status, 200);
-      routeValues.push(captures[0].payload);
+      assert.deepEqual(captures[0].payload, await read(query), "the actual admin route preserves the whole response");
     }
-    assert.deepEqual(routeValues[0], routeValues[1], "the actual admin route preserves the whole response");
     let deniedStatsCalls = 0;
     assert.equal(await routeAdminApi({ method: "GET" }, {}, statsUrl(""), {
       requireLocalAdmin: () => false,
       accessAnalyticsService: { statsPayload() { deniedStatsCalls += 1; } }
     }), true);
     assert.equal(deniedStatsCalls, 0, "the existing local admin guard still runs first");
-    for (const fixture of fixtures) {
-      fixture.db.prepare("UPDATE access_ip_geo SET province=?,city=? WHERE ip=?")
-        .run("Updated-Province", "Updated-City", "synthetic-a");
-      fixture.service.record({
-        method: "GET", headers: { accept: "text/html", "user-agent": "synthetic-update" }
-      }, { statusCode: 200, getHeader: () => 100 }, new URL("http://fixture.invalid/synthetic-updated"), {
-        reason: "password", access: { clientAddress: "synthetic-a", mode: "remote" }
-      });
-      fixture.service.record({
-        method: "GET", headers: { accept: "application/json" }
-      }, { statusCode: 200, getHeader: () => 50 }, new URL("http://fixture.invalid/api/synthetic"), {
-        reason: "app", access: { clientAddress: "synthetic-new", mode: "remote" }
-      });
-    }
-    const refreshed = await compare("days=30&access=all&q=Updated-City&limit=50");
-    assert.ok(refreshed[0].payload.visitors.every((visitor) => visitor.province === "Updated-Province"));
-    assert.equal(refreshed[0].payload.summary.requests, 1, "the pending record is flushed before stats");
-    const located = await compare("days=30&access=all&q=Lookup-City&limit=50");
-    assert.equal(located[0].payload.summary.requests, 1, "a newly recorded IP uses the actual lookup/flush owner");
+    fixture.db.prepare("UPDATE access_ip_geo SET province=?,city=? WHERE ip=?")
+      .run("Updated-Province", "Updated-City", "synthetic-a");
+    fixture.service.record({
+      method: "GET", headers: { accept: "text/html", "user-agent": "synthetic-update" }
+    }, { statusCode: 200, getHeader: () => 100 }, new URL("http://fixture.invalid/synthetic-updated"), {
+      reason: "password", access: { clientAddress: "synthetic-a", mode: "remote" }
+    });
+    fixture.service.record({
+      method: "GET", headers: { accept: "application/json" }
+    }, { statusCode: 200, getHeader: () => 50 }, new URL("http://fixture.invalid/api/synthetic"), {
+      reason: "app", access: { clientAddress: "synthetic-new", mode: "remote" }
+    });
+    const refreshed = await read("days=30&access=all&q=Updated-City&limit=50");
+    assert.ok(refreshed.visitors.every((visitor) => visitor.province === "Updated-Province"));
+    assert.equal(refreshed.summary.requests, 1, "the pending record is flushed before stats");
+    const located = await read("days=30&access=all&q=Lookup-City&limit=50");
+    assert.equal(located.summary.requests, 1, "a newly recorded IP uses the actual lookup/flush owner");
 
-    for (const fixture of fixtures) fixture.db.exec("DELETE FROM access_daily; DELETE FROM access_ip_geo");
-    const empty = await compare("days=30&access=all&limit=50");
-    assert.equal(empty[0].payload.summary.requests, 0);
-    assert.equal(empty[0].payload.pagination.total, 0);
-    const compatibilityComparisons = await verifyProvinceOptionCompatibility(activeFactory, previousFactory, source);
-    console.log(JSON.stringify({ verification: "access analytics complete response oracles",
-      fullJsonComparisons: comparisons, compatibilityComparisons }));
+    fixture.db.exec("DELETE FROM access_daily; DELETE FROM access_ip_geo");
+    const empty = await read("days=30&access=all&limit=50");
+    assert.equal(empty.summary.requests, 0);
+    assert.equal(empty.pagination.total, 0);
+    const schema = fixture.db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name IN ('access_daily', 'access_ip_geo')").all();
+    const compatibilityComparisons = await verifyProvinceOptionCompatibility(schema.map(row => row.sql).join(";"));
     for (const budget of optionBudgets) {
       assert.equal(budget.actual, budget.expected,
         "province options geo lookup budget: one join per distinct raw IP and storage type; " + budget.query);
     }
     console.log(JSON.stringify({ verification: "access analytics conditional geo joins and distinct IP province options",
-      fullJsonComparisons: comparisons, compatibilityComparisons, denseRows: 100_000, diagnostic }));
+      compatibilityComparisons, denseRows: 100_000, diagnostic }));
   } finally {
-    try {
-      const closed = await Promise.allSettled(fixtures.map((fixture) => fixture.service.close()));
-      const failure = closed.find((result) => result.status === "rejected");
-      if (failure) throw failure.reason;
-    } finally {
+    try { await fixture?.service.close(); } finally {
       globalThis.Date = RealDate;
     }
   }

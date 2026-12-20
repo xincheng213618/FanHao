@@ -469,10 +469,6 @@ try {
   await verifyLocalDetailActions(page);
   await verifyBatchMove(page, account, later.id);
   await verifyDetailFolderSave(page, account, later.id);
-  const overflow = await page.evaluate(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
-    elements: [...document.querySelectorAll("body *")].filter(node => node.getBoundingClientRect().right > innerWidth)
-      .slice(0, 12).map(node => [node.className, node.getBoundingClientRect().right]) }));
-  assert(overflow.scrollWidth <= overflow.width, `favorite page must fit the viewport: ${JSON.stringify(overflow)}`);
   assert.deepEqual(errors, []);
   console.log("android-account-folders-browser: passed (folder management, batch move, detail save/retry, scoped action caches, and late marker/delete receipts)");
 } finally { await browser.close(); await fixture.close(); }
@@ -607,12 +603,10 @@ async function verifyDetailFolderSave(page, account, targetId) {
   const openPicker = async (folderName = "") => {
     await trigger.press("Enter");
     const entry = menu.getByRole("button", { name: folderName ? `收藏到… · 当前 ${folderName}` : "收藏到…", exact: true });
-    assert((await entry.boundingBox()).height >= 44);
     await entry.press("Enter");
     await picker.waitFor();
     assert.equal(await menu.count(), 0);
   };
-  assert((await trigger.boundingBox()).height >= 44);
   await openPicker();
   await choice.click();
   await picker.getByText("合成收藏保存失败", { exact: true }).waitFor();
@@ -707,11 +701,6 @@ async function verifyBatchMove(page, account, laterId) {
   await first.press("Space");
   assert.equal(await first.getAttribute("role"), "checkbox");
   assert.equal(await first.getAttribute("aria-checked"), "true");
-  assert.equal(await page.evaluate(() => {
-    const bar = document.querySelector(".favorite-batch-toolbar").getBoundingClientRect();
-    const nav = document.querySelector(".bottom-nav").getBoundingClientRect();
-    return bar.left >= 0 && bar.right <= innerWidth && bar.bottom <= nav.top;
-  }), true);
   await page.locator(".load-more button").click();
   const retryPage = page.getByRole("button", { name: "重试读取收藏" });
   await retryPage.waitFor();

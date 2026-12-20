@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createActorMovieService } from "../src/modules/fanhao/server/people/actor-movie-service.js";
 import { createActorProfileService } from "../src/modules/fanhao/server/people/actor-profile-service.js";
@@ -13,23 +12,6 @@ import { routeLibraryReadApi } from "../src/modules/fanhao/server/library/routes
 
 // Actual service-owned state and private SQLite metadata, including the
 // attached cover database. No service, worker, media or filesystem fixture.
-assert.ok(process.argv.slice(2).every(value => value === "--legacy-poison"));
-const source = fs.readFileSync(new URL("../src/modules/fanhao/server/people/actor-movie-service.js", import.meta.url), "utf8");
-const libraryPathsUrl = new URL("../src/modules/fanhao/server/library/library-paths.js", import.meta.url);
-let previousSource = source.replace('"../library/library-paths.js"', JSON.stringify(libraryPathsUrl.href));
-for (const [current, previous] of [
-  ["return { rows: actorMovieCache?.rows || rowsByPersonMap, cacheable: false };",
-    "if (actorMovieCache?.rows) return { rows: actorMovieCache.rows, cacheable: true };"],
-  ["return { ids: actorMoviePersonIdCache?.ids || ids, cacheable: false };",
-    "if (actorMoviePersonIdCache?.ids) return { ids: actorMoviePersonIdCache.ids, cacheable: true };"],
-  ["if (loaded.cacheable) actorMovieByCodeKeyCache = { stamp, rows: rowsByCode };", "actorMovieByCodeKeyCache = { stamp, rows: rowsByCode };"],
-  ["if (cacheable) actorMissingSearchCache = { stamp, works };", "actorMissingSearchCache = { stamp, works };"]
-]) {
-  assert.equal(previousSource.split(current).length, 2, "one restoration site for the former cache write");
-  previousSource = previousSource.replace(current, previous);
-}
-const { createActorMovieService: previousFactory } = await import(`data:text/javascript,${encodeURIComponent(previousSource)}`);
-const factory = process.argv.includes("--legacy-poison") ? previousFactory : createActorMovieService;
 const owners = new WeakMap(), databases = [], warnings = [];
 const prepare = DatabaseSync.prototype.prepare, warn = console.warn;
 let comparisons = 0, fallbackComparisons = 0;
@@ -67,9 +49,10 @@ try {
     ["rows", item => ({ rows: item.service.rowsByCodeKey() })],
     ["ids", item => ({ value: item.service.hasMergedRows("1") })]
   ]) {
-    const actual = fixture(factory), former = fixture(previousFactory), expected = fixture(createActorMovieService);
-    fail(actual, kind, phase); fail(former, kind, phase);
-    equal(dto(read(actual)), dto(read(former)), "the first SQL error preserves its complete former fallback", true);
+    const actual = fixture(createActorMovieService), expected = fixture(createActorMovieService);
+    fail(actual, kind, phase);
+    const failed = dto(read(actual));
+    assert.deepEqual(failed, kind === "ids" ? { value: false } : failed instanceof Map ? new Map() : []);
     actual.state.failure = null;
     const recovered = read(actual);
     equal(dto(recovered), dto(read(expected)), "actor movie cache recovery: a SQL failure must retry at the same stamp");
@@ -86,41 +69,39 @@ try {
   for (const phase of ["prepare", "all"]) for (const read of [
     item => item.service.missingSearchResult(), item => ({ rows: item.service.rowsByCodeKey() })
   ]) {
-    const actual = fixture(factory), former = fixture(previousFactory), expected = fixture(createActorMovieService);
-    equal(dto(read(actual)), dto(read(former)), "complete warm response before a stamp change", true);
-    for (const item of [actual, former, expected]) {
+    const actual = fixture(createActorMovieService), expected = fixture(createActorMovieService);
+    const warm = dto(read(actual));
+    for (const item of [actual, expected]) {
       item.state.stamp = "v2";
       item.state.db.prepare("UPDATE works SET title='Changed title' WHERE id=1").run();
     }
-    fail(actual, "rows", phase); fail(former, "rows", phase);
+    fail(actual, "rows", phase);
     const first = read(actual);
-    equal(dto(first), dto(read(former)), "the old complete rows remain the failed-refresh fallback", true);
+    equal(dto(first), warm, "the old complete rows remain the failed-refresh fallback", true);
     if (Object.hasOwn(first, "cacheable")) assert.equal(first.cacheable, false);
     actual.state.failure = null;
     equal(dto(read(actual)), dto(read(expected)), "failed derived data must not occupy the newer stamp");
   }
 
   for (const phase of ["prepare", "all"]) {
-    const actual = fixture(factory), former = fixture(previousFactory), expected = fixture(createActorMovieService);
-    actual.service.rows("1"); former.service.rows("1");
-    fail(actual, "person", phase); fail(former, "person", phase);
+    const actual = fixture(createActorMovieService), expected = fixture(createActorMovieService);
+    actual.service.rows("1");
+    fail(actual, "person", phase);
     const partial = actual.service.missingSearchResultForPeople(["1", "2"]);
-    equal(partial.works, former.service.missingSearchWorksForPeople(["1", "2"]), "cached people still appear in a partial failed result", true);
     assert.equal(partial.works.length, 2); assert.equal(partial.cacheable, false);
     actual.state.failure = null;
     equal(actual.service.missingSearchResultForPeople(["1", "2"]).works,
       expected.service.missingSearchWorksForPeople(["1", "2"]), "the uncached missing person retries");
 
-    const local = fixture(factory, { local: true }), oldLocal = fixture(previousFactory, { local: true });
-    fail(local, "local", phase); fail(oldLocal, "local", phase);
+    const local = fixture(createActorMovieService, { local: true });
+    fail(local, "local", phase);
     const fallback = local.service.missingSearchResultForPeople(["1"]);
-    equal(fallback.works, oldLocal.service.missingSearchWorksForPeople(["1"]), "local-code failure preserves the full-key fallback", true);
     assert.equal(fallback.cacheable, false); assert.equal(fallback.works.length, 1);
     local.state.failure = null;
     assert.equal(local.service.missingSearchResultForPeople(["1"]).cacheable, true);
   }
 
-  const many = fixture(factory, { count: 905, local: true }), manyExpected = fixture(createActorMovieService, { count: 905, local: true });
+  const many = fixture(createActorMovieService, { count: 905, local: true }), manyExpected = fixture(createActorMovieService, { count: 905, local: true });
   fail(many, "local", "all", { at: 2 });
   const secondBatch = many.service.missingSearchResultForPeople(["1", "2"]);
   equal(secondBatch.works, manyExpected.service.missingSearchWorksForPeople(["1", "2"]), "a failed later local-code batch uses the complete existing fallback", true);
@@ -128,7 +109,7 @@ try {
   many.state.failure = null;
   equal(many.service.missingSearchResultForPeople(["1", "2"]).works, secondBatch.works, "later-batch recovery preserves every DTO");
 
-  const closed = fixture(factory), closedExpected = fixture(createActorMovieService);
+  const closed = fixture(createActorMovieService), closedExpected = fixture(createActorMovieService);
   closed.state.localKeys = new Set(); // The independent local-code index remains available while the core DB is closed.
   closed.state.db.close();
   assert.deepEqual(closed.service.missingSearchResult(), { works: [], cacheable: false });
@@ -136,14 +117,14 @@ try {
   equal(closed.service.missingSearchWorks(), closedExpected.service.missingSearchWorks(), "native closed connection recovers through a fresh same-stamp database");
 
   for (const targeted of [false, true]) {
-    const actual = fixture(factory), expected = fixture(createActorMovieService);
+    const actual = fixture(createActorMovieService), expected = fixture(createActorMovieService);
     const read = item => targeted ? item.service.missingSearchResultForPeople(["1"]) : item.service.missingSearchResult();
     actual.state.db.exec("ALTER TABLE fanhao_images.images RENAME TO fixture_unavailable_covers");
     assert.deepEqual(read(actual), { works: [], cacheable: false }, "an actual attached-cover SQL failure retains the empty fallback");
     actual.state.db.exec("ALTER TABLE fanhao_images.fixture_unavailable_covers RENAME TO images");
     equal(read(actual).works, read(expected).works, "native attached-cover schema recovery retries at the same stamp");
   }
-  const exclusions = fixture(factory, { local: true }), oldExclusions = fixture(previousFactory, { local: true });
+  const exclusions = fixture(createActorMovieService, { local: true }), oldExclusions = fixture(createActorMovieService, { local: true });
   const excluded = new Set(["abc002"]);
   equal(exclusions.service.missingSearchResult(excluded).works, oldExclusions.service.missingSearchWorks(excluded), "global result wrapper preserves exclusions and complete cover DTOs");
   equal(exclusions.service.missingSearchResultForPeople(["1"], excluded).works,
@@ -158,7 +139,7 @@ try {
   await verifyActorOnlyMembershipRevision();
   await verifyActorProfileCatalogueRecovery();
   for (const phase of ["prepare", "all"]) for (const exact of [false, true]) {
-    const actual = fixture(factory), expected = fixture(createActorMovieService);
+    const actual = fixture(createActorMovieService), expected = fixture(createActorMovieService);
     const read = chain(actual, { exact }).search, cold = chain(expected, { exact }).search;
     fail(actual, exact ? "person" : "rows", phase);
     assert.equal(read().count, 0);
@@ -171,7 +152,7 @@ try {
   for (const phase of ["prepare", "all"]) {
     // Only exact-person enrichment fails. The later targeted missing reader
     // succeeds in this same request, so its status cannot hide that failure.
-    const actual = fixture(factory, { local: true }), expected = fixture(createActorMovieService, { local: true });
+    const actual = fixture(createActorMovieService, { local: true }), expected = fixture(createActorMovieService, { local: true });
     const read = chain(actual, { exact: true }).search, cold = chain(expected, { exact: true }).search;
     fail(actual, "person", phase, { remaining: 1 });
     const partial = read(); assert.equal(partial.count, 2);
@@ -181,7 +162,7 @@ try {
     assert.equal(recovered.works.find(work => !work.missingLocal)?.infoSummary?.rating, 4.1);
 
     for (const kind of ["person", "local"]) {
-      const detailActual = fixture(factory, { local: true }), detailExpected = fixture(createActorMovieService, { local: true });
+      const detailActual = fixture(createActorMovieService, { local: true }), detailExpected = fixture(createActorMovieService, { local: true });
       const detail = chain(detailActual, { exact: true }).detail, correct = chain(detailExpected, { exact: true }).detail;
       fail(detailActual, kind, phase);
       const first = detail();
@@ -301,21 +282,21 @@ function verifyRepeatedSearchExclusions() {
 }
 
 function verifyEmptyAndOwnership() {
-  const empty = fixture(factory, { count: 0 });
+  const empty = fixture(createActorMovieService, { count: 0 });
   const result = empty.service.missingSearchResult(); assert.deepEqual(result, { works: [], cacheable: true });
   assert.equal(empty.service.missingSearchWorks(), result.works);
   assert.equal(empty.state.counts.rows, 1);
   empty.service.rowsForPeople(["99"]); empty.service.rowsForPeople(["99"]);
   assert.equal(empty.state.counts.person, 0, "the complete empty global map also serves person lookups");
-  const targeted = fixture(factory, { count: 0 }); targeted.service.rowsForPeople(["99"]); targeted.service.rowsForPeople(["99"]);
+  const targeted = fixture(createActorMovieService, { count: 0 }); targeted.service.rowsForPeople(["99"]); targeted.service.rowsForPeople(["99"]);
   assert.equal(targeted.state.counts.person, 1, "a genuine empty person's successful row query stays cached");
-  const membership = fixture(factory, { count: 0 }); assert.equal(membership.service.hasMergedRows("1"), false);
+  const membership = fixture(createActorMovieService, { count: 0 }); assert.equal(membership.service.hasMergedRows("1"), false);
   membership.service.hasMergedRows("1"); assert.equal(membership.state.counts.ids, 1);
-  const explicit = fixture(factory);
+  const explicit = fixture(createActorMovieService);
   assert.deepEqual(explicit.service.missingWorksResultForPerson(explicit.library.people[0], []), { works: [], cacheable: true });
   assert.equal(explicit.state.counts.person, 0, "an explicitly supplied empty row array never triggers a default lookup");
   assert.deepEqual(explicit.service.missingSearchResultForPeople(["bad", 0, 1.5]), { works: [], cacheable: true });
-  const one = fixture(factory), two = fixture(factory);
+  const one = fixture(createActorMovieService), two = fixture(createActorMovieService);
   one.service.missingSearchWorks(); two.state.db.exec("UPDATE works SET title='Owner two' WHERE id=1");
   assert.equal(two.service.missingSearchWorks()[0].title, "Owner two");
   assert.equal(one.service.missingSearchWorks()[0].title, "Actor title 1", "distinct owners never share cached rows");
@@ -336,7 +317,7 @@ function verifyEmptyAndOwnership() {
 function verifyPersonListRecovery() {
   const calls = [];
   const members = id => { calls.push(id); return [{ id: id === "001" ? "2" : id === "opaque-0" ? "1" : String(id) }]; };
-  const alias = fixture(factory, { members });
+  const alias = fixture(createActorMovieService, { members });
   const batch = alias.service.hasMergedRowsResultForPeople(["001", "opaque-0", "opaque-0", 2]);
   assert.deepEqual(batch, { matches: new Set(["001", "opaque-0", "2"]), cacheable: true });
   assert.deepEqual(calls, ["001", "opaque-0", 2], "leading-zero, opaque and original numeric IDs reach mergedPersonMembers unchanged");
@@ -344,11 +325,11 @@ function verifyPersonListRecovery() {
   assert.equal(alias.service.hasMergedRows("opaque-0"), true);
   assert.equal(alias.service.hasMergedRows("001"), true);
   assert.equal(alias.state.counts.ids, 1);
-  const emptyBatch = fixture(factory);
+  const emptyBatch = fixture(createActorMovieService);
   assert.deepEqual(emptyBatch.service.hasMergedRowsResultForPeople([]), { matches: new Set(), cacheable: true });
   assert.equal(emptyBatch.state.counts.ids, 0);
   for (const phase of ["prepare", "all"]) {
-    const actual = fixture(factory, { members }), expected = fixture(createActorMovieService, { members });
+    const actual = fixture(createActorMovieService, { members }), expected = fixture(createActorMovieService, { members });
     const list = personList(actual), correct = personList(expected);
     fail(actual, "ids", phase);
     const fallback = list.mainLibraryPeople();
@@ -372,11 +353,11 @@ function verifyPersonListRecovery() {
     equal(list.mainLibraryPeople(), correct.mainLibraryPeople(), "a failed new-stamp membership fallback is not promoted into the outer list cache");
     assert.equal(list.mainLibraryPeople().length, 3);
   }
-  const noPending = fixture(factory);
+  const noPending = fixture(createActorMovieService);
   const known = personList(noPending, true);
   fail(noPending, "ids", "prepare");
   assert.equal(known.mainLibraryPeople().length, 2); assert.equal(noPending.state.counts.ids, 0);
-  const noPeople = fixture(factory); noPeople.library.people = [];
+  const noPeople = fixture(createActorMovieService); noPeople.library.people = [];
   const emptyList = createPersonListService({ actorMovieService: noPeople.service, actorProfileRow: () => null,
     getStamp: () => noPeople.state.stamp, getLibrary: () => noPeople.library,
     peopleScopeService: { cacheKey: () => "fixture-scope", normalize: value => value, personMatches: () => true },

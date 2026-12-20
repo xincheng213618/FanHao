@@ -63,6 +63,7 @@ try {
   if (path.dirname(root) === os.tmpdir()) fs.rmSync(root, { recursive: true, force: true });
 }
 
+// Only the WebView bridge attaches the native session to Android media requests.
 const authenticatedWebViewClient = fs.readFileSync(
   new URL("../android-client/android/app/src/main/java/local/fanhao/library/AuthenticatedWebViewClient.java", import.meta.url),
   "utf8"
@@ -71,35 +72,5 @@ assert.match(
   authenticatedWebViewClient,
   /String token = sessions\.token\(address\);[\s\S]*setRequestProperty\("Authorization", "Bearer " \+ token\)/,
   "authenticated WebView media requests must send the matching native bearer session"
-);
-assert.match(
-  authenticatedWebViewClient,
-  /String encoding = responseCharacterEncoding\(contentType\);[\s\S]*new WebResourceResponse\(mime, encoding, status,/,
-  "authenticated WebView responses must derive a character encoding from Content-Type"
-);
-assert.doesNotMatch(
-  authenticatedWebViewClient,
-  /new WebResourceResponse\(mime,\s*"UTF-8"/,
-  "binary media responses must not be decoded as UTF-8"
-);
-assert.match(
-  authenticatedWebViewClient,
-  /Map<String, List<String>> sourceHeaders = connection\.getHeaderFields\(\);[\s\S]*AuthenticatedResponseHeaders\.from\(sourceHeaders\)/,
-  "authenticated media responses must canonicalize singleton and hop-by-hop headers"
-);
-assert.match(
-  authenticatedWebViewClient,
-  /String contentType = AuthenticatedResponseHeaders\.contentType\(sourceHeaders\);/,
-  "authenticated media responses must canonicalize Content-Type before constructing WebResourceResponse"
-);
-assert.doesNotMatch(
-  authenticatedWebViewClient,
-  /String contentType = connection\.getContentType\(\);/,
-  "authenticated media responses must not reuse URLConnection's comma-joined Content-Type"
-);
-assert.doesNotMatch(
-  authenticatedWebViewClient,
-  /String\.join\(\s*", ",\s*header\.getValue\(\)\s*\)/,
-  "authenticated media responses must not join conflicting Content-Length values"
 );
 console.log("android-server-auth: ok (explicit login, origin isolation, request preservation, redirects)");

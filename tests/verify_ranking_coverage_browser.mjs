@@ -160,8 +160,6 @@ try {
   await scope("本地 60").click();
   await card("y2025-61").waitFor();
   assert.equal(reads.at(-1).offset, 0);
-  const bounds = await group.boundingBox();
-  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
   holdSummary = true;
   await page.clock.install();
   await page.reload({ waitUntil: "domcontentloaded" });

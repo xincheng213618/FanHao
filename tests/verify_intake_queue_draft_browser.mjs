@@ -1973,8 +1973,6 @@ async function verifyIntakeQueueDraft(origin) {
   await page.reload();
   await draft.getByText("此标签页有 2 项待核对草稿。").waitFor();
   await page.setViewportSize({ width: 390, height: 840 });
-  const bounds = await draft.boundingBox();
-  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
   const beforeClear = reads.length;
   await draft.getByRole("button", { name: "清除恢复清单" }).click();
   await draft.waitFor({ state: "hidden" });

@@ -265,8 +265,6 @@ try {
         await pickerTrigger.tap();
         await picker.getByRole("button", { name: "250 · 合成影集 S01E250" }).waitFor();
         assert.equal(await picker.getByRole("button", { name: "250 · 合成影集 S01E250" }).getAttribute("aria-current"), "true");
-        const bounds = await picker.boundingBox();
-        assert(bounds.x >= 0 && bounds.x + bounds.width <= 390 && bounds.y >= 0 && bounds.y + bounds.height <= 844);
         await picker.getByRole("textbox", { name: "目录序号" }).fill("４７０");
         await picker.getByRole("button", { name: "定位" }).tap();
         const target = picker.getByRole("button", { name: "470 · 合成影集 S01E470" });

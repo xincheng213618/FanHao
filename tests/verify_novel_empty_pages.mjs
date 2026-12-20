@@ -34,11 +34,9 @@ const searchTailChoice = "? prepareRecentBookPage(database, pageSql, limit, offs
 assert.equal(currentSource.split(recentPageChoice).length, 2);
 assert.equal(currentSource.split(searchTailChoice).length, 2);
 const unrankedFactory = await factoryFromSource(currentSource.replace(recentPageChoice, "? null : null").replace(searchTailChoice, "? null : null"));
-assert.ok(process.argv.slice(2).every(value => ["--legacy", "--legacy-zero-only"].includes(value)));
-const factory = process.argv.includes("--legacy") ? previousFactory : process.argv.includes("--legacy-zero-only") ? zeroOnlyFactory : createNovelStore;
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-novel-empty-pages-"));
 const dbPath = path.join(temporary, "private.sqlite");
-const current = factory({ dbPath }), previous = previousFactory({ dbPath }), zeroOnly = zeroOnlyFactory({ dbPath });
+const current = createNovelStore({ dbPath }), previous = previousFactory({ dbPath }), zeroOnly = zeroOnlyFactory({ dbPath });
 const countFirst = countFirstFactory({ dbPath });
 const unranked = unrankedFactory({ dbPath });
 const originalPrepare = DatabaseSync.prototype.prepare;

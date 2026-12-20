@@ -377,8 +377,7 @@ async function verifyVersionedAvatarTransfers() {
     let expectedBytes = Buffer.alloc(4 * 1024 * 1024, 73);
     db.prepare("INSERT INTO fanhao_images.actor_profile_image_staging VALUES ('avatar-v1', 1, 'sha', ?, 'image/png', 'actor_profiles', '2026-10-13')").run(expectedBytes);
     client = createMediaBlobWorkerClient({ dbPath: corePath, imageDbPath: imagePath, WorkerCtor: CountingWorker });
-    const optimizedStore = process.argv.includes("--legacy-avatar-blobs") ? { actorAvatarVersion: client.actorAvatarVersion } : client;
-    const optimized = imageService(optimizedStore);
+    const optimized = imageService(client);
     const legacy = imageService({ actorAvatarVersion: client.actorAvatarVersion });
     const inline = imageService(undefined, { getCoreDb: () => db });
     services.push(optimized, legacy, inline);

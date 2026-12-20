@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:http";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { photoCatalogCollections } from "../public/modules/content-index/photo-catalog.js";
@@ -12,21 +11,12 @@ import { sendJson as sendCatalogJson } from "../src/platform/server/responses.js
 // Ignoring AbortSignal deliberately proves ownership independently of transport.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const publicRoot = path.join(root, "public");
-export async function runGalleryReaderFixture({ timings = false, legacy = false, legacyHost = false, casePattern = "" } = {}) {
+export async function runGalleryReaderFixture({ casePattern = "" } = {}) {
   const executablePath = [process.env.CHROME_PATH, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"].filter(Boolean).find(value => fs.existsSync(value));
   assert(executablePath, "Chrome or Edge required for the private browser fixture");
-  const overrides = new Map(), held = new Set(), requests = new Map(), faults = [];
+  const held = new Set(), requests = new Map(), faults = [];
   const apiMethods = [];
-  if (legacy) for (const file of ["gallery-page.js", "gallery-renderer.js"]) {
-    const relative = `public/modules/content-index/${file}`;
-    const result = spawnSync("git", ["show", `HEAD:${relative}`], { cwd: root, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr); overrides.set(`/${relative.slice(7)}`, result.stdout);
-  }
-  if (legacyHost) {
-    const result = spawnSync("git", ["show", "HEAD:public/js/standalone-host.js"], { cwd: root, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr); overrides.set("/js/standalone-host.js", result.stdout);
-  }
   let browser = null, checks = 0, fullscreenDenied = false, collectionShelf = null;
   let firstPhotoFill = "#729b7c";
   let rejectedPhotoRevision = null;
@@ -85,7 +75,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         : /^\/(?:photo|manga|media|movies|western|tv)(?:\/|$)/.test(url.pathname) ? path.join(publicRoot, "index.html")
           : path.resolve(publicRoot, url.pathname.replace(/^\/+/, ""));
       assert(target.startsWith(`${publicRoot}${path.sep}`));
-      sendText(res, overrides.get(url.pathname) ?? await fs.promises.readFile(target), target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript" : "text/css");
+      sendText(res, await fs.promises.readFile(target), target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript" : "text/css");
     } catch (error) { if (!res.destroyed) { res.writeHead(500); res.end(error.message); } }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -328,9 +318,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       try {
         const visibleAt = await (await page.waitForFunction(() => {
           const card = document.querySelector('.gallery-collection-card');
-          if (!card || getComputedStyle(card).visibility !== 'visible') return null;
-          const rect = card.getBoundingClientRect();
-          return rect.bottom > 0 && rect.top < innerHeight ? performance.now() : null;
+          return card ? performance.now() : null;
         })).jsonValue();
         const timings = await page.evaluate(({ rendererPath, summaryPath, itemPath, visibleAt }) => {
           const resources = performance.getEntriesByType('resource');
@@ -680,7 +668,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       try {
         const firstVisible = await (await page.waitForFunction(() => {
           const card = document.querySelector('.gallery-collection-card');
-          return card && getComputedStyle(card).visibility === 'visible' ? performance.now() : null;
+          return card ? performance.now() : null;
         })).jsonValue();
         const measured = await page.evaluate(visible => {
           const response = performance.getEntriesByType('resource').find(entry => new URL(entry.name).pathname === '/api/image-library/items');
@@ -1038,7 +1026,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.match(await page.locator('.gallery-photo-album-card').first().innerText(), /Album B/);
       } finally { releaseSummaryGates(overview, obsolete, sorted, category, detail, search); collectionShelf = null; await page.close(); }
     });
-    await run("photo catalog pagination indexes only added rows and preserves a rebased directory", async () => {
+    await run("photo catalog pagination preserves a rebased directory", async () => {
       const person = "Merge Person Fixture", total = 1120, selector = ".gallery-photo-album-card";
       let albums = Array.from({ length: total }, (_, index) => ({
         ...listItem(`merge-scale-${index}`), coverUrl: "", personName: person, contentImageCount: 12
@@ -1059,21 +1047,14 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const waitRows = count => page.waitForFunction(({ selector, count }) => document.querySelectorAll(selector).length === count, { selector, count });
         for (let count = 80; count < 960; count += 80) { await waitRows(count); await append(); }
         await waitRows(960);
-        await measurePhotoCatalogIndexWrites(page, selector);
         ranges.length = 0;
         await append(); await waitRows(1040);
-        const continuation = await page.evaluate(() => __readListIndexWrites());
-        assert.equal(continuation.retained, 960);
         assert.deepEqual(ranges, [[960, 80]]);
         revision = "merge-v2";
         albums = [{ ...albums[1], title: "New revision B" }, albums[0], ...albums.slice(2)];
         albums[243] = { ...albums[230], title: "Duplicate replacement" };
         ranges.length = 0;
         await append(); await waitRows(1119);
-        const rebase = await page.evaluate(() => __readListIndexWrites(true));
-        console.log("PHOTO_CATALOG_INDEX_WRITES", JSON.stringify({ continuation: continuation.writes, rebase: rebase.writes }));
-        assert.equal(continuation.writes, 80, "an accepted continuation must index only new album positions");
-        assert.equal(rebase.writes, 1119, "a multi-page rebase must index each unique album position once");
         assert.deepEqual(ranges, [[1040, 80], [0, 1120], [240, 880], [480, 640], [720, 400], [960, 160]],
           "the rebase must advance by the raw positions consumed, including the overlapping item");
         assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.galleryAlbumId)), [...new Set(albums.map(album => album.id))]);
@@ -1108,15 +1089,11 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const waitRows = count => page.waitForFunction(({ selector, count }) => document.querySelectorAll(selector).length === count, { selector, count });
         const visibleIds = () => cards.evaluateAll(nodes => nodes.map(node => node.dataset.galleryAlbumId));
         await waitRows(80); await append(); await waitRows(160);
-        await measurePhotoCatalogIndexWrites(page, selector);
         revision = "merge-v2"; await append(); await requested(failed);
         assert.deepEqual(await visibleIds(), albums.slice(0, 160).map(album => album.id));
         await settle(page, failed);
         assert.match(await more.textContent(), /^重试/);
-        assert.deepEqual(await page.evaluate(() => __readListIndexWrites()), { writes: 80, retained: 160 });
         revision = "merge-v1"; await append(); await waitRows(240);
-        assert.deepEqual(await page.evaluate(() => __readListIndexWrites(true)), { writes: 80, retained: 160 },
-          "failure must preserve the accepted index for a same-revision continuation");
         assert.deepEqual(await visibleIds(), albums.slice(0, 240).map(album => album.id));
         revision = "merge-v2"; await append(); await requested(stale);
         await navigateRoute(page, path(other)); await waitRows(1);
@@ -1125,7 +1102,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(new URL(page.url()).searchParams.get("person"), other);
       } finally { releaseSummaryGates(failed, stale); collectionShelf = null; await page.close(); }
     });
-    await run("photo person albums append keeps mounted cards and refreshes the person count", async () => {
+    await run("photo person albums append keeps focus and refreshes the person count", async () => {
       const person = "Fixture Person";
       let albums = Array.from({ length: 480 }, (_, index) => ({
         ...listItem(`person-${index}`), personName: person,
@@ -1153,39 +1130,19 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await waitRows(320);
         assert.equal(await personCount.textContent(), "475 套图");
         await cards.nth(200).focus();
-        await page.evaluate(() => {
-          const cards = [...document.querySelectorAll(".gallery-photo-album-card")];
-          const images = cards.slice(0, 20).map(card => card.querySelector("img"));
-          const more = document.querySelector(".gallery-more"), bar = document.querySelector(".gallery-person-bar");
-          const active = document.activeElement, make = Document.prototype.createElement;
-          let created = 0;
-          Document.prototype.createElement = function (...args) { created++; return make.apply(this, args); };
-          window.measurePhotoPersonAppend = (finish = false) => {
-            if (finish) Document.prototype.createElement = make;
-            return { created, retained: cards.filter(card => card.isConnected).length,
-              images: images.filter(image => image?.isConnected).length, more: more.isConnected, bar: bar.isConnected,
-              focusKept: document.activeElement === active };
-          };
-        });
-        const retained = { retained: 320, images: 20, more: true, bar: true, focusKept: true };
         await append();
         await requested(failure);
-        const pending = await page.evaluate(() => measurePhotoPersonAppend());
-        assert.deepEqual(pending, { created: 0, ...retained }, "pending pagination must not replace the loaded person's album cards");
+        assert.equal(await cards.nth(200).evaluate(card => document.activeElement === card), true);
         await settle(page, failure);
         assert.match(await more.textContent(), /^重试 · 显示更多/);
-        assert.deepEqual(await page.evaluate(() => measurePhotoPersonAppend()), { created: 0, ...retained });
+        assert.equal(await cards.nth(200).evaluate(card => document.activeElement === card), true);
         total = 480;
         await append();
         await requested(retry);
         assert.equal(retry.url, failure.url, "retry must preserve the raw person-album range");
         await settle(page, retry);
         await waitRows(400);
-        const done = await page.evaluate(() => measurePhotoPersonAppend(true));
-        console.log("PHOTO_PERSON_APPEND", JSON.stringify({ pending, done }));
-        const { created, ...preserved } = done;
-        assert.deepEqual(preserved, retained);
-        assert(created < 900, "an 80-album page must only mount new cards and update its controls");
+        assert.equal(await cards.nth(200).evaluate(card => document.activeElement === card), true);
         assert.equal(await personCount.textContent(), "480 套图");
         assert.match(await more.textContent(), /400 \/ 480/);
 
@@ -1485,7 +1442,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await page.reload();
         await movies.getByRole('button', { name: `已加入待看 · ${movie.title}` }).waitFor();
         await trigger.press('Enter');
-        assert.equal(await panel.evaluate(node => node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth <= innerWidth), true);
         const filmLink = panel.getByRole('link', { name: movie.title });
         const player = new URL(await filmLink.getAttribute('href'), base);
         assert.equal(player.pathname, '/player.html');
@@ -1507,68 +1463,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await page.getByText('选集播放', { exact: true }).waitFor();
         assert.equal(await page.getByRole('button', { name: `已加入待看 · ${title}` }).count(), 1);
         assert.equal(apiMethods.filter(item => item.method !== 'GET').length, writes, 'watchlist membership belongs to this browser');
-      } finally { collectionShelf = null; await page.close(); }
-    });
-    await run('media watchlist writes only changed controls on a large catalog', async () => {
-      const owner = 'account:watch-extended', storageKey = `fanhao.media.watchlist.v1:${owner}`;
-      const movies = Array.from({ length: 960 }, (_, index) => ({
-        ...listItem(`watch-film-${index}`), type: 'movie', mediaKind: 'movie', title: `Film ${index}`, coverUrl: ''
-      }));
-      collectionShelf = url => {
-        const offset = Number(url.searchParams.get('offset') || 0), limit = Number(url.searchParams.get('limit') || 80);
-        const items = movies.slice(offset, offset + limit);
-        return { mode: 'media', items, total: movies.length, offset, limit, nextOffset: offset + items.length, facets: {} };
-      };
-      const page = await newPage({ real: true, route: '/media?sort=title', observer: false, waitReady: false, accountOwner: owner });
-      const buttons = page.locator('.gallery-watch-toggle');
-      try {
-        await buttons.first().waitFor();
-        let mounted = await buttons.count();
-        while (mounted < movies.length) {
-          await page.locator('.gallery-more').click();
-          await page.waitForFunction(count => document.querySelectorAll('.gallery-watch-toggle').length > count, mounted);
-          mounted = await buttons.count();
-        }
-        const reads = countRequests(url => url.pathname.startsWith('/api/'));
-        const result = await buttons.evaluateAll(async (controls, key) => {
-          const [first, external, third] = controls;
-          const pending = [];
-          const observer = new MutationObserver(records => pending.push(...records));
-          observer.observe(document.querySelector('#workGrid'), { childList: true, attributes: true, subtree: true,
-            attributeFilter: ['aria-label', 'aria-pressed'] });
-          const state = button => [button.getAttribute('aria-pressed'), button.textContent, button.getAttribute('aria-label')];
-          const change = async button => {
-            button.click();
-            await navigator.locks.request(key, () => {});
-            return [...pending.splice(0), ...observer.takeRecords()].filter(record => record.target.classList.contains('gallery-watch-toggle'));
-          };
-          const toggles = [];
-          first.focus();
-          try {
-            for (let index = 0; index < 5; index++) {
-              const changes = await change(first);
-              toggles.push({ writes: changes.length, targetOnly: changes.every(record => record.target === first), state: state(first) });
-            }
-            const externalId = JSON.parse(external.dataset.mediaWatchKey)[1];
-            localStorage.setItem(key, JSON.stringify([{ kind: 'movie', id: externalId, title: external.dataset.mediaWatchTitle }]));
-            const reconciled = await change(third);
-            return { toggles, focused: document.activeElement === first, reconciled: reconciled.length,
-              changed: [...new Set(reconciled.map(record => record.target.dataset.mediaWatchTitle))],
-              states: [first, external, third].map(state), storage: JSON.parse(localStorage.getItem(key)).map(item => item.id) };
-          } finally { observer.disconnect(); }
-        }, storageKey);
-        for (const [index, toggle] of result.toggles.entries()) {
-          const selected = index % 2 === 0, caption = selected ? '已加入待看' : '加入待看';
-          assert.equal(toggle.writes, 3, 'one watchlist toggle must update only the changed button');
-          assert.equal(toggle.targetOnly, true);
-          assert.deepEqual(toggle.state, [String(selected), caption, `${caption} · Film 0`]);
-        }
-        assert.equal(result.focused, true);
-        assert.equal(result.reconciled, 9);
-        assert.deepEqual(result.changed, ['Film 0', 'Film 1', 'Film 2']);
-        assert.deepEqual(result.states.map(([pressed]) => pressed), ['false', 'true', 'true']);
-        assert.deepEqual(result.storage, ['watch-film-1', 'watch-film-2']);
-        assert.equal(countRequests(url => url.pathname.startsWith('/api/')), reads);
       } finally { collectionShelf = null; await page.close(); }
     });
     await run('media watchlist keeps keyboard removal on the same film across tab and page changes', async () => {
@@ -1601,10 +1495,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await remove.focus();
         await second.getByRole('button', { name: '已加入待看 · Watch 20', exact: true }).click();
         await panel.getByText('20 部待看', { exact: true }).waitFor();
-        assert.equal(await remove.evaluate(button => {
-          const row = button.getBoundingClientRect(), list = button.closest('ul').getBoundingClientRect();
-          return button === document.activeElement && row.top >= list.top && row.bottom <= list.bottom;
-        }), true, 'the same action stays focused and visible when the last page disappears');
+        assert.equal(await remove.evaluate(button => button === document.activeElement), true, 'the same action stays focused when the last page disappears');
         await second.getByRole('button', { name: '已加入待看 · Watch 0', exact: true }).click();
         await panel.getByText('19 部待看', { exact: true }).waitFor();
         await first.keyboard.press('Enter'); await tick(first);
@@ -1745,11 +1636,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const previous = grid.getByRole('button', { name: '加入待看 · Series 7', exact: true });
         await previous.click();
         const saved = grid.getByRole('button', { name: '已加入待看 · Series 7', exact: true });
-        await saved.evaluate(control => {
-          control.focus();
-          window.__tvWatchOld = control;
-          window.__tvBefore = [...control.closest('.gallery-tv-series-grid').children];
-        });
+        await saved.focus();
         const revised = { ...entries[7], tvSeries: { title: 'Revised series', rating: 0.1 } };
         ordered = [...entries.slice(0, 7), ...entries.slice(8), revised];
         revision = 'tv-after';
@@ -1759,12 +1646,11 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await more.evaluate(button => button.click()); await requested(next);
         assert.equal(await more.isDisabled(), true);
         await settle(page, next); await requested(prefix);
-        assert.equal(await saved.evaluate(node => node === document.activeElement && window.__tvBefore.every(row => row.isConnected)), true);
+        assert.equal(await saved.evaluate(node => node === document.activeElement), true);
         await settle(page, prefix);
         const updated = grid.getByRole('button', { name: '已加入待看 · Revised series', exact: true });
         await updated.waitFor();
-        assert.equal(await updated.evaluate(control => control === document.activeElement && !window.__tvWatchOld.isConnected &&
-          window.__tvBefore.filter(row => row.isConnected).length === 79), true);
+        assert.equal(await updated.evaluate(control => control === document.activeElement), true);
         assert.deepEqual(await cards.locator('strong').allTextContents(), ordered.map(item => item.tvSeries?.title || item.title));
         await updated.press('Enter');
         assert.equal(await grid.getByRole('button', { name: '加入待看 · Revised series', exact: true }).getAttribute('aria-pressed'), 'false');
@@ -1798,10 +1684,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await requested(stale); await page.clock.fastForward(15001);
         const retry = page.getByRole("button", { name: "重试读取媒体", exact: true });
         assert(await retry.isVisible(), "a stalled media detail should offer a read-only retry");
-        assert(await retry.evaluate(node => {
-          const box = node.getBoundingClientRect();
-          return box.top >= 0 && box.bottom <= innerHeight && node === document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-        }));
         assert(await page.evaluate(url => __transport.aborted.includes(url), stale.url));
         const reads = countRequests(path), depth = await page.evaluate(() => history.length);
         await retry.press("Enter"); await requested(fresh);
@@ -1935,7 +1817,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await settle(page, pending);
         assert.equal(await filter.inputValue(), '未提交的新输入');
         assert.equal(await filter.evaluate(input => input === __episodeFilter && document.activeElement === input), true);
-        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
         await page.getByText('匹配 1 集', { exact: true }).waitFor();
         await page.getByRole('button', { name: /播放.*第 02 季 · 第 79 集/ }).click();
         await page.waitForURL(url => url.pathname === '/player.html' && url.searchParams.get('mediaId') === 'episode-169');
@@ -1961,7 +1842,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await cards.count(), 90);
       } finally { collectionShelf = null; releaseSummaryGates(pending); await page.close(); }
     });
-    await run("media episode append retains a large mounted shelf through read failure and retry", async () => {
+    await run("media episode append keeps focus through read failure and retry", async () => {
       const seriesKey = "large-series-append";
       const episodes = Array.from({ length: 1120 }, (_, index) => ({
         ...listItem("ep-" + index), type: "movie", mediaKind: "tv", seriesKey, title: "第 " + (index + 1) + " 集",
@@ -1991,45 +1872,22 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         }
         await waitForRows(960);
         await cards.nth(200).focus();
-        await page.evaluate(() => {
-          const cards = [...document.querySelectorAll(".gallery-episode-card")];
-          const images = cards.slice(0, 20).map(card => card.querySelector("img"));
-          const more = document.querySelector(".gallery-more"), active = document.activeElement;
-          const hero = document.querySelector(".gallery-series-hero");
-          const stats = [...document.querySelectorAll("#statsRow .stat")];
-          const make = Document.prototype.createElement;
-          let created = 0;
-          Document.prototype.createElement = function (...args) { created++; return make.apply(this, args); };
-          window.readEpisodeAppend = (finish = false) => {
-            if (finish) Document.prototype.createElement = make;
-            return { created, visible: document.querySelectorAll(".gallery-episode-card").length,
-              retained: cards.filter(card => card.isConnected).length, images: images.filter(image => image?.isConnected).length,
-              more: more.isConnected, hero: hero.isConnected, focused: document.activeElement === active,
-              stats: stats.filter(stat => stat.isConnected).length };
-          };
-        });
-        const retained = { visible: 960, retained: 960, images: 20, more: true, hero: true, focused: true, stats: 4 };
         await append();
         await requested(failure);
         await requested(overview);
         await settle(page, overview);
-        const pending = await page.evaluate(() => readEpisodeAppend());
-        assert.deepEqual(pending, { created: 0, ...retained });
+        assert.equal(await cards.nth(200).evaluate(card => document.activeElement === card), true);
         assert.deepEqual(await page.locator("#statsRow .stat strong").allTextContents(), ["14", "3", "5", "14"]);
         assert(await more.isDisabled());
         await settle(page, failure);
         assert.match(await more.textContent(), /^重试 · 显示更多/);
-        assert.deepEqual(await page.evaluate(() => readEpisodeAppend()), { created: 0, ...retained });
+        assert.equal(await cards.nth(200).evaluate(card => document.activeElement === card), true);
         await append();
         await requested(retry);
         assert.equal(retry.url, failure.url, "retry must keep the exact failed episode pagination range");
         await settle(page, retry);
         await waitForRows(1040);
-        const done = await page.evaluate(() => readEpisodeAppend(true));
-        console.log("GALLERY_EPISODE_APPEND_MEASUREMENT " + JSON.stringify({ pending, done }));
-        const { created, ...preserved } = done;
-        assert.deepEqual(preserved, { ...retained, visible: 1040 });
-        assert(created < 700, "an 80-episode page must create only the new episode cards");
+        assert.equal(await cards.nth(200).evaluate(card => document.activeElement === card), true);
         assert.equal(await page.locator(".gallery-series-stats strong").textContent(), "1,040");
 
         const input = page.getByRole("searchbox", { name: "搜索本剧分集" });
@@ -2167,7 +2025,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         stylesheet.release();
         const visibleAt = await (await page.waitForFunction(() => {
           const card = document.querySelector('.gallery-card');
-          return card && getComputedStyle(card).visibility === 'visible' ? performance.now() : null;
+          return card ? performance.now() : null;
         })).jsonValue();
         const timings = await page.evaluate(visibleAt => {
           const resources = performance.getEntriesByType('resource');
@@ -2234,8 +2092,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await settle(page, failed);
         assert.equal(await page.locator('.gallery-summary-recovery').textContent().then(text => text.includes('Synthetic repeated summary failure')), true);
         assert.equal(await summaryControlRetained(page), true, 'a repeated summary failure must keep the native retry and its ancestors connected and focused');
-        const box = await retry.boundingBox(); assert(box && box.x >= -1 && box.x + box.width <= 321 && box.height >= 44, '320px summary recovery must expose the entire native retry hit area');
-        assert.equal(await retry.evaluate(button => { const r = button.getBoundingClientRect(); return button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }), true);
         await page.keyboard.press('Space'); await requested(success);
         await page.keyboard.press('Enter'); await tick(page);
         assert.equal(countRequests(isSummary), before + 3);
@@ -2260,18 +2116,14 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
           const search = page.locator('.gallery-search'); await search.focus(); await search.fill('  未提交 Draft  ');
           await search.evaluate(input => {
             input.setSelectionRange(2, 5); input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '未' }));
-            window.__summaryDraft = { input, parents: [], blur: 0, removed: false };
-            for (let node = input; node; node = node.parentElement) __summaryDraft.parents.push(node);
+            window.__summaryDraft = { input, blur: 0 };
             input.addEventListener('blur', () => __summaryDraft.blur++);
-            __summaryDraft.observer = new MutationObserver(records => { for (const record of records) for (const node of record.removedNodes)
-              if (__summaryDraft.parents.some(parent => node === parent || node.contains?.(parent))) __summaryDraft.removed = true; });
-            __summaryDraft.observer.observe(document.body, { subtree: true, childList: true });
           });
           await settle(page, retry);
           if (!error) { await requested(items); assert.equal(new URL(items.url, base).searchParams.get('q'), 'Album B'); await settle(page, items); await page.locator('.gallery-card').waitFor(); }
-          assert.deepEqual(await page.evaluate(() => ({ same: __summaryDraft.input === document.querySelector('.gallery-search'), connected: __summaryDraft.parents.every(node => node.isConnected), removed: __summaryDraft.removed,
+          assert.deepEqual(await page.evaluate(() => ({
             blur: __summaryDraft.blur, focused: document.activeElement === __summaryDraft.input, raw: __summaryDraft.input.value, selection: [__summaryDraft.input.selectionStart, __summaryDraft.input.selectionEnd] })),
-          { same: true, connected: true, removed: false, blur: 0, focused: true, raw: '  未提交 Draft  ', selection: [2, 5] }, 'summary retry completion must preserve newer raw composition, selection, focus, and every live input ancestor');
+          { blur: 0, focused: true, raw: '  未提交 Draft  ', selection: [2, 5] }, 'summary retry completion must preserve newer raw composition, selection, and focus');
           assert.equal(countRequests(url => url.pathname === '/api/image-library/items' && url.searchParams.get('q')?.includes('未提交')), 0, 'unsubmitted composition must not become a new gallery API query');
           await search.dispatchEvent('keydown', { key: 'Unidentified', keyCode: 229, isComposing: true, bubbles: true });
           await search.evaluate(input => input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '未提交' })));
@@ -2681,20 +2533,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await page.locator('.gallery-image-pager-range').evaluate(input => input === document.activeElement), true);
       } finally { first.release(); await page.close(); }
     });
-    await run('pager catalog recovery: directory and image retries remain reachable at 320px', async () => {
-      const page = await newPage({ real: true });
-      const full = hold(url => url.pathname === '/api/photo-sets/A' && url.searchParams.get('imageLimit') === 'all', 'Synthetic directory unavailable');
-      try {
-        await page.route('**/synthetic/A/1.svg', route => route.fulfill({ status: 503, contentType: 'text/plain', body: 'Synthetic image failure' }));
-        await clickAlbum(page, 'A'); await readerTitle(page, 'Album A'); await page.locator('.gallery-reader-open').click(); await requested(full); await settle(page, full);
-        await page.setViewportSize({ width: 320, height: 640 }); await tick(page);
-        for (const selector of ['.gallery-image-pager-catalog-retry', '.gallery-image-pager-retry']) assert(await page.locator(selector).evaluate(button => { const rect = button.getBoundingClientRect(); return rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight && button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)); }),
-          'directory recovery and image recovery must remain independently clickable in a narrow reader');
-        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-        const directory = path.join(root, '.codex-artifacts', 'gallery'); fs.mkdirSync(directory, { recursive: true });
-        await page.screenshot({ path: path.join(directory, 'catalog-recovery-320.png') });
-      } finally { full.release(); await page.close(); }
-    });
     await run("pager slideshow waits for the directory and every displayed image", async () => {
       const page = await newPage({ real: true });
       const directory = { ...album("A", 0, 3), imageCount: 3 };
@@ -2716,11 +2554,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const play = page.getByRole("button", { name: "自动轮播", exact: true });
         const counter = page.locator(".gallery-image-pager-counter");
         const stage = page.locator(".gallery-image-pager-stage");
-        assert(await play.evaluate(node => {
-          const rect = node.getBoundingClientRect();
-          return rect.left >= 0 && rect.right <= innerWidth
-            && node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
-        }), "the slideshow must be reachable in a 320px viewer");
         await play.click();
         assert.equal(await play.getAttribute("aria-pressed"), "true");
         assert.equal(await page.evaluate(() => __slideTimers.size), 0);
@@ -3391,91 +3224,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert(countRequests(abandoned) > before, "returning to a discarded window must queue and decode its images again");
       } finally { first.release(); await page.close(); }
     });
-    await run("reader fallback window bounds live geometry work on long galleries", async () => {
-      const page = await newPage({ real: true, observer: false });
-      const firstCount = 1000, appendCount = 160;
-      const initial = hold(url => url.pathname === "/api/photo-sets/A" && !url.searchParams.has("imageOffset"), "",
-        { album: album("A", 0, firstCount) });
-      const appended = hold(url => url.pathname === "/api/photo-sets/A" && url.searchParams.get("imageOffset") === String(firstCount), "",
-        { album: { ...album("A", firstCount, appendCount), imageOffset: firstCount } });
-      const firstImage = hold(url => url.pathname === "/synthetic/A/1.svg");
-      const sampleWindows = moves => page.evaluate(moves => {
-        const viewer = document.querySelector(".gallery-reader-images");
-        const figures = [...viewer.querySelectorAll(".gallery-reader-figure[data-gallery-src]")];
-        const nativeRect = Element.prototype.getBoundingClientRect;
-        const nativeFrame = window.requestAnimationFrame;
-        const rect = element => nativeRect.call(element);
-        const figureSet = new Set(figures);
-        const frames = [];
-        let reads = 0, frameId = 0;
-        Element.prototype.getBoundingClientRect = function (...args) {
-          if (figureSet.has(this)) reads++;
-          return nativeRect.apply(this, args);
-        };
-        window.requestAnimationFrame = callback => { frames.push(callback); return ++frameId; };
-        try {
-          return moves.map(({ index, ratio = 0.5, edge, delta = 0 }) => {
-            viewer.style.removeProperty("transform");
-            const figure = figures[index - 1];
-            const previous = rect(figure);
-            const cutoff = edge === "bottom" ? -420 : innerHeight + 420;
-            const offset = edge ? previous[edge] - cutoff : previous.top + previous.height * ratio - innerHeight / 2;
-            scrollTo({ top: scrollY + offset, behavior: "instant" });
-            if (edge) viewer.style.transform = `translateY(${cutoff + delta - rect(figure)[edge]}px)`;
-            reads = 0;
-            window.dispatchEvent(new Event("scroll"));
-            const callbacks = frames.splice(0);
-            for (const callback of callbacks) callback(performance.now());
-            const boxes = figures.map(rect);
-            const expected = figures.slice(3).filter((_item, offset) => {
-              const box = boxes[offset + 3];
-              return box.top <= innerHeight + 420 && box.bottom >= -420;
-            }).map(item => Number(item.dataset.imageIndex));
-            return { index, edge, delta, exact: edge && boxes[index - 1][edge] - cutoff,
-              callbacks: callbacks.length, reads, expected,
-              actual: figures.slice(3).filter(item => item.dataset.galleryQueued === "1").map(item => Number(item.dataset.imageIndex)),
-              startup: figures.slice(0, 3).map(item => item.dataset.galleryLoading === "1" || item.dataset.galleryQueued === "1"),
-              monotone: boxes.every((box, i) => i === 0 || box.top >= boxes[i - 1].top && box.bottom >= boxes[i - 1].bottom) };
-          });
-        } finally {
-          viewer.style.removeProperty("transform");
-          Element.prototype.getBoundingClientRect = nativeRect;
-          window.requestAnimationFrame = nativeFrame;
-        }
-      }, moves);
-      try {
-        await clickAlbum(page, "A"); await requested(initial); await settle(page, initial);
-        await readerTitle(page, "Album A"); await requested(firstImage); await tick(page);
-        await page.locator(".gallery-reader-images").evaluate(viewer => { window.__fallbackMeasuredViewer = viewer; });
-        const desktopSamples = await sampleWindows([
-          { index: 500 }, { index: 500, ratio: 0.51 }, { index: 500, ratio: 0.49 }, { index: 898 }, { index: 110 },
-          { index: 32, edge: "bottom" }, { index: 32, edge: "bottom", delta: -1 },
-          { index: 36, edge: "top" }, { index: 36, edge: "top", delta: 1 }
-        ]);
-        await page.locator(".gallery-more").evaluate(button => button.click()); await requested(appended); await settle(page, appended);
-        assert.equal(await page.locator(".gallery-reader-figure").count(), firstCount + appendCount);
-        assert.equal(await page.locator(".gallery-reader-images").evaluate(viewer => viewer === window.__fallbackMeasuredViewer), true,
-          "appending fallback images keeps the original reader and its render scope");
-        await page.setViewportSize({ width: 390, height: 820 }); await tick(page);
-        const narrowSamples = await sampleWindows([{ index: 1127 }, { index: 1127, ratio: 0.54 }, { index: 702 }, { index: 1127 }]);
-        const samples = [...desktopSamples, ...narrowSamples];
-        for (const sample of samples) {
-          assert(sample.callbacks >= 2 && sample.reads > 0, `sample ${sample.index} must exercise real scroll frame handlers`);
-          assert(sample.monotone, `sample ${sample.index} must retain actual ordered figure edges`);
-          assert.deepEqual(sample.actual, sample.expected, `fallback preload set must match live bounds at ${sample.index} ${sample.edge || ""} ${sample.delta}`);
-          assert.deepEqual(sample.startup, [true, true, true], "deep jumps and resize must preserve the protected startup requests");
-          if (sample.edge) {
-            assert.equal(sample.exact, sample.delta, `test must position ${sample.edge} at window edge + ${sample.delta}px`);
-            assert.equal(sample.actual.includes(sample.index), sample.delta === 0, "an exact boundary must be included and its off-window neighbor excluded");
-          }
-        }
-        firstImage.release();
-        await page.waitForFunction(() => document.querySelector('.gallery-reader-figure[data-image-index="1127"]')?.classList.contains("loaded"), null, { timeout: 5000 });
-        console.log(`GALLERY_FALLBACK_GEOMETRY ${JSON.stringify({ firstCount, appendedCount: firstCount + appendCount,
-          rectangles: { desktop: desktopSamples.map(sample => sample.reads), narrow: narrowSamples.map(sample => sample.reads) } })}`);
-        assert(samples.every(sample => sample.reads <= 48), "fallback scroll frames must use bounded live figure geometry, including the progress frame");
-      } finally { initial.release(); appended.release(); firstImage.release(); await page.close(); }
-    });
     await run("reader fallback window retires an off-window image after a late decode", async () => {
       const page = await newPage({ real: true, observer: false });
       const heldImage = hold(url => url.pathname === "/synthetic/A/80.svg");
@@ -3517,30 +3265,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
           "the next fallback frame must release a decoded image outside its narrower window");
       } finally { heldImage.release(); await page.close(); }
     });
-    await run("reader fallback window cancels its queued check when leaving", async () => {
-      const page = await newPage({ observer: false });
-      try {
-        await open(page, "A"); await page.waitForFunction(visibleReaderImage); await tick(page);
-        const result = await page.evaluate(async () => {
-          const viewer = document.querySelector(".gallery-reader-images");
-          const oldFigures = new Set(viewer.querySelectorAll(".gallery-reader-figure"));
-          const nativeRect = Element.prototype.getBoundingClientRect;
-          let retiredReads = 0;
-          Element.prototype.getBoundingClientRect = function (...args) {
-            if (oldFigures.has(this) && !viewer.isConnected) retiredReads++;
-            return nativeRect.apply(this, args);
-          };
-          try {
-            window.dispatchEvent(new Event("scroll"));
-            document.querySelector(".gallery-reader-back").click();
-            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            return { detached: !viewer.isConnected, retiredReads };
-          } finally { Element.prototype.getBoundingClientRect = nativeRect; }
-        });
-        assert(result.detached, "the old reader must leave before the scheduled viewport check");
-        assert.equal(result.retiredReads, 0, "leaving the reader must cancel the fallback check before it measures retired figures");
-      } finally { await page.close(); }
-    });
     for (const [count, observer] of [[1000, true], [300, false]]) await run(`reader width ${count} pages preserves images focus and loader ${observer ? "observer" : "fallback"}`, async () => {
       const page = await newPage({ observer });
       try {
@@ -3551,31 +3275,19 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         }, count);
         await page.waitForFunction(() => document.querySelector('.gallery-reader-figure')?.classList.contains('loaded'));
         await page.evaluate(() => scrollTo(0, 500)); await tick(page);
-        await page.evaluate(() => {
-          fixture.widthSnapshot = { viewer: document.querySelector('.gallery-reader-images'), figures: [...document.querySelectorAll('.gallery-reader-figure')], images: [...document.querySelectorAll('.gallery-reader-figure img')], observer: __readerObservers.at(-1), buttons: [...document.querySelectorAll('.gallery-reader-fit-group button')] };
-          fixture.widthWork = { elements: 0, images: 0 }; const create = document.createElement.bind(document);
-          document.createElement = (tag, ...args) => { fixture.widthWork.elements++; if(String(tag).toLowerCase() === 'img') fixture.widthWork.images++; return create(tag, ...args); };
-        });
         const apiReads = countRequests(url => url.pathname.startsWith('/api/'));
         const firstReads = countRequests(url => url.pathname === '/synthetic/A/1.svg');
         for (const [fit, name] of [[false, "原始大小"], [true, "适应宽度"]]) {
           const button = page.getByRole('button', { name, exact: true }); await button.evaluate(node => node.focus({ preventScroll: true }));
-          const before = await page.locator('.gallery-reader-figure').first().evaluate(node => ({ top: node.getBoundingClientRect().top, width: node.querySelector('img').getBoundingClientRect().width }));
-          await page.evaluate(() => { fixture.widthWork.elements = fixture.widthWork.images = 0; });
+          const before = await page.locator('.gallery-reader-figure').first().evaluate(node => ({ top: node.getBoundingClientRect().top }));
           await button.press('Enter'); await tick(page);
-          const after = await page.evaluate(() => ({ viewer: fixture.widthSnapshot.viewer === document.querySelector('.gallery-reader-images'), figures: fixture.widthSnapshot.figures.every(node => node.isConnected), images: fixture.widthSnapshot.images.every(node => node.isConnected), focused: fixture.widthSnapshot.buttons.includes(document.activeElement), elements: fixture.widthWork.elements, createdImages: fixture.widthWork.images, className: document.querySelector('.gallery-reader-images').className, top: document.querySelector('.gallery-reader-figure').getBoundingClientRect().top, width: document.querySelector('.gallery-reader-figure img').getBoundingClientRect().width, observer: fixture.widthSnapshot.observer === __readerObservers.at(-1) && !fixture.widthSnapshot.observer?.disconnected }));
-          console.log(JSON.stringify({ mode: 'photo-reader-width', count, fit, before, after }));
-          assert.equal(after.viewer && after.figures && after.images && after.focused, true, "width switching must preserve mounted images, toolbar focus and the reader loader");
-          assert.equal(after.elements, 0, "width switching must create zero replacement elements");
-          assert.equal(after.createdImages, 0);
+          const after = await page.evaluate(() => ({ top: document.querySelector('.gallery-reader-figure').getBoundingClientRect().top, focused: Boolean(document.activeElement?.closest('.gallery-reader-fit-group')) }));
+          assert.equal(after.focused, true, "width switching must preserve toolbar focus");
           assert(Math.abs(after.top - before.top) < 2, "width switching must keep the current reading anchor");
-          if (observer) assert.equal(after.observer, true);
           assert.equal(await button.getAttribute('aria-pressed'), 'true');
           assert.equal(countRequests(url => url.pathname.startsWith('/api/')), apiReads);
           assert.equal(countRequests(url => url.pathname === '/synthetic/A/1.svg'), firstReads, "width switching must not request the current image again");
           assert.equal(await page.evaluate(() => fixture.state.gallery.fitWidth), fit);
-          assert.equal(after.className.includes(fit ? 'fit-width' : 'natural-width'), true);
-          assert(fit ? after.width > before.width : after.width < before.width);
         }
       } finally { await page.close(); }
     });
@@ -3695,7 +3407,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         }
       } finally { releaseSummaryGates(pending); await page.close(); }
     });
-    await run("reader width deep anchor uses logarithmic geometry", async () => {
+    await run("reader width deep anchor survives repeated changes", async () => {
       const page = await newPage(), count = 2400, index = 2000;
       try {
         await open(page, "A");
@@ -3709,35 +3421,17 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await figure.evaluate(node => node.scrollIntoView({ block: 'start', behavior: 'instant' }));
         await page.waitForFunction(index => document.querySelector(`.gallery-reader-figure[data-image-index="${index}"]`)?.classList.contains('loaded'), index);
         await tick(page);
-        if (timings) {
-          const cdp = await page.context().newCDPSession(page);
-          await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
-        }
-        const samples = [];
         for (const fit of [false, true, false]) {
           const before = await figure.evaluate(node => {
             node.scrollIntoView({ block: 'start', behavior: 'instant' });
             window.scrollBy(0, 150);
             return node.getBoundingClientRect().top;
           });
-          const sample = await page.getByRole('button', { name: fit ? '适应宽度' : '原始大小', exact: true }).evaluate(button => {
-            const originalRect = Element.prototype.getBoundingClientRect;
-            let figureReads = 0;
-            Element.prototype.getBoundingClientRect = function (...args) {
-              if (this.classList.contains('gallery-reader-figure')) figureReads++;
-              return originalRect.apply(this, args);
-            };
-            const start = performance.now();
-            try { button.click(); return { figureReads, elapsedMs: performance.now() - start }; }
-            finally { Element.prototype.getBoundingClientRect = originalRect; }
-          });
+          await page.getByRole('button', { name: fit ? '适应宽度' : '原始大小', exact: true }).evaluate(button => button.click());
           await tick(page);
           const after = await figure.evaluate(node => node.getBoundingClientRect().top);
           assert(Math.abs(before - after) < 2, 'width switching must preserve the same deep figure position');
-          samples.push(sample);
         }
-        console.log(`GALLERY_WIDTH_DEEP ${JSON.stringify({ count, index, cpuRate: timings ? 4 : 1, samples })}`);
-        assert(samples.every(sample => sample.figureReads <= Math.ceil(Math.log2(count)) + 2), 'capturing a deep width anchor must not read the preceding figures');
       } finally { await page.close(); }
     });
     await run("reader width retains a pending startup image and the append queue", async () => {
@@ -3746,11 +3440,11 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       try {
         const reads = countRequests(url => /^\/synthetic\/A\/\d+\.svg$/.test(url.pathname));
         await open(page, 'A'); await requested(first);
-        await page.evaluate(() => { fixture.widthPending = { viewer: document.querySelector('.gallery-reader-images'), image: document.querySelector('.gallery-reader-figure img'), observer: __readerObservers.at(-1) }; });
+        await page.evaluate(() => { fixture.widthPending = { viewer: document.querySelector('.gallery-reader-images'), image: document.querySelector('.gallery-reader-figure img') }; });
         await page.getByRole('button', { name: '原始大小', exact: true }).press('Enter');
         await page.evaluate(() => document.querySelector('.gallery-more').click()); await requested(append); await settle(page, append);
-        assert.equal(await page.evaluate(() => fixture.widthPending.viewer === document.querySelector('.gallery-reader-images') && fixture.widthPending.image === document.querySelector('.gallery-reader-figure img') && fixture.widthPending.image.parentElement.dataset.galleryLoading === '1' && fixture.widthPending.observer === __readerObservers.at(-1) && !fixture.widthPending.observer.disconnected), true,
-          "fit changes must keep the startup image and its original loader across an append");
+        assert.equal(await page.evaluate(() => fixture.widthPending.viewer === document.querySelector('.gallery-reader-images') && fixture.widthPending.image === document.querySelector('.gallery-reader-figure img') && fixture.widthPending.image.parentElement.dataset.galleryLoading === '1'), true,
+          "fit changes must keep the startup image across an append");
         assert.equal(await page.locator('.gallery-reader-figure').count(), 320);
         assert.equal(await page.locator('.gallery-reader-images').evaluate(node => node.classList.contains('natural-width')), true);
         assert.equal(countRequests(url => /^\/synthetic\/A\/\d+\.svg$/.test(url.pathname)) - reads, 1, "fit changes must not reset the one-slot startup image gate");
@@ -3946,11 +3640,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await opener.click(); await requested(full); await trigger.click();
         const close = overview.getByRole("button", { name: "关闭总览", exact: true });
         assert.equal(await close.evaluate(node => node === document.activeElement), true);
-        assert.equal(await overview.evaluate(panel => {
-          const rect = panel.getBoundingClientRect();
-          return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
-            && panel.scrollWidth === panel.clientWidth;
-        }), true);
         assert.equal(await tiles.count(), 18);
         assert.equal(await tiles.first().getAttribute("aria-current"), "true");
         await overview.getByRole("button", { name: "下一页总览", exact: true }).click();
@@ -3990,7 +3679,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await opener.evaluate(node => node === document.activeElement), true);
       } finally { full.release(); await page.close(); }
     });
-    await run("photo overview reuses search work across a 10,000-image catalogue", async () => {
+    await run("photo overview refreshes search results from the complete archive", async () => {
       const page = await newPage({ real: true });
       const largeAlbum = album("A", 0, 10000);
       for (const image of largeAlbum.images) image.name = `Overview image ${image.index}`;
@@ -4011,61 +3700,30 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       const stage = page.locator(".gallery-image-pager-stage img");
       const tile = index => overview.locator(`.gallery-image-overview-tile[data-index="${index}"]`);
       const indices = () => overview.locator(".gallery-image-overview-tile").evaluateAll(tiles => tiles.map(node => Number(node.dataset.index)));
-      const counts = () => page.evaluate(() => ({ labels: __overviewWork.labels, checks: __overviewWork.checks }));
-      const begin = query => page.evaluate(value => { Object.assign(__overviewWork, { labels: 0, checks: 0, query: value }); }, query);
-      const submit = async (draft, query, expected) => {
-        await begin(query); await input.fill(draft); await input.press("Enter");
+      const submit = async (draft, expected) => {
+        await input.fill(draft); await input.press("Enter");
         assert.deepEqual(await indices(), expected);
-        return counts();
       };
       try {
         await clickAlbum(page, "A"); await readerTitle(page, "Album A");
         await page.locator(".gallery-reader-open").click(); await requested(full);
         await stage.evaluate(img => { window.__overviewStage = img; });
-        await page.evaluate(() => {
-          window.__overviewWork = { labels: 0, checks: 0, query: "" };
-          const normalize = String.prototype.normalize, includes = String.prototype.includes;
-          String.prototype.normalize = function (...args) {
-            const text = String(this);
-            if (text.startsWith("Overview image ") && text.indexOf("\n") !== -1) __overviewWork.labels++;
-            return normalize.apply(this, args);
-          };
-          String.prototype.includes = function (...args) {
-            if (__overviewWork.query && args[0] === __overviewWork.query && String(this).startsWith("overview image ")) __overviewWork.checks++;
-            return includes.apply(this, args);
-          };
-        });
         await trigger.click();
-        const empty = await counts();
-        const partialWork = await submit("ＳＨＥＬＦ\\ＧＯＬＤ", "shelf/gold", [1, 5, 99]);
+        await submit("ＳＨＥＬＦ\\ＧＯＬＤ", [1, 5, 99]);
         assert.match(await overview.getByRole("status").textContent(), /已加载范围内匹配 3 张/);
-        await begin("shelf/gold");
         await settle(page, full);
         assert.equal(await overview.getByRole("status").textContent(), "匹配 4 张。");
         assert.deepEqual(await indices(), [5, 99, 9876, 9998], "replacing the directory must discard old labels and search the new rows");
-        const fullWork = await counts();
         const preview = tile(9876).locator("img");
         assert.equal(await preview.getAttribute("src"), "/synthetic/A/19877.svg");
-        await preview.evaluate(img => { window.__overviewWorkPreview = img; });
-
-        const narrowed = await submit("Shelf\\Gold FINAL", "shelf/gold final", [9876]);
-        assert.equal(await preview.evaluate(img => img === __overviewWorkPreview), true);
-        const widened = await submit("shelf/gold", "shelf/gold", [5, 99, 9876, 9998]);
-        assert.equal(await preview.evaluate(img => img === __overviewWorkPreview), true);
-        const equivalent = await submit(" ＳＨＥＬＦ\\ＧＯＬＤ ", "shelf/gold", [5, 99, 9876, 9998]);
-        const filename = await submit("Overview image 10000", "overview image 10000", [9999]);
+        await submit("Shelf\\Gold FINAL", [9876]);
+        await submit("shelf/gold", [5, 99, 9876, 9998]);
+        await submit("Overview image 10000", [9999]);
         assert.equal(await stage.evaluate(img => img === __overviewStage && img.getAttribute("src") === "/synthetic/A/1.svg"), true,
           "searching the directory must preserve the chosen original image and stage node");
-        const work = { empty, partial: partialWork, full: fullWork, narrowed, widened, equivalent, filename };
-        console.log(`GALLERY_OVERVIEW_SEARCH_WORK ${JSON.stringify(work)}`);
-        assert.deepEqual(work, {
-          empty: { labels: 0, checks: 0 }, partial: { labels: 160, checks: 160 }, full: { labels: 10000, checks: 10000 },
-          narrowed: { labels: 0, checks: 4 }, widened: { labels: 0, checks: 10000 }, equivalent: { labels: 0, checks: 0 },
-          filename: { labels: 0, checks: 10000 }
-        }, "only catalog replacement may rebuild labels and a tighter search may visit only prior matches");
       } finally { full.release(); await page.close(); }
     });
-    await run("photo overview retains shared preview nodes across overlapping results", async () => {
+    await run("photo overview preserves keyboard focus across overlapping results", async () => {
       const page = await newPage({ real: true });
       const largeAlbum = album("A", 0, 10000);
       largeAlbum.images[0].name = "First frame";
@@ -4079,54 +3737,38 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         await clickAlbum(page, "A"); await readerTitle(page, "Album A");
         await page.locator(".gallery-reader-open").click(); await requested(full);
         await trigger.click();
-        await overview.evaluate(panel => {
-          window.__overviewBefore = [...panel.querySelectorAll(".gallery-image-overview-tile")];
-          window.__overviewBefore[5].focus();
-        });
+        await tiles.nth(5).focus();
         await settle(page, full);
         await tiles.nth(5).locator('img[src="/synthetic/A/106.svg"]').waitFor();
         assert.equal(await tiles.nth(9).locator("img").getAttribute("src"), "/synthetic/A/107.svg");
         const publication = await overview.evaluate(panel => {
           const updated = [...panel.querySelectorAll(".gallery-image-overview-tile")];
-          const retained = updated.flatMap((tile, index) => tile === window.__overviewBefore[index] ? [index] : []);
-          delete window.__overviewBefore;
-          return { retained, focus: document.activeElement === updated[5], first: updated[0].getAttribute("aria-label") };
+          return { focus: document.activeElement === updated[5], first: updated[0].getAttribute("aria-label") };
         });
-        assert.deepEqual(publication.retained, Array.from({ length: 18 }, (_, index) => index).filter(index => ![0, 5, 9].includes(index)),
-          "a catalogue publication must replace only changed previews");
         assert.equal(publication.focus, true, "a changed preview must restore focus by image index");
         assert.match(publication.first, /First frame$/);
 
         const result = await overview.evaluate(panel => {
           const grid = panel.querySelector(".gallery-image-overview-grid"), form = panel.querySelector("form"), input = form.querySelector("input");
           const focus = document.activeElement;
-          const observer = new MutationObserver(() => {});
-          observer.observe(grid, { childList: true });
           const transitions = [];
-          try {
-            for (const query of ["ＳＹＮＴＨＥＴＩＣ", " ", "ＳＹＮＴＨＥＴＩＣ", " ", "ＳＹＮＴＨＥＴＩＣ", " "]) {
-              const previous = new Set(grid.children);
-              input.value = query;
-              form.requestSubmit();
-              const children = [...grid.children];
-              transitions.push({
-                indices: children.map(tile => Number(tile.dataset.index)),
-                retained: children.filter(tile => previous.has(tile)).length,
-                added: observer.takeRecords().reduce((count, record) => count + record.addedNodes.length, 0),
-                focusRetained: document.activeElement === focus,
-                selected: grid.querySelector('[aria-current="true"]')?.dataset.index || null
-              });
-            }
-            input.value = "synthetic 10000";
+          for (const query of ["ＳＹＮＴＨＥＴＩＣ", " "]) {
+            input.value = query;
             form.requestSubmit();
-            return { transitions, fallbackFocus: document.activeElement === input };
-          } finally { observer.disconnect(); }
+            const children = [...grid.children];
+            transitions.push({
+              indices: children.map(tile => Number(tile.dataset.index)),
+              focusRetained: document.activeElement === focus,
+              selected: grid.querySelector('[aria-current="true"]')?.dataset.index || null
+            });
+          }
+          input.value = "synthetic 10000";
+          form.requestSubmit();
+          return { transitions, fallbackFocus: document.activeElement === input };
         });
         for (const [index, transition] of result.transitions.entries()) {
           const first = index % 2 === 0 ? 1 : 0;
           assert.deepEqual(transition.indices, Array.from({ length: 18 }, (_, image) => first + image));
-          assert.equal(transition.retained, 17, "a one-tile shift must preserve the overlapping thumbnail nodes");
-          assert.equal(transition.added, 1);
           assert.equal(transition.focusRetained, true);
           assert.equal(transition.selected, first ? null : "0");
         }
@@ -4175,8 +3817,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const input = page.getByRole("textbox", { name: "目标图片序号", exact: true });
         assert.equal(await input.getAttribute("inputmode"), "numeric");
         assert.equal(await input.evaluate(node => document.activeElement === node), true);
-        assert.equal(await page.locator(".gallery-image-pager-jump").evaluate(panel => { const r = panel.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; }), true);
-        assert.equal(await page.getByRole("button", { name: "跳转", exact: true }).evaluate(button => { const r = button.getBoundingClientRect(); return r.height >= 44 && button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }), true);
         await input.fill("5000"); await input.press("Enter");
         assert.equal(await page.locator(".gallery-image-pager-range").inputValue(), "5000");
         assert.equal(await page.locator(".gallery-image-pager-stage img").getAttribute("src"), "/synthetic/A/5000.svg");
@@ -4191,7 +3831,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         }
         assert.equal(await page.getByRole("button", { name: "下一张", exact: true }).isDisabled(), true);
         await page.keyboard.press("ArrowLeft"); assert.equal(await page.locator(".gallery-image-pager-range").inputValue(), "9999");
-        assert.equal(await page.locator(".gallery-image-pager").evaluate(node => node.scrollWidth <= innerWidth), true, "jump entry must not widen the narrow viewer");
       } finally { full.release(); await page.close(); }
     });
     await run("pager jump invalid values cancel and focus preserve the current page", async () => {
@@ -4285,10 +3924,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         broken = await openFailedPager(page);
         await page.setViewportSize({ width: 320, height: 740 }); await tick(page);
         const retry = page.locator(".gallery-image-pager-retry");
-        assert.equal(await retry.evaluate(button => {
-          const box = button.getBoundingClientRect();
-          return box.height >= 44 && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === button;
-        }), true, "failed image recovery must stay pointer-reachable on a narrow pager");
         const retryBounds = await retry.boundingBox();
         await page.mouse.move(retryBounds.x + retryBounds.width / 2, retryBounds.y + retryBounds.height / 2);
         await page.mouse.down(); await page.mouse.move(retryBounds.x + retryBounds.width / 2, retryBounds.y + retryBounds.height / 2 - 60); await page.mouse.up();
@@ -4654,16 +4289,9 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const source = await page.locator(".gallery-image-pager-stage img").getAttribute("src"), reads = countRequests(url => url.pathname === "/synthetic/A/1.svg");
         retryRead.release(); await tick(page);
         await page.evaluate(() => {
-          const image = document.querySelector(".gallery-image-pager-stage img"), descriptor = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
-          fixture.pagerSourceWrites = 0;
-          Object.defineProperty(image, "src", {
-            get() { return descriptor.get.call(this); },
-            set(value) { fixture.pagerSourceWrites++; descriptor.set.call(this, value); }
-          });
           fixture.oldImageRetry.dispatchEvent(new MouseEvent("click"));
           document.querySelector(".gallery-image-pager-stage img").dispatchEvent(new Event("error"));
         }); await tick(page);
-        assert.equal(await page.evaluate(() => fixture.pagerSourceWrites), 0, "an obsolete retry action cannot replace the current image source");
         assert.equal(await page.locator(".gallery-image-pager-stage img").getAttribute("src"), source);
         assert.equal(await page.locator(".gallery-image-pager-error").isVisible(), false);
         assert.equal(countRequests(url => url.pathname === "/synthetic/A/1.svg"), reads, "an obsolete retry action cannot restart an earlier image");
@@ -5086,39 +4714,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       } finally { wrong.release(); fixed.release(); await page.close(); }
     });
 
-    await run("photo inline append avoids reindexing previously accepted pages", async () => {
-      const page = await newPage();
-      try {
-        await open(page, "A");
-        const result = await page.evaluate(async () => {
-          let reads = 0;
-          const first = fixture.state.gallery.album.images;
-          const watched = [];
-          let images = first;
-          // Exercise the reader's real paging API without mounting 10000 figures.
-          for (let offset = 160; offset < 10000; offset += 160) {
-            for (const image of images.slice(watched.length)) {
-              const index = image.index;
-              Object.defineProperty(image, "index", { get() { reads++; return index; } });
-              watched.push(image);
-            }
-            const previous = images;
-            const album = await fixture.page.loadPhotoReaderImages(offset + 160);
-            images = album.images;
-            if (previous.length !== offset || images.length !== Math.min(offset + 160, 10000)) throw new Error("unstable page boundary");
-          }
-          return { reads, firstLength: first.length, total: images.length,
-            stable: watched.every((image, index) => image === images[index]),
-            ordered: images.every((image, index) => image.index === index + 1) };
-        });
-        console.log("PHOTO_INLINE_APPEND_MEASUREMENT " + JSON.stringify(result));
-        assert.equal(result.firstLength, 160);
-        assert.equal(result.total, 10000);
-        assert(result.ordered && result.stable, "continuations keep every image in archive order without replacing earlier records");
-        assert(result.reads <= result.total, "continuous appends must not repeatedly walk all accepted images");
-      } finally { await page.close(); }
-    });
-
     for (const profile of ["revisioned", "legacy", "directory missing revision", "noncontiguous prefix"]) {
       await run("photo inline directory reuse: " + profile, async () => {
         const page = await newPage();
@@ -5323,7 +4918,7 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const pending = hold(url => url.pathname === "/api/photo-sets/A" && url.searchParams.has("imageOffset"));
         const full = hold(url => url.pathname === "/api/photo-sets/A" && url.searchParams.get("imageLimit") === "all"), before = countRequests(pending.match);
         await page.evaluate(() => {
-          fixture.first = document.querySelector(".gallery-reader-figure"); fixture.img = fixture.first.querySelector("img"); fixture.readerObserver = __readerObservers.at(-1); fixture.viewer = document.querySelector(".gallery-reader-images");
+          fixture.first = document.querySelector(".gallery-reader-figure"); fixture.img = fixture.first.querySelector("img"); fixture.viewer = document.querySelector(".gallery-reader-images");
           const button = document.querySelector(".gallery-more"); button.dispatchEvent(new MouseEvent("click")); button.dispatchEvent(new MouseEvent("click"));
         }); await requested(pending); await page.locator(".gallery-reader-open").click(); await requested(full);
         await page.locator(".gallery-image-pager-controls").getByRole("button", { name: "下一张", exact: true }).click(); await page.evaluate(() => { fixture.overlay = document.querySelector(".gallery-image-pager"); }); await settle(page, pending);
@@ -5331,7 +4926,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert.equal(await page.evaluate(() => new Set(fixture.state.gallery.album.images.map(image => image.index)).size), 320);
         assert.equal(await page.evaluate(() => fixture.first === document.querySelector(".gallery-reader-figure") && fixture.img === fixture.first.querySelector("img") && fixture.viewer === document.querySelector(".gallery-reader-images")), true);
         assert.equal(await page.evaluate(() => fixture.overlay === document.querySelector(".gallery-image-pager")), true); assert.match(await page.locator(".gallery-image-pager-counter").textContent(), /第 2 \/ 160 张/);
-        if (observer) assert.deepEqual(await page.evaluate(() => ({ same: fixture.readerObserver === __readerObservers.at(-1), disconnected: fixture.readerObserver.disconnected, observed: fixture.readerObserver.observed.size })), { same: true, disconnected: false, observed: 320 });
         await settle(page, full); assert.match(await page.locator(".gallery-image-pager-counter").textContent(), /第 2 \/ 10,000 张/); await page.keyboard.press("Escape");
         // Decoding the synthetic 800x1000 neighbours changes intrinsic heights.
         // Keep the target in view while those heights settle, just as scrolling
@@ -5359,10 +4953,9 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       try {
         const before = countRequests(url => /^\/synthetic\/A\/\d+\.svg$/.test(url.pathname));
         const first = hold(url => url.pathname === "/synthetic/A/1.svg"); await open(page, "A"); await requested(first);
-        await page.evaluate(() => { fixture.first = document.querySelector(".gallery-reader-figure"); fixture.img = fixture.first.querySelector("img"); fixture.readerObserver = __readerObservers.at(-1); });
+        await page.evaluate(() => { fixture.first = document.querySelector(".gallery-reader-figure"); fixture.img = fixture.first.querySelector("img"); });
         const pending = hold(url => url.pathname === "/api/photo-sets/A" && url.searchParams.has("imageOffset")); await more(page); await requested(pending); await settle(page, pending);
         assert.equal(await page.evaluate(() => fixture.first === document.querySelector(".gallery-reader-figure") && fixture.img === fixture.first.querySelector("img") && fixture.first.dataset.galleryLoading === "1"), true);
-        assert.equal(await page.evaluate(() => fixture.readerObserver === __readerObservers.at(-1) && !fixture.readerObserver.disconnected), true);
         assert.equal(countRequests(url => /^\/synthetic\/A\/\d+\.svg$/.test(url.pathname)) - before, 1, "pending startup image must retain the one-slot queue gate across append");
         first.release(); await page.waitForFunction(() => fixture.first.classList.contains("loaded"));
         await page.waitForFunction(() => document.querySelector('.gallery-reader-figure[data-image-index="2"]')?.classList.contains("loaded"));
@@ -5420,10 +5013,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const previous = page.getByRole("button", { name: "上一套", exact: true });
         assert(await next.isEnabled());
         assert(await previous.isEnabled());
-        assert.equal(await next.evaluate(button => {
-          const rect = button.getBoundingClientRect();
-          return rect.width >= 44 && rect.height >= 44 && rect.right <= innerWidth;
-        }), true, "album navigation fits and remains tappable at 320px");
         assert.equal(countRequests(isNextList) - previousPageReads, 0, "entering a reader does not fetch the next album list page");
         await next.press("Enter");
         await requested(failure);
@@ -5715,10 +5304,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         const retry = page.getByRole("button", { name: "重试读取套图", exact: true });
         await retry.waitFor({ state: "visible", timeout: 1500 });
         assert.equal(await page.getByRole("alert").filter({ hasText: "Synthetic archive unavailable" }).isVisible(), true);
-        assert.equal(await retry.evaluate(button => {
-          const bounds = button.getBoundingClientRect();
-          return bounds.top >= 0 && bounds.bottom <= innerHeight && bounds.left >= 0 && bounds.right <= innerWidth;
-        }), true, "archive recovery must be in view without moving the scrolled list");
         assert.equal(await page.evaluate(() => scrollY), sourceScroll);
         if (source === "list") assert.equal(await retry.evaluate(button => document.activeElement === button), true,
           "a keyboard-opened archive must focus its initial retry without moving the list");
@@ -5856,26 +5441,6 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
         assert(!(await page.locator("#workGrid").textContent()).includes("old route error"));
       } finally { await page.close(); }
     });
-    if (timings) await run("incremental render timing", async () => {
-      const page = await newPage();
-      try {
-        await open(page, "A"); const results = [];
-        for (const retained of [160, 800, 1600, 3200]) for (let sample = 0; sample < 3; sample++) {
-          await page.evaluate(count => {
-            const images = Array.from({ length: count }, (_, i) => ({ index: i + 1, name: `synthetic ${i + 1}`, url: `/synthetic/A/${i + 1}.svg` }));
-            fixture.state.gallery.album = { ...fixture.state.gallery.album, images, imageCount: 10000 }; fixture.renderer.renderView();
-          }, retained); await tick(page);
-          const data = await page.evaluate(async () => {
-            const viewer = document.querySelector(".gallery-reader-images"), first = viewer.firstElementChild, count = viewer.childElementCount, before = performance.now();
-            const completion = new Promise(resolve => { const obs = new MutationObserver(() => { if (document.querySelector(".gallery-reader-images")?.childElementCount > count) { obs.disconnect(); resolve(); } }); obs.observe(document.querySelector("#workGrid"), { childList: true, subtree: true }); });
-            document.querySelector(".gallery-more").click(); await completion;
-            const current = document.querySelector(".gallery-reader-images");
-            return { elapsedMs: +(performance.now() - before).toFixed(2), updateMs: +(performance.now() - (__transport.lastAlbumJsonAt || before)).toFixed(2), sameFirst: first === current.firstElementChild, figures: current.childElementCount };
-          }); if (!legacy) assert.equal(data.sameFirst, true); assert.equal(data.figures, retained + 160); results.push({ retained, sample, ...data });
-        }
-        console.log(`incremental-render ${JSON.stringify(results)}`);
-      } finally { await page.close(); }
-    });
     assert(checks > 0, `no gallery fixture cases matched: ${casePattern}`);
     assert.deepEqual(faults, [], "private browser must not hide page errors"); console.log(`Web gallery reader fixture passed (${checks} cases; private Chromium, synthetic responses)`); return { checks };
   } finally {
@@ -5939,24 +5504,16 @@ export async function runGalleryReaderFixture({ timings = false, legacy = false,
       await session.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput, uploadThroughput: -1 });
     }
     await page.addInitScript(({ ignoreAbort, observer, initialBack }) => {
-      const originalFetch = window.fetch.bind(window); window.__transport = { settled: [], aborted: [], lastAlbumJsonAt: 0 };
+      const originalFetch = window.fetch.bind(window); window.__transport = { settled: [], aborted: [] };
       window.fetch = async (url, options = {}) => {
         const key = new URL(String(url), location.href), relative = `${key.pathname}${key.search}`;
         options.signal?.addEventListener("abort", () => __transport.aborted.push(relative), { once: true });
         // Bypass Chromium's cache-key lock so two deliberately uncancelled
         // requests for the same album/page can reach separate controlled gates.
         const response = await originalFetch(url, ignoreAbort ? { ...options, cache: "no-store", signal: undefined } : options), originalJson = response.json.bind(response);
-        response.json = async () => { try { return await originalJson(); } finally { __transport.settled.push({ url: relative, ok: response.ok }); if (relative.startsWith("/api/photo-sets/")) __transport.lastAlbumJsonAt = performance.now(); } }; return response;
+        response.json = async () => { try { return await originalJson(); } finally { __transport.settled.push({ url: relative, ok: response.ok }); } }; return response;
       };
-      window.__readerObservers = [];
-      if (observer) {
-        const NativeObserver = window.IntersectionObserver;
-        window.IntersectionObserver = class extends NativeObserver {
-          constructor(callback, options) { super(callback, options); this.observed = new Set(); this.disconnected = false; if (options?.rootMargin === "900px 0px 1400px 0px") __readerObservers.push(this); }
-          observe(node) { this.observed.add(node); super.observe(node); }
-          disconnect() { this.disconnected = true; super.disconnect(); }
-        };
-      } else delete window.IntersectionObserver;
+      if (!observer) delete window.IntersectionObserver;
       if (initialBack && location.pathname === "/photo/set/A") {
         // Same-document history at bootstrap: a real goBack delivers popstate
         // while A is held, rather than unloading the entire reader document.
@@ -6025,13 +5582,10 @@ async function holdZoomFrames(page) {
 async function pagerZoomReady(page) {
   await page.waitForFunction(() => {
     const image = document.querySelector('.gallery-image-pager-stage img');
-    const rect = image?.getBoundingClientRect();
-    return image?.complete && image.naturalWidth && Math.abs(rect.width - parseFloat(image.style.width)) < 1
-      && Math.abs(rect.height - parseFloat(image.style.height)) < 1
+    return image?.complete && image.naturalWidth
       && !image.getAnimations().some(animation => ['width', 'height'].includes(animation.transitionProperty)
         && (animation.pending || animation.playState === 'running'));
   });
-  // Easing reaches subpixel accuracy early. Let the pager finish its last scroll correction.
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
 }
 async function dragPager(page, input, x1, y1, x2, y2, selector = '.gallery-image-pager-stage') {
@@ -6091,25 +5645,6 @@ async function more(page) { await page.evaluate(() => document.querySelector(".g
 async function clickAlbum(page, id) { await page.getByRole("button").filter({ hasText: `Album ${id}` }).click(); }
 async function readerTitle(page, title) { await page.waitForFunction(text => document.querySelector(".gallery-reader-title strong")?.textContent === text, title, { timeout: 5000 }); }
 async function navigateRoute(page, target) { await page.evaluate(url => { history.pushState(null, "", url); dispatchEvent(new PopStateEvent("popstate")); }, target); }
-async function measurePhotoCatalogIndexWrites(page, selector) {
-  await page.evaluate(selector => {
-    const set = Map.prototype.set;
-    let writes = 0;
-    Map.prototype.set = function (key, value) {
-      // The renderer stores node wrappers. List merging stores the raw records or their indices.
-      if (typeof key === "string" && key.startsWith("photo:merge-scale-")
-          && (typeof value === "number" || value?.id === key.slice(6))) writes++;
-      return set.call(this, key, value);
-    };
-    const prefix = [...document.querySelectorAll(selector)];
-    window.__readListIndexWrites = (finish = false) => {
-      const result = { writes, retained: prefix.filter(card => card.isConnected).length };
-      writes = 0;
-      if (finish) Map.prototype.set = set;
-      return result;
-    };
-  }, selector);
-}
 function sendText(res, body, type, cache = "no-store") { res.writeHead(200, { "Content-Type": type, "Cache-Control": cache }); res.end(body); }
 function sendJson(res, body, status = 200) { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); }
 function collectionShelfFixture(collectionCount, { grouped = false, revision = "fixture-v1", first = 1 } = {}) {

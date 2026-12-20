@@ -36,7 +36,7 @@ function observe(promise) {
   return result;
 }
 
-function fixture() {
+export function fixture() {
   const videos = new Map(["a", "b", "c", "d"].map((id) => [id, { id, title: `${id} cached` }]));
   const details = [], adjacent = [], animations = [], collections = [], calls = [], notices = [], errors = [];
   const drawerCloses = [], openings = [], renders = [];
@@ -162,6 +162,7 @@ function fixture() {
   };
 }
 
+if (import.meta.main) {
 {
   const f = fixture();
   f.promote("b"); await flush();
@@ -579,3 +580,4 @@ for (const gallery of [false, true]) {
 }
 
 console.log("short-video-navigation: unknown-neighbor gestures, request ownership, retry, boundaries, route cancellation, collection paging and playback intent passed");
+}
