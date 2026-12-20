@@ -157,7 +157,9 @@ function preferredWorkPageSize(configuredLimit = state.workPageSize) {
 
 async function initializeModuleNavigation() {
   try {
-    const modules = await loadModuleCatalog(() => api("/api/modules", { cache: "no-store" }));
+    // Reuse the shell request, with an independent read if the script or its request failed.
+    const shell = await import("./js/product-context.js?v=20261220-module-context").catch(() => null);
+    const modules = await loadModuleCatalog(() => shell?.productContext ?? api("/api/modules", { cache: "no-store" }));
     els.productTabs = renderWebModuleNavigation(els.productNav, modules);
     syncNavigationState(state.activeView);
   } catch (error) {
@@ -1016,6 +1018,10 @@ async function applyRoute(route, options = {}) {
       await codePrefixPage.applyRoute(next, { navigationIntent, preserveSearchDraft: options.preserveSearchDraft });
     } else if (next.view === "people") {
       if (!await setPeopleScope(next.peopleScope || "main") || !isCurrent()) return;
+      // On a direct link the library can establish the account before the module catalog does.
+      if (!state.routeReady && !position && !isAndroidClient && isWorkBrowseRoute(next)) {
+        state.sortMode = readWorkBrowsePreference()?.sort || DEFAULT_FANHAO_WORK_SORT;
+      }
       if (workListRestore?.position) state.filterMode = workListRestore.position.filterMode;
       if (!options.preserveSearchDraft) clearWorkSearch();
       const routePerson = next.personId

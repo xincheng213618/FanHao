@@ -147,7 +147,7 @@ const visibleMedia = new Map();
 const resolutionQueue = new Map();
 let catalogMediaReads = createMediaReads();
 let libraryMediaReads = createMediaReads();
-let resolutionRenderTimer;
+let mediaRenderTimer;
 const mediaObserver = new IntersectionObserver((entries) => {
   for (const { target, isIntersecting } of entries) {
     if (isIntersecting) visibleMedia.set(target, target.dataset.code);
@@ -763,14 +763,20 @@ function readItemMedia(item, { cache, active, controller }) {
   const indexed = usesIndexedMedia(item);
   const key = itemMediaKey(item);
   const { preview, result } = indexed ? readIndexedMedia(item, signal) : { result: readCatalogMedia(code, signal) };
+  let jasnaMatchChanged = false;
   const promise = result.catch(() => null).then((copies) => {
-    if (!signal.aborted && (copies != null || resolutionQueue.has(key))) cache.set(key, copies);
+    if (!signal.aborted && (copies != null || resolutionQueue.has(key))) {
+      const match = jasnaFilters.length ? prepareJasnaFilters(jasnaFilters) : null;
+      const before = match?.(jasnaProfiles(item), jasnaFilters[0]);
+      cache.set(key, copies);
+      jasnaMatchChanged = before !== match?.(jasnaProfiles(item), jasnaFilters[0]);
+    }
     return copies;
   }).finally(() => {
     if (signal.aborted) return;
     active.delete(key);
-    if (resolutionQueue.delete(key) && !resolutionRenderTimer) {
-      resolutionRenderTimer = setTimeout(() => renderResults(false, true), 250);
+    if ((resolutionQueue.delete(key) || jasnaMatchChanged) && !mediaRenderTimer) {
+      mediaRenderTimer = setTimeout(() => renderResults(false, true), 250);
     }
     loadVisibleMedia();
   });
@@ -1420,8 +1426,8 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
   }
   if (recentPreview) recentPreview.visible = false;
   const visiblePosition = reuseCards && !pendingPosition && state.shown && window.scrollY > 0 ? currentResultPosition() : null;
-  clearTimeout(resolutionRenderTimer);
-  resolutionRenderTimer = undefined;
+  clearTimeout(mediaRenderTimer);
+  mediaRenderTimer = undefined;
   resolutionQueue.clear();
   const query = normalize(state.query);
   const codeQuery = normalizeCode(query);

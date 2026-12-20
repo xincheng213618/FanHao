@@ -208,8 +208,8 @@
           preloadEntryModule("/standalone-app.js?v=20261120-photo-resume-01");
         } else if (!shortVideoEntry) {
           // The shell imports the core dynamically, so preload both module URLs.
-          preloadEntryModule("/fanhao-app.js?v=20261218-jasna");
-          preloadEntryModule("/app.js?v=20261218-jasna");
+          preloadEntryModule("/fanhao-app.js?v=20261220-module-context");
+          preloadEntryModule("/app.js?v=20261220-module-context");
         }
       })();
     </script>
@@ -334,7 +334,7 @@
       </div>
     </template>
 
-    <script type="module" src="/js/product-context.js"></script>
+    <script type="module" src="/js/product-context.js?v=20261220-module-context"></script>
     <script type="module">
       const pathname = window.location.pathname;
       const shortVideoEntry = /^\/(?:short-videos|short-video|douyin)(?:\/|$)/.test(pathname);
@@ -362,7 +362,7 @@
       } else {
         await window.__fanhaoStylesReady;
         try {
-          await import("/fanhao-app.js?v=20261218-jasna");
+          await import("/fanhao-app.js?v=20261220-module-context");
         } catch {
           window.__fanhaoReportStartupFailure?.();
         } finally {

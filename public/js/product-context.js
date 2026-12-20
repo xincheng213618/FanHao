@@ -3,8 +3,11 @@ import { renderWebModuleNavigation } from "./module-navigation.js";
 
 // The same Web assets can be served by the suite or either product host.
 // Standalone navigation must only advertise routes that host actually owns.
+export let productContext;
 try {
-  const { product, modules } = await createApiClient()("/api/modules");
+  const isAndroidClient = new URLSearchParams(location.search).get("client") === "android";
+  productContext = await createApiClient({ isAndroidClient })("/api/modules", { cache: "no-store" });
+  const { product, modules } = productContext;
   if (product && product.id !== "suite") {
     document.body.dataset.product = product.id;
     const brand = document.querySelector(".product-brand");
