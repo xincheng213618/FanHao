@@ -39,13 +39,13 @@ class ManagedConnection(sqlite3.Connection):
             self.close()
 
 
-def db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False, factory=ManagedConnection)
+def db(*, timeout: float = 30) -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=timeout, check_same_thread=False, factory=ManagedConnection)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         return conn
     except BaseException:
         conn.close()
@@ -63,6 +63,14 @@ def init_db() -> None:
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS library_follow_receipts (
+              source_id TEXT NOT NULL,
+              sec_uid TEXT NOT NULL,
+              revision INTEGER NOT NULL,
+              active INTEGER NOT NULL,
+              matched INTEGER NOT NULL,
+              PRIMARY KEY (source_id, sec_uid)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS profiles (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               url TEXT NOT NULL UNIQUE,

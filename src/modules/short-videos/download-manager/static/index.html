@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="/styles/controls.css?v=20260809-home-simplify-01" />
     <link rel="stylesheet" href="/styles/profiles.css?v=20261002-workspace-01" />
     <link rel="stylesheet" href="/styles/home.css?v=20260917-api-probe-02" />
-    <link rel="stylesheet" href="/styles/links.css?v=20261002-workspace-01" />
+    <link rel="stylesheet" href="/styles/links.css?v=20261217-links-01" />
     <link rel="stylesheet" href="/styles/library.css?v=20260809-home-simplify-01" />
     <link rel="stylesheet" href="/styles/activity.css?v=20260824-task-list-01" />
     <link rel="stylesheet" href="/styles/responsive.css?v=20261002-workspace-01" />
@@ -113,7 +113,7 @@
           <div class="panel-head links-head">
             <div>
               <div class="panel-title">全库数据库链接</div>
-              <div class="muted">默认显示精简信息；展开单条详情可查看作品 ID、原链接和技术信息。</div>
+              <div class="muted">展开技术详情可查看作品 ID、作者标识和完整错误。</div>
               <details class="db-path-details">
                 <summary>数据库位置</summary>
                 <div class="muted" id="dbPath"></div>
@@ -127,7 +127,9 @@
                 <button data-filter="downloading">下载中 <span class="filter-count" data-link-count="downloading" hidden></span></button>
                 <button data-filter="downloaded">已完成 <span class="filter-count" data-link-count="downloaded" hidden></span></button>
                 <button data-filter="failed">需处理 <span class="filter-count" data-link-count="failed" hidden></span></button>
+                <button data-filter="unavailable" hidden>已不可用 <span class="filter-count" data-link-count="unavailable" hidden></span></button>
               </div>
+              <button class="danger unavailable-action" data-remove-unavailable="toolbar" hidden>移除全库已不可用记录</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -154,6 +156,7 @@
                   <strong>全库维护</strong>
                   <span class="muted">这些操作会影响当前筛选之外的记录，执行前仍会再次确认。</span>
                   <button id="resetFailedAll">全部失败转待下载</button>
+                  <button data-remove-unavailable="maintenance" class="danger" hidden>移除已不可用记录</button>
                   <button id="deleteEmptyFailed" class="danger">删除空壳失败</button>
                   <button id="deleteAllFailed" class="danger">删除所有失败</button>
                 </div>
@@ -404,6 +407,6 @@
 
     <button id="backToTop" class="back-to-top" aria-label="回到顶部" title="回到顶部" hidden><img src="/icons/arrow-up.svg" alt="" /></button>
     <div id="toast" class="toast"></div>
-    <script type="module" src="/app.js?v=20261002-workspace-01"></script>
+    <script type="module" src="/app.js?v=20261217-pacing-01"></script>
   </body>
 </html>

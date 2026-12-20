@@ -64,7 +64,7 @@ export function createLinksFeature(options) {
 
   function isContentUnavailable(link) {
     const issue = String(link.last_error || link.actual_probe_error || "");
-    return String(link.status || "") === "failed" && issue.includes("作品已不可用");
+    return String(link.status || "") === "failed" && issue.startsWith("作品已不可用");
   }
 
   function currentQuerySnapshot() {
@@ -72,6 +72,13 @@ export function createLinksFeature(options) {
   }
 
   function renderSummary() {
+    const canFilterUnavailable = summary?.unavailable != null;
+    const unavailableFilter = document.querySelector('[data-filter="unavailable"]');
+    if (unavailableFilter) unavailableFilter.hidden = !canFilterUnavailable;
+    document.querySelectorAll("[data-remove-unavailable]").forEach((button) => {
+      button.hidden = !canFilterUnavailable
+        || (button.dataset.removeUnavailable === "toolbar" && currentFilter !== "unavailable");
+    });
     document.querySelectorAll("[data-link-count]").forEach((node) => {
       const key = node.dataset.linkCount || "all";
       const value = summary ? Number(summary[key] || 0) : null;
@@ -124,6 +131,11 @@ export function createLinksFeature(options) {
       : rawIssue)
       || (link.download_intent === "quality_upgrade" ? "等待最高画质重下" : "");
     const issueIsWarning = status === "failed" || link.download_intent === "quality_upgrade";
+    const removeLabel = contentUnavailable ? "移除已不可用记录" : "删除数据库记录";
+    const removeButton = `<button class="danger link-delete-button"
+      data-link-delete="${escapeHtml(link.id || "")}" data-link-aweme-id="${escapeHtml(link.aweme_id)}"
+      data-unavailable="${contentUnavailable}" title="${removeLabel}" aria-label="${removeLabel}"
+      >${status === "failed" ? (contentUnavailable ? "移除" : "删除") : "删除记录"}</button>`;
     return `
     <tr data-link-id="${escapeHtml(link.id)}" data-link-aweme-id="${escapeHtml(link.aweme_id || "")}">
       <td class="work-cell">
@@ -161,6 +173,7 @@ export function createLinksFeature(options) {
           <dl>
             <div><dt>作品 ID</dt><dd>${escapeHtml(link.aweme_id || "—")}</dd></div>
             <div><dt>作者标识</dt><dd>${escapeHtml(link.author_sec_uid || link.author_uid || "—")}</dd></div>
+            ${rawIssue ? `<div><dt>完整错误</dt><dd>${escapeHtml(rawIssue)}</dd></div>` : ""}
           </dl>
         </details>
       </td>
@@ -168,22 +181,16 @@ export function createLinksFeature(options) {
         ${status === "downloaded" && link.media_type === "article"
           ? `<a class="link-open-button" href="/api/library/media?id=${encodeURIComponent(link.id)}" target="_blank" rel="noreferrer">阅读</a>` : ""}
         <a class="link-open-button" href="${href}" target="_blank" rel="noreferrer">打开</a>
-        <details class="row-actions-menu">
-          <summary>更多</summary>
-           ${status === "failed" && !contentUnavailable && supportsLinkRetry() ? `
-            <button
-              class="link-retry-button"
-              data-link-retry="${escapeHtml(link.id || "")}"
-              data-link-aweme-id="${escapeHtml(link.aweme_id)}"
-            >重新加入下载队列</button>
-          ` : ""}
-          <button
-            class="danger link-delete-button"
-            data-link-delete="${escapeHtml(link.id || "")}"
-            data-link-aweme-id="${escapeHtml(link.aweme_id)}"
-            title="${contentUnavailable ? "移除这条已不可用的数据库记录" : "只删除这条数据库记录"}"
-          >${contentUnavailable ? "移除已不可用记录" : "删除数据库记录"}</button>
-        </details>
+        ${status === "failed" ? `
+          <div class="failed-link-actions">
+            ${!contentUnavailable && supportsLinkRetry() ? `
+              <button class="link-retry-button" title="重新加入下载队列"
+                data-link-retry="${escapeHtml(link.id || "")}"
+                data-link-aweme-id="${escapeHtml(link.aweme_id)}">重试</button>
+            ` : ""}
+            ${removeButton}
+          </div>` : `
+          <details class="row-actions-menu"><summary>更多</summary>${removeButton}</details>`}
       </td>
     </tr>
   `;
@@ -430,6 +437,24 @@ export function createLinksFeature(options) {
     refresh().catch(() => {});
   }
 
+  async function deleteUnavailable() {
+    const buttons = document.querySelectorAll("[data-remove-unavailable]");
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      const path = "/api/links/delete-unavailable";
+      const preview = await post(path, { scope: "all", dry_run: true });
+      if (!preview.eligible) return toast("全库没有已不可用记录");
+      if (!window.confirm(`移除全库 ${preview.eligible} 条已不可用记录？\n\n包括当前筛选外和未加载的记录。保留其他失败记录和所有本地文件。`)) return;
+      const result = await post(path, { scope: "all", snapshot: preview.snapshot });
+      toast(`已移除 ${result.changed} 条已不可用记录`);
+      document.querySelector(".maintenance-menu")?.removeAttribute("open");
+      refreshState().catch(() => {});
+      await refresh();
+    } finally {
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  }
+
   async function deleteAllFailed() {
     const ok = window.confirm("确定删除全库所有失败链接吗？有标题、作者、封面的失败记录也会一起从数据库删除，后续不会再重试。");
     if (!ok) return;
@@ -446,7 +471,9 @@ export function createLinksFeature(options) {
     if (!ok) return;
     if (button) button.disabled = true;
     try {
-      const result = await post("/api/links/delete", { id: linkId });
+      const payload = button?.dataset.unavailable === "true"
+        ? { id: linkId, aweme_id: awemeId, unavailable_only: true } : { id: linkId };
+      const result = await post("/api/links/delete", payload);
       toast(`已删除作品 ${result.aweme_id || awemeId || linkId}`);
       rows = rows.filter((link) => Number(link.id) !== Number(linkId));
       total = Math.max(0, total - Number(result.changed || 0));
@@ -475,6 +502,9 @@ export function createLinksFeature(options) {
     $("resetFailedCurrent").addEventListener("click", () => resetFailed("current").catch((err) => toast(err.message)));
     $("resetFailedAll").addEventListener("click", () => resetFailed("all").catch((err) => toast(err.message)));
     $("deleteEmptyFailed").addEventListener("click", () => deleteEmptyFailed().catch((err) => toast(err.message)));
+    document.querySelectorAll("[data-remove-unavailable]").forEach((button) => {
+      button.addEventListener("click", () => deleteUnavailable().catch((err) => toast(err.message)));
+    });
     $("deleteAllFailed").addEventListener("click", () => deleteAllFailed().catch((err) => toast(err.message)));
     $("loadMoreLinks").addEventListener("click", () => loadMore().catch((err) => toast(err.message)));
     $("linksBody").addEventListener("click", (event) => {

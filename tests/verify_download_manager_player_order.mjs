@@ -188,7 +188,14 @@ def initialization_contracts():
     database.init_db(); database.init_db()
     with database.db() as conn:
         assert conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?',(INDEX,)).fetchone()
-        assert [tuple(r) for r in conn.execute("SELECT type,name,sql FROM sqlite_schema WHERE name<>? ORDER BY name",(INDEX,))] == old_schema
+        # The frozen database predates both the player index and follow receipts.
+        # Account for the one additive table and compare every prior DDL verbatim.
+        schema = [tuple(r) for r in conn.execute("SELECT type,name,sql FROM sqlite_schema WHERE name<>? ORDER BY name",(INDEX,))]
+        assert [row for row in schema if row[1] != "library_follow_receipts"] == old_schema
+        assert [row[:2] for row in schema if row not in old_schema] == [("table", "library_follow_receipts")]
+        assert [(r["name"], r["pk"]) for r in conn.execute("PRAGMA table_info(library_follow_receipts)")] == [
+            ("source_id", 1), ("sec_uid", 2), ("revision", 0), ("active", 0), ("matched", 0)
+        ]
         conn.execute('DROP INDEX '+INDEX)
         database.migrate_link_preview_columns(conn)
         assert conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?',(INDEX,)).fetchone()

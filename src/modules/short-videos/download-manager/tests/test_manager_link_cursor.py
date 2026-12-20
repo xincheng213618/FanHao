@@ -8,6 +8,59 @@ from tests import test_manager_database_lifecycle
 class ManagerLinkCursorTests(unittest.TestCase):
     run_isolated = test_manager_database_lifecycle.ManagerDatabaseLifecycleTests.run_isolated
 
+    def test_unavailable_preview_and_removal_do_not_expand_to_other_failures(self):
+        self.run_isolated(r'''
+from unittest.mock import MagicMock
+from manager_core.database import db, init_db
+from manager_core.http_api import Handler
+from manager_core.maintenance import delete_link
+from manager_core.read_models import list_links, refresh_links
+
+init_db()
+def post(**payload):
+    handler = object.__new__(Handler)
+    handler.path = '/api/links/delete-unavailable'
+    handler.read_json = lambda: payload
+    handler.send_json = MagicMock()
+    handler.do_POST()
+    return handler.send_json.call_args.args[0]
+
+unavailable = '作品已不可用（作者可能已删除作品或更改可见权限）'
+with db() as conn:
+    conn.executemany("""INSERT INTO links(id,aweme_id,kind,url,status,discovered_at,last_seen_at,
+        last_error,actual_probe_error,is_missing_from_profile)
+        VALUES(?,?,'video','https://example.invalid','failed','2026-01-01','2026-01-01',?,?,?)""", [
+        (1,'offpage',unavailable,None,0), (2,'visible','',unavailable,1),
+        (3,'download','PermissionError: 作品已不可用.mp4',None,0),
+        (4,'unknown','Failed to get video detail',unavailable,1),
+        (5,'ok',unavailable,None,1), (6,'other','Failed to download aweme assets',None,0),
+    ])
+    conn.execute("UPDATE links SET status='downloaded' WHERE id=5")
+query = dict(status=['unavailable'], include_summary=['1'], paging=['cursor'], limit=['1'])
+page = list_links(query)
+assert page['total'] == page['summary']['unavailable'] == 2 and page['summary']['failed'] == 5
+assert page['links'][0]['id'] == 2 and page['has_more']
+assert list_links(dict(query, cursor=[page['next_cursor']]))['links'][0]['id'] == 1
+assert list_links(dict(query, q=['visible']))['summary']['unavailable'] == 1
+assert refresh_links(dict(query,ids=['1,3,4,5,6']))['missing_ids'] == [3,4,5,6]
+assert not post(scope='all')['ok'] and not post(scope='current', dry_run=True)['ok']
+preview = post(scope='all', dry_run=True)
+assert preview['eligible'] == 2 and list_links({})['total'] == 6
+with db() as conn:
+    conn.execute("UPDATE links SET status='pending' WHERE id=1")
+    conn.execute("UPDATE links SET last_error=? WHERE id=6", (unavailable,))
+assert not post(scope='all',snapshot=preview['snapshot'])['ok']
+assert not delete_link(dict(id=1,aweme_id='offpage',unavailable_only=True))['ok']
+assert not delete_link(dict(id=2,aweme_id='wrong',unavailable_only=True))['ok']
+assert delete_link(dict(id=2,aweme_id='visible',unavailable_only=True))['changed'] == 1
+preview = post(scope='all', dry_run=True)
+assert preview['eligible'] == 1
+result = post(scope='all',snapshot=preview['snapshot'])
+assert result['changed'] == 1 and result['disk_files_deleted'] is False
+assert post(scope='all',dry_run=True)['eligible'] == 0
+assert {r['id'] for r in list_links({})['links']} == {1,3,4,5}
+''')
+
     def test_http_routes_reject_invalid_cursor_and_refresh_ids(self):
         self.run_isolated(r'''
 from http import HTTPStatus

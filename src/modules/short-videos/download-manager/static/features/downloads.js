@@ -2,7 +2,22 @@ import { api, post } from "../core/api.js";
 import { $, escapeHtml, safeUrl, toast } from "../core/dom.js";
 import { displayDouyinId, formatCompact, formatCountdown, formatDateTime } from "../core/format.js";
 
+function isEmptyDetailResponse(result) {
+  // Older sidecars dropped http_status when they attached an error string.
+  return (Number(result.http_status) === 200 && result.body_len === 0)
+    || (!result.http_status && /^Empty 200 response for \/aweme\/v1\/web\/aweme\/detail\//i.test(result.error || ""));
+}
+
 export function inferProbeDiagnostic(result) {
+  if (isEmptyDetailResponse(result) && result.diagnostic?.rule !== "payload.empty_200") {
+    return {
+      outcome: "risk_control",
+      rule: "payload.empty_200",
+      label: "响应正文为空，疑似请求受限",
+      detail: "已收到 HTTP 200，响应正文为 0 字节。",
+      action: "请等待冷却结束后自动重试，避免连续测试或手动恢复。",
+    };
+  }
   if (result.diagnostic) return result.diagnostic;
   const message = String(result.message || "").replace(/\s+/g, " ").trim();
   if (result.kind === "busy" || message.includes("自动下载正在运行")) {
@@ -42,6 +57,7 @@ export function inferProbeDiagnostic(result) {
 
 export function buildProbePresentation(result) {
   const endpoint = result.endpoint || "/aweme/v1/web/aweme/detail/";
+  if (isEmptyDetailResponse(result)) result = { ...result, transport_ok: true, http_status: 200, body_len: 0 };
   const status = result.http_status ? `HTTP ${result.http_status}` : "未收到 HTTP 响应";
   const elapsed = Number.isFinite(Number(result.elapsed_ms)) ? ` · ${Number(result.elapsed_ms)} ms` : "";
   const busy = result.kind === "busy" || String(result.message || "").includes("自动下载正在运行");
@@ -89,11 +105,13 @@ export function createDownloadsFeature(options) {
     const countdown = formatCountdown(guard.remaining_seconds);
     const proxy = state.download?.proxy ? `当前代理：${state.download.proxy}` : "当前未配置下载代理";
     $("downloadGuardTitle").textContent = plannedPause ? "下载主动休息中" : "下载保护已暂停";
-    $("downloadGuardReason").textContent = guard.reason || "详情接口疑似触发平台保护";
+    $("downloadGuardReason").textContent = guard.reason || "下载异常，等待自动重试";
     $("downloadGuardTime").textContent = `预计 ${resumeAt || "稍后"} 自动重试（剩余 ${countdown}）`;
     $("downloadGuardHelp").textContent = plannedPause
       ? "本轮达到安全下载量，系统会自动继续处理剩余队列。"
-      : "系统会在保护冷却结束后自动重试；期间可更新代理或 Cookie。";
+      : guard.kind === "risk_control"
+        ? "冷却结束后将按间隔自动重试，无需反复测试或手动恢复。"
+        : "请查看失败记录，检查保存目录和网络。冷却结束后会自动重试。";
     $("downloadGuard").title = proxy;
   }
 
@@ -429,7 +447,7 @@ export function createDownloadsFeature(options) {
         statusClass = "is-resting";
       } else {
         primaryStatus = "异常保护暂停";
-        nextAction = "切换 VPN 或更新 Cookie 后，先测试作品接口；通过后再立即继续下载";
+        nextAction = "预计 " + (countdown || "稍后") + " 后自动重试";
         statusClass = "is-warning";
       }
     }

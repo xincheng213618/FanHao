@@ -37,6 +37,13 @@
   min-width: 0;
 }
 
+@media (min-width: 981px) {
+  .home-links-panel .links-tools {
+    width: min(580px, calc(100% - 210px));
+    flex-shrink: 0;
+  }
+}
+
 .preview-cell {
   width: 72px;
 }
@@ -210,6 +217,45 @@ td.time-cell {
 
 .link-actions-cell {
   vertical-align: middle;
+  white-space: normal;
+}
+
+.failed-link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 5px;
+}
+
+.failed-link-actions button {
+  padding: 5px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 500;
+  background: transparent;
+  border: 0;
+}
+
+.failed-link-actions button:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 760px) {
+  .failed-link-actions {
+    margin-top: 0;
+    gap: 8px;
+  }
+
+  .failed-link-actions button {
+    padding: 7px 10px;
+  }
+}
+
+.links-tools .unavailable-action {
+  justify-self: end;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .link-open-button {
@@ -232,12 +278,14 @@ td.time-cell {
 
 .row-actions-menu[open] {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
 }
 
 .row-actions-menu button {
   width: 100%;
-  padding: 6px 8px;
+  min-width: 0;
+  padding: 6px 2px;
   white-space: normal;
 }
 

@@ -20,6 +20,8 @@ from auth import CookieManager
 from config import ConfigLoader
 from control import QueueManager, RateLimiter, RetryHandler
 from core import DouyinAPIClient, DownloaderFactory, LoginRequiredError, URLParser
+from core.api_client import DETAIL_ENDPOINT as DETAIL_PROBE_ENDPOINT
+from core.api_client import RISK_STATUSES
 from server.jobs import JobManager, ServerProgressReporter
 from storage import FileManager
 from utils.logger import setup_logger
@@ -78,6 +80,9 @@ class _ServerDeps:
             self.cookie_manager.get_cookies()
         self.file_manager = FileManager(config.get("path"))
         self.rate_limiter = RateLimiter(max_per_second=float(config.get("rate_limit", 2) or 2))
+        server_cfg = config.get("server") or {}
+        detail_rate = server_cfg.get("detail_rate_limit") if isinstance(server_cfg, dict) else None
+        self.detail_limiter = RateLimiter(float(detail_rate)) if detail_rate else None
         self.retry_handler = RetryHandler(max_retries=int(config.get("retry_times", 3) or 3))
         self.queue_manager = QueueManager(max_workers=int(config.get("thread", 5) or 5))
 
@@ -102,6 +107,7 @@ async def _execute_download(
         async with DouyinAPIClient(
             deps.cookie_manager.get_cookies(),
             proxy=deps.config.get("proxy"),
+            detail_limiter=deps.detail_limiter,
         ) as api_client:
             if is_short_url(url):
                 resolve_started = time.monotonic()
@@ -179,13 +185,11 @@ async def _execute_download(
         raise
 
 
-DETAIL_PROBE_ENDPOINT = "/aweme/v1/web/aweme/detail/"
-
-
 def _probe_diagnostic(
     *,
     kind: str,
     http_status: int | None,
+    body_len: int | None = None,
     error: str = "",
     filter_reason: str = "",
 ) -> Dict[str, str]:
@@ -273,7 +277,15 @@ def _probe_diagnostic(
             "detail": f"filter_reason={normalized_filter}",
             "action": action,
         }
-    if http_status in {401, 403, 405, 412, 429, 444}:
+    if http_status == 200 and body_len == 0:
+        return {
+            "outcome": "risk_control",
+            "rule": "payload.empty_200",
+            "label": "响应正文为空，疑似请求受限",
+            "detail": "已收到 HTTP 200，响应正文为 0 字节。",
+            "action": "请等待冷却结束后自动重试，避免连续测试或手动恢复。",
+        }
+    if http_status in RISK_STATUSES:
         label = "请求频率受限" if http_status == 429 else "平台拒绝当前请求"
         action = (
             "等待冷却后再测试，并适当降低请求频率。"
@@ -325,6 +337,7 @@ async def _probe_aweme_detail(aweme_id: str, deps: "_ServerDeps") -> Dict[str, A
         async with DouyinAPIClient(
             deps.cookie_manager.get_cookies(),
             proxy=deps.config.get("proxy"),
+            detail_limiter=deps.detail_limiter,
         ) as api_client:
             params = await api_client._default_query()
             params.update({"aweme_id": aweme_id, "aid": "6383"})
@@ -337,6 +350,8 @@ async def _probe_aweme_detail(aweme_id: str, deps: "_ServerDeps") -> Dict[str, A
             detail = data.get("aweme_detail") if isinstance(data, dict) else None
             error = str(api_client.last_error or "").strip()
             kind = str(api_client.last_error_kind or "").strip()
+            http_status = api_client.last_http_status
+            body_len = api_client.last_body_len
     except LoginRequiredError as exc:
         error = str(exc)
         return {
@@ -376,11 +391,6 @@ async def _probe_aweme_detail(aweme_id: str, deps: "_ServerDeps") -> Dict[str, A
             "elapsed_ms": elapsed_ms(started),
         }
 
-    http_status = 200 if not error else None
-    if error.startswith("HTTP "):
-        raw_status = error.split(":", 1)[0].removeprefix("HTTP ").strip()
-        http_status = int(raw_status) if raw_status.isdigit() else None
-
     if isinstance(detail, dict) and detail:
         author = detail.get("author") if isinstance(detail.get("author"), dict) else {}
         return {
@@ -413,7 +423,9 @@ async def _probe_aweme_detail(aweme_id: str, deps: "_ServerDeps") -> Dict[str, A
         error = f"filter_reason={filter_reason}"
 
     transport_ok = http_status is not None
-    if kind == "anti_bot" and http_status == 403:
+    if http_status == 200 and body_len == 0:
+        message = "已连接抖音，详情接口返回空响应，疑似请求受限"
+    elif kind == "anti_bot" and http_status == 403:
         message = "已连接抖音，但详情接口仍被平台保护拒绝"
     elif transport_ok:
         message = "详情接口已响应，但没有返回可下载的作品信息"
@@ -426,12 +438,14 @@ async def _probe_aweme_detail(aweme_id: str, deps: "_ServerDeps") -> Dict[str, A
         "transport_ok": transport_ok,
         "download_ready": False,
         "http_status": http_status,
+        "body_len": body_len,
         "kind": kind or "detail_missing",
         "message": message,
         "error": error or "详情接口未返回作品信息",
         "diagnostic": _probe_diagnostic(
             kind=kind or "detail_missing",
             http_status=http_status,
+            body_len=body_len,
             error=error or "详情接口未返回作品信息",
             filter_reason=filter_reason,
         ),

@@ -630,6 +630,7 @@ class RuntimeCharacterizationTests(unittest.TestCase):
                         "downloading": 0,
                         "downloaded": 0,
                         "failed": 2,
+                        "unavailable": 0,
                     },
                 )
                 manager_row = manager_failed.get("links", [])[0]

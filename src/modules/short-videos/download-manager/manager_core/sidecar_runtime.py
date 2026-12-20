@@ -12,7 +12,7 @@ from typing import Any
 
 from .common import elapsed_ms, normalize_proxy, now_iso, row_text, tail_text
 from .config import DEFAULT_OUTPUT_DIR, GALLERY_MUSIC_INTENT, LOG_DIR, QUALITY_UPGRADE_INTENT
-from .database import add_event, db, failure_guard_threshold, is_antibot_error, setting
+from .database import add_event, db, is_antibot_error, setting
 from .domain_manifest import download_record_hash, existing_downloaded_work, manifest_has
 from .downloader_client import downloader_command, free_port, sidecar_json, write_sidecar_config
 from .runtime import download_timing
@@ -476,9 +476,9 @@ class SidecarRuntimeMixin:
         port: int,
         active: dict[str, sqlite3.Row],
         output_dir: str,
-    ) -> tuple[int, int, int, bool]:
-        """Return processed, successful and failed counts, plus whether any link became terminal."""
-        processed = success = failed = 0
+    ) -> tuple[int, int, int, bool, int]:
+        """Return processed, successful, failed, any terminal outcome and risk requeues."""
+        processed = success = failed = risk_count = 0
         settled = False
         for sidecar_job_id, link in list(active.items()):
             try:
@@ -549,12 +549,8 @@ class SidecarRuntimeMixin:
                 error_text = str(error)
                 anti_bot = is_antibot_error(error_text)
                 if anti_bot:
-                    self._mark_pending(link, f"详情接口疑似风控，等待换 IP 或冷却后重试：{error_text[:500]}")
-                    with self.lock:
-                        self.failure_guard_consecutive = max(
-                            self.failure_guard_consecutive,
-                            max(0, failure_guard_threshold() - 1),
-                        )
+                    self._mark_pending(link, f"详情接口疑似受限，等待冷却后重试：{error_text[:500]}")
+                    risk_count += 1
                     add_event("warn", f"{link['aweme_id']} 详情接口疑似风控，已转回待下载")
                 else:
                     self._mark_failed(link, error_text)
@@ -583,7 +579,7 @@ class SidecarRuntimeMixin:
                 )
                 failed += 1
                 processed += 1
-        return processed, success, failed, settled
+        return processed, success, failed, settled, risk_count
 
     def _job_status(self, job_id: int) -> str | None:
         with db() as conn:

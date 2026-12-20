@@ -200,7 +200,17 @@ async function verifyDownloadProbeClassification(browser) {
         ok: false,
         message: "自动下载正在运行，无需单独测试接口",
       });
-      return { structured, legacy, busy };
+      const empty = buildProbePresentation({
+        transport_ok: true, download_ready: false, http_status: 200, body_len: 0,
+        diagnostic: { outcome: "risk_control", rule: "payload.empty_200", label: "响应正文为空" },
+      });
+      const legacyEmpty = buildProbePresentation({
+        transport_ok: false, http_status: null, kind: "anti_bot",
+        error: "Empty 200 response for /aweme/v1/web/aweme/detail/ (anti-bot)",
+        diagnostic: { rule: "probe.unclassified" },
+      });
+      const offline = buildProbePresentation({ transport_ok: false, kind: "network", error: "timeout" });
+      return { structured, legacy, busy, empty, legacyEmpty, offline };
     });
     assert.equal(result.structured.tone, "is-warning");
     assert.match(result.structured.summary, /HTTP 403/);
@@ -213,6 +223,15 @@ async function verifyDownloadProbeClassification(browser) {
     assert.equal(result.busy.diagnostic.rule, "runtime.busy");
     assert.equal(result.busy.diagnostic.label, "自动下载运行中");
     assert.doesNotMatch(result.busy.summary, /连接失败/);
+    for (const entry of [result.empty, result.legacyEmpty]) {
+      assert.equal(entry.tone, "is-warning");
+      assert.match(entry.summary, /HTTP 200/);
+      assert.doesNotMatch(entry.summary, /连接失败|未收到 HTTP 响应/);
+      assert.equal(entry.diagnostic.rule, "payload.empty_200");
+      assert.match(entry.diagnostic.label, /正文为空/);
+    }
+    assert.equal(result.offline.tone, "is-error");
+    assert.match(result.offline.summary, /未收到 HTTP 响应/);
   } finally {
     await page.close();
   }
@@ -714,6 +733,7 @@ async function verifyLinksUnavailablePresentation(browser) {
         settings: { save: async () => {} },
         refreshState: async () => {},
       });
+      feature.bind();
       window.linksUnavailable = feature.refresh();
     });
     await waitForRequests(page, 1);
@@ -723,7 +743,7 @@ async function verifyLinksUnavailablePresentation(browser) {
         last_error: "作品已不可用（作者可能已删除作品或更改可见权限）：7681299406105568677",
       }],
       total: 1,
-      summary: { all: 1, pending: 0, failed: 1 },
+      summary: { all: 1, pending: 0, failed: 1, unavailable: 1 },
     });
     await page.evaluate(() => window.linksUnavailable);
 
@@ -735,7 +755,40 @@ async function verifyLinksUnavailablePresentation(browser) {
     assert.match(result.row, /已不可用/);
     assert.match(result.row, /作者可能已删除作品或更改可见权限；可移除此记录/);
     assert.equal(result.retryExists, false);
-    assert.match(result.deleteText || "", /移除已不可用记录/);
+    assert.equal(result.deleteText, "移除");
+    assert.ok(await page.getByRole("button", { name: "移除已不可用记录", exact: true }).isVisible());
+    assert.equal(await page.locator(".row-actions-menu").count(), 0);
+    assert.ok(await page.locator('[data-remove-unavailable="maintenance"]').isVisible());
+    await page.locator('[data-filter="unavailable"]').click();
+    await waitForRequests(page, 2);
+    assert.match(await page.evaluate(() => window.__managerRequests[1].url), /status=unavailable/);
+    await settleRequest(page, 1, {
+      links: [{ ...linkFixture(4, "已下架图文", "failed"), last_error: "作品已不可用" }],
+      total: 1, summary: { all: 1, failed: 1, unavailable: 1 },
+    });
+    await page.evaluate(() => {
+      window.confirm = (message) => { window.confirmMessage = message; return false; };
+    });
+    const toolbar = page.locator('[data-remove-unavailable="toolbar"]');
+    await toolbar.click();
+    await waitForRequests(page, 3);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(window.__managerRequests[2].body)), { scope: "all", dry_run: true });
+    await settleRequest(page, 2, { eligible: 108, snapshot: "first" });
+    await page.waitForFunction(() => window.confirmMessage?.includes("108"));
+    assert.equal(await page.evaluate(() => window.__managerRequests.length), 3);
+    await page.evaluate(() => { window.confirm = () => true; });
+    await toolbar.click();
+    await waitForRequests(page, 4);
+    await settleRequest(page, 3, { eligible: 108, snapshot: "second" });
+    await waitForRequests(page, 5);
+    assert.deepEqual(await page.evaluate(() => {
+      const { url, body } = window.__managerRequests[4];
+      return [url, JSON.parse(body)];
+    }), ["/api/links/delete-unavailable", { scope: "all", snapshot: "second" }]);
+    await settleRequest(page, 4, { ok: true, changed: 108 });
+    await waitForRequests(page, 6);
+    await settleRequest(page, 5, { links: [], total: 0, summary: { all: 0, failed: 0, unavailable: 0 } });
+    await page.waitForFunction(() => !document.querySelector("#linksBody tr[data-link-id]"));
   } finally {
     await page.close();
   }
@@ -1094,6 +1147,9 @@ function fixtureHtml() {
     <button id="syncManifest"></button><button id="resetFailedCurrent"></button><button id="resetFailedAll"></button>
     <button id="deleteEmptyFailed"></button><button id="deleteAllFailed"></button><input id="linksSearch">
     <button data-filter="" class="active"></button><button data-filter="failed"></button>
+    <button data-filter="unavailable" hidden>已不可用</button>
+    <button data-remove-unavailable="maintenance" hidden>维护操作</button>
+    <button data-remove-unavailable="toolbar" hidden>移除全库已不可用记录</button>
     <span data-link-count="all"></span><span data-link-count="failed"></span>
     <section class="home-links-panel"><div class="table-wrap"><table><tbody id="linksBody"></tbody></table></div></section>
     <div id="linksPager"></div><button id="loadMoreLinks"></button><div id="dbPath"></div>

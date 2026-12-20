@@ -9,6 +9,7 @@ import aiohttp
 from yarl import URL
 
 from auth import MsTokenManager
+from control import RateLimiter
 from utils.cookie_utils import sanitize_cookies
 from utils.logger import setup_logger
 from utils.timing import elapsed_ms, timing_event
@@ -24,6 +25,10 @@ except Exception:  # pragma: no cover - optional dependency
 logger = setup_logger("APIClient")
 
 _LOGIN_REQUIRED_STATUS_CODES = {2483}
+DETAIL_ENDPOINT = "/aweme/v1/web/aweme/detail/"
+RISK_STATUSES = {401, 403, 405, 412, 429, 444}
+# Allow the supervisor to stop the worker pool and persist its longer cooldown.
+_DETAIL_REFUSAL_PAUSE_SECONDS = 60
 
 
 class LoginRequiredError(Exception):
@@ -85,9 +90,18 @@ class DouyinAPIClient:
         "login_time",
     }
 
-    def __init__(self, cookies: Dict[str, str], proxy: Optional[str] = None):
+    def __init__(
+        self,
+        cookies: Dict[str, str],
+        proxy: Optional[str] = None,
+        *,
+        detail_limiter: RateLimiter | None = None,
+    ):
         self.cookies = sanitize_cookies(cookies or {})
         self.proxy = str(proxy or "").strip()
+        self.detail_limiter = detail_limiter
+        self.last_http_status: int | None = None
+        self.last_body_len: int | None = None
         self._session: Optional[aiohttp.ClientSession] = None
         self._browser_post_aweme_items: Dict[str, Dict[str, Any]] = {}
         self._browser_post_stats: Dict[str, int] = {}
@@ -251,12 +265,18 @@ class DouyinAPIClient:
         await self._ensure_session()
         self.last_error = ""
         self.last_error_kind = ""
-        delays = [1, 2, 5]
+        limiter = self.detail_limiter if path == DETAIL_ENDPOINT else None
+        delays = (2, 4, 8) if limiter else (1, 2, 5)
         last_exc: Optional[Exception] = None
         aweme_id = str(params.get("aweme_id") or "")
         aid = str(params.get("aid") or "")
 
         for attempt in range(max_retries):
+            self.last_http_status = None
+            self.last_body_len = None
+            if limiter:
+                # Each retry and each detail fallback is a real API request.
+                await limiter.acquire()
             sign_started = time.monotonic()
             signed_url, request_headers = self.build_signed_request(path, params)
             timing_event(
@@ -275,9 +295,10 @@ class DouyinAPIClient:
                     headers=request_headers,
                     proxy=self.proxy or None,
                 ) as response:
-                    status = response.status
+                    status = self.last_http_status = response.status
                     if response.status == 200:
                         body = await response.read()
+                        self.last_body_len = len(body)
                         if not body:
                             timing_event(
                                 "api_request_attempt",
@@ -290,17 +311,18 @@ class DouyinAPIClient:
                                 elapsed_ms=elapsed_ms(request_started),
                                 result="empty_200",
                             )
-                            # Empty 200 response is a common anti-bot signal
-                            # from Douyin. Retry with a fresh signature.
+                            self.last_error_kind = "anti_bot"
+                            self.last_error = f"Empty 200 response for {path} (anti-bot)"
+                            if limiter:
+                                limiter.defer(_DETAIL_REFUSAL_PAUSE_SECONDS)
+                                return {}
                             logger.warning(
-                                "Empty 200 response for %s (attempt %d/%d), "
-                                "likely anti-bot; will retry",
+                                "Empty 200 response for %s (attempt %d/%d)",
                                 path,
                                 attempt + 1,
                                 max_retries,
                             )
-                            self.last_error_kind = "anti_bot"
-                            last_exc = RuntimeError(f"Empty 200 response for {path} (anti-bot)")
+                            last_exc = RuntimeError(self.last_error)
                             if attempt < max_retries - 1:
                                 delay = delays[min(attempt, len(delays) - 1)]
                                 await asyncio.sleep(delay)
@@ -331,6 +353,8 @@ class DouyinAPIClient:
                                 )
                                 self.last_error = f"Non-JSON 200 response for {path}"
                                 self.last_error_kind = "anti_bot"
+                                if limiter:
+                                    limiter.defer(_DETAIL_REFUSAL_PAUSE_SECONDS)
                                 return {}
                         result = data if isinstance(data, dict) else {}
                         if _is_login_required(result):
@@ -367,13 +391,14 @@ class DouyinAPIClient:
                             status_code=result.get("status_code"),
                         )
                         return result
-                    if response.status < 500 and response.status != 429:
+                    if response.status < 500 and (response.status != 429 or limiter):
                         body = await response.read()
+                        self.last_body_len = len(body)
                         body_text = " ".join(body.decode("utf-8", errors="replace").split())[:300]
                         self.last_error = f"HTTP {response.status}"
                         if body_text:
                             self.last_error = f"{self.last_error}: {body_text}"
-                        is_antibot = response.status == 403 or any(
+                        is_antibot = (limiter is not None and status in RISK_STATUSES) or status == 403 or any(
                             marker in body_text.lower()
                             for marker in ("argussecurityplugin", "uifid not found", "anti-bot")
                         )
@@ -390,7 +415,9 @@ class DouyinAPIClient:
                             status=status,
                             body_len=len(body),
                             elapsed_ms=elapsed_ms(request_started),
-                            result="retry_antibot_status" if is_antibot else "non_retry_status",
+                            result="risk_status" if limiter and is_antibot else (
+                                "retry_antibot_status" if is_antibot else "non_retry_status"
+                            ),
                         )
                         log_fn = logger.debug if suppress_error else logger.error
                         log_fn(
@@ -400,6 +427,9 @@ class DouyinAPIClient:
                             body_text,
                         )
                         if not is_antibot:
+                            return {}
+                        if limiter:
+                            limiter.defer(_DETAIL_REFUSAL_PAUSE_SECONDS)
                             return {}
                         last_exc = RuntimeError(self.last_error)
                     else:
@@ -414,6 +444,8 @@ class DouyinAPIClient:
                             result="retry_status",
                         )
                         last_exc = RuntimeError(f"HTTP {response.status} for {path}")
+                        if limiter:
+                            self.last_error_kind = "http_error"
             except LoginRequiredError:
                 raise
             except Exception as exc:
@@ -429,6 +461,8 @@ class DouyinAPIClient:
                     error=str(exc)[:500],
                 )
                 last_exc = exc
+                if limiter:
+                    self.last_error_kind = "network"
 
             if attempt < max_retries - 1:
                 delay = delays[min(attempt, len(delays) - 1)]
@@ -447,11 +481,14 @@ class DouyinAPIClient:
                     path,
                     delay,
                 )
-                await asyncio.sleep(delay)
+                if limiter:
+                    limiter.defer(delay)
+                else:
+                    await asyncio.sleep(delay)
 
         log_fn = logger.debug if suppress_error else logger.error
         log_fn("Request failed after %d attempts: path=%s, error=%s", max_retries, path, last_exc)
-        self.last_error = str(last_exc or "")
+        self.last_error = (str(last_exc) or type(last_exc).__name__) if last_exc else ""
         if self.last_error and not self.last_error_kind:
             self.last_error_kind = "network"
         return {}
@@ -552,11 +589,15 @@ class DouyinAPIClient:
             )
 
             data = await self._request_json(
-                "/aweme/v1/web/aweme/detail/",
+                DETAIL_ENDPOINT,
                 params,
                 suppress_error=(suppress_error or aid != self._DETAIL_AID_CANDIDATES[-1]),
             )
             if not data:
+                # A refused or exhausted request must not restart the retry budget
+                # on another candidate. Explicit content filters still fall through.
+                if self.detail_limiter and self.last_error_kind:
+                    return None
                 continue
 
             detail = data.get("aweme_detail")

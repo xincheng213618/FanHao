@@ -246,7 +246,9 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
                             self.stop_event.set()
                             break
 
-                done, ok, bad, sidecar_settled = self._poll_active_sidecar_jobs(job_id, port, active, output_dir)
+                done, ok, bad, sidecar_settled, risk_count = self._poll_active_sidecar_jobs(
+                    job_id, port, active, output_dir
+                )
                 if done:
                     processed += done
                     success += ok
@@ -257,8 +259,10 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
                         if ok > 0:
                             self.cycle_idle_since = None
                     update_job(job_id, processed=processed, success=success, failed=failed)
-                    if self._record_failure_guard_outcome(ok, bad):
-                        self._enter_failure_guard(job_id, concurrency, target_limit, profile_id, watch_new)
+                    if self._record_failure_guard_outcome(ok, bad, risk_count):
+                        self._enter_failure_guard(
+                            job_id, concurrency, target_limit, profile_id, watch_new, risk_count
+                        )
                         guard_triggered = True
                         self.stop_event.set()
                         break
@@ -305,8 +309,10 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
             if self.stop_event.is_set():
                 stopped = True
                 self._stop_sidecar_process()
-                for link in active.values():
-                    self._mark_pending(link, "下载被停止，等待下次继续")
+                for sidecar_job_id, link in active.items():
+                    message = "下载保护暂停，等待恢复" if guard_triggered else "下载被停止，等待下次继续"
+                    self._mark_pending(link, message)
+                    self._finish_download_attempt(sidecar_job_id, "pending", error=message)
                 active.clear()
             with self.lock:
                 self.active = False
@@ -326,7 +332,7 @@ class SidecarDownloadManager(DownloadGuardMixin, SidecarRuntimeMixin, DownloadMa
                 message=(
                     "主动分段暂停，等待自动恢复"
                     if cycle_pause_triggered
-                    else "保护暂停，等待换 IP 或自动恢复"
+                    else self.failure_guard_reason
                     if guard_triggered
                     else "已停止"
                     if stopped

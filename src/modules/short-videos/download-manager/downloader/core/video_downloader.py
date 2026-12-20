@@ -55,7 +55,7 @@ class VideoDownloader(BaseDownloader):
             if error_kind == "content_unavailable":
                 message = f"{last_error or '作品已不可用（作者可能已删除作品或更改可见权限）'}：{aweme_id}"
             elif error_kind == "anti_bot":
-                message = f"详情接口被抖音风控拦截，稍后自动重试：{aweme_id}"
+                message = f"详情接口疑似触发风控，稍后重试：{aweme_id}"
                 if last_error:
                     message = f"{message}（{last_error}）"
             else:

@@ -426,8 +426,10 @@ assert.doesNotMatch(
   managerIndexSource,
   /id="(?:profileSelect|maxItems|manualLinks|importLinks|watchQueue|backfillGalleryMusic|downloadStart|downloadStop)"/
 );
-assert.match(managerIndexSource, /styles\/links\.css\?v=20261002-workspace-01/);
-assert.match(managerIndexSource, /app\.js\?v=20261002-workspace-01/);
+assert.match(managerIndexSource, /styles\/links\.css\?v=20261217-links-01/);
+assert.match(managerIndexSource, /app\.js\?v=20261217-pacing-01/);
+assert.match(managerIndexSource, /data-filter="unavailable"/);
+assert.match(managerIndexSource, /data-remove-unavailable="maintenance"/);
 assert.match(managerIndexSource, /采集到新作品就直接下载，无需手动开关/);
 assert.match(managerIndexSource, /id="testDownloadApi"[^>]*hidden>测试作品接口/);
 assert.match(managerIndexSource, /id="resumeDownloads"[^>]*class="primary"[^>]*hidden>恢复自动下载/);
@@ -441,10 +443,10 @@ assert.match(linksFeatureSource, /profile_nickname/);
 assert.match(linksFeatureSource, /profile_tab === "like"/);
 
 const managerAppSource = fs.readFileSync(path.join(moduleDir, "static", "app.js"), "utf8");
-assert.match(managerAppSource, /features\/downloads\.js\?v=20260917-api-probe-02/);
+assert.match(managerAppSource, /features\/downloads\.js\?v=20261217-pacing-01/);
 assert.match(managerAppSource, /features\/activity\.js\?v=20260902-extract-reset-01/);
 assert.match(managerAppSource, /features\/library\.js\?v=20261020-articles-01/);
-assert.match(managerAppSource, /features\/links\.js\?v=20261020-articles-01/);
+assert.match(managerAppSource, /features\/links\.js\?v=20261217-links-01/);
 assert.match(managerAppSource, /features\/profiles\.js\?v=20261002-workspace-01/);
 assert.match(managerAppSource, /features\/settings\.js\?v=20260823-auto-collection-01/);
 

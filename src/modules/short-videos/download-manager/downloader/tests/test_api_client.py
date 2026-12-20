@@ -1,10 +1,12 @@
 import asyncio
 import sys
 import types
+from unittest.mock import Mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
+from control import RateLimiter
 from core.api_client import DouyinAPIClient
 
 
@@ -537,6 +539,56 @@ class _FakeApiSession:
 
     async def close(self):
         self.closed = True
+
+
+@pytest.fixture
+def paced_detail(monkeypatch):
+    limiter = Mock(spec=RateLimiter)
+    client = DouyinAPIClient({"msToken": "test"}, detail_limiter=limiter)
+    monkeypatch.setattr(
+        client, "build_signed_request", lambda *_: ("https://example.invalid", {})
+    )
+    return client
+
+
+@pytest.mark.parametrize("status,body", [(200, b""), (200, b"<html>"), (403, b""), (429, b"")])
+async def test_paced_detail_refusal_defers_all_workers_without_retry(paced_detail, status, body):
+    client = paced_detail
+    client._session = _FakeApiSession(_FakeApiResponse(status, body))
+    assert await client.get_video_detail("123") is None
+    assert client._session.get_count == 1
+    assert client.last_http_status == status
+    assert client.last_body_len == len(body)
+    assert client.last_error_kind == "anti_bot"
+    client.detail_limiter.acquire.assert_awaited_once()
+    client.detail_limiter.defer.assert_called_once_with(60)
+
+
+@pytest.mark.parametrize("network_error", [False, True])
+async def test_paced_detail_transient_errors_share_one_retry_budget(paced_detail, network_error):
+    client = paced_detail
+    client._session = _FakeApiSession(*[_FakeApiResponse(503, b"") for _ in range(3)])
+    if network_error:
+        client._session.get = Mock(side_effect=TimeoutError())
+    assert await client.get_video_detail("123") is None
+    assert client.detail_limiter.acquire.await_count == 3
+    assert [call.args[0] for call in client.detail_limiter.defer.call_args_list] == [2, 4]
+    assert client.last_http_status == (None if network_error else 503)
+    assert client.last_error_kind == ("network" if network_error else "http_error")
+    if network_error:
+        assert client.last_error == "TimeoutError"
+
+
+async def test_paced_detail_filter_fallback_is_spaced_and_can_succeed(paced_detail):
+    client = paced_detail
+    detail = {"aweme_id": "123"}
+    client._session = _FakeApiSession(
+        _FakeApiResponse(200, b"{}", {"filter_detail": {"filter_reason": "images_base"}}),
+        _FakeApiResponse(200, b"{}", {"aweme_detail": detail}),
+    )
+    assert await client.get_video_detail("123") == detail
+    assert client.detail_limiter.acquire.await_count == 2
+    client.detail_limiter.defer.assert_not_called()
 
 
 @pytest.mark.asyncio

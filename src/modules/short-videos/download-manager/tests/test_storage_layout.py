@@ -54,6 +54,9 @@ class StorageLayoutTests(unittest.TestCase):
             self.assertIn('filename_template: "{id}"', config_text)
             self.assertIn('folder_template: "{date}_{title}_{id}"', config_text)
             self.assertIn('author_dir: "sec_uid"', config_text)
+            self.assertIn("thread: 4\n", config_text)
+            self.assertIn("rate_limit: 2\n", config_text)
+            self.assertIn("  detail_rate_limit: 0.5\n", config_text)
 
 
 if __name__ == "__main__":

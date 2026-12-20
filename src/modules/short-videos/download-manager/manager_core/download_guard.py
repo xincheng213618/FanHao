@@ -44,6 +44,11 @@ class DownloadGuardMixin:
             self.failure_guard_reason = first_text(state.get("reason"))
             self.failure_guard_kind = first_text(state.get("kind"), "failure_guard")
             self.failure_guard_consecutive = normalize_int(state.get("consecutive", 0), 0, 0, 1000000)
+            # Older guards raised the counter to threshold - 1 on a refusal.
+            # Retain their deadline, but don't present that count as measured.
+            if self.failure_guard_reason.endswith("次下载失败，疑似触发平台保护"):
+                self.failure_guard_reason = "上次下载异常，已保留原定的自动重试时间"
+                self.failure_guard_consecutive = 0
             self.auto_resume_config = (concurrency, limit, profile_id, watch_new)
             timer = threading.Timer(remaining, self._auto_resume_after_guard)
             timer.daemon = True
@@ -52,19 +57,16 @@ class DownloadGuardMixin:
         add_event("info", f"已恢复下载保护暂停，{iso_from_timestamp(until)} 后自动重试")
         return True
 
-    def _record_failure_guard_outcome(self, ok: int, bad: int) -> bool:
-        if ok > 0:
-            with self.lock:
-                self.failure_guard_consecutive = 0
-            return False
-        if bad <= 0:
-            return False
-        threshold = failure_guard_threshold()
-        if threshold <= 0:
-            return False
+    def _record_failure_guard_outcome(self, ok: int, bad: int, risk_count: int = 0) -> bool:
+        threshold = failure_guard_threshold() if bad else 0
         with self.lock:
-            self.failure_guard_consecutive += bad
-            return self.failure_guard_consecutive >= threshold
+            # A mixed poll has no reliable completion order. A refusal still
+            # warrants a pause, independently of the consecutive failure count.
+            if ok:
+                self.failure_guard_consecutive = 0
+            elif threshold > 0:
+                self.failure_guard_consecutive += bad
+            return threshold > 0 and (risk_count > 0 or self.failure_guard_consecutive >= threshold)
 
     def _enter_failure_guard(
         self,
@@ -73,19 +75,23 @@ class DownloadGuardMixin:
         limit: int,
         profile_id: int | None,
         watch_new: bool,
+        risk_count: int = 0,
     ) -> None:
         consecutive = self.failure_guard_consecutive
-        reason = f"连续 {consecutive} 次下载失败，疑似触发平台保护"
+        reason = (
+            f"{risk_count} 个作品的详情请求疑似受限，已转回待下载"
+            if risk_count else f"连续 {consecutive} 次下载失败，请查看失败记录"
+        )
         until = self._schedule_auto_resume(
             concurrency,
             limit,
             profile_id,
             watch_new,
             FAILURE_GUARD_COOLDOWN_SECONDS,
-            "failure_guard",
+            "risk_control" if risk_count else "failure_guard",
             reason,
         )
-        message = f"连续 {consecutive} 次下载失败，已暂停下载；{iso_from_timestamp(until)} 后自动重试"
+        message = f"{reason}。已暂停下载，{iso_from_timestamp(until)} 后自动重试"
         add_event("warn", message)
         update_job(job_id, message=message)
         download_timing(
@@ -94,6 +100,7 @@ class DownloadGuardMixin:
             profile_id=profile_id,
             concurrency=concurrency,
             consecutive=consecutive,
+            risk_count=risk_count,
             cooldown_seconds=FAILURE_GUARD_COOLDOWN_SECONDS,
             resume_at=iso_from_timestamp(until),
         )

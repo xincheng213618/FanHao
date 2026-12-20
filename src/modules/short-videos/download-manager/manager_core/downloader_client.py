@@ -66,7 +66,6 @@ def fallback_ms_token() -> str:
 
 def write_sidecar_config(output_dir: str, concurrency: int) -> Path:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    api_rate_limit = max(8, concurrency * 4)
     proxy = normalize_proxy(setting("download_proxy", ""))
     cookies = parse_netscape_cookie_dict(setting("cookie_file", str(DEFAULT_COOKIE_FILE)))
     if cookies and not str(cookies.get("msToken") or "").strip():
@@ -112,8 +111,7 @@ def write_sidecar_config(output_dir: str, concurrency: int) -> Path:
             "  mix: false",
             "  music: false",
             f"thread: {concurrency}",
-            f"rate_limit: {api_rate_limit}",
-            "rate_jitter: 0.03",
+            "rate_limit: 2",
             "local_dedupe: false",
             "retry_times: 3",
             f"proxy: {json.dumps(proxy, ensure_ascii=False)}",
@@ -125,6 +123,8 @@ def write_sidecar_config(output_dir: str, concurrency: int) -> Path:
             "transcript:",
             "  enabled: false",
             "server:",
+            # One shared budget for every detail attempt, independent of media workers.
+            "  detail_rate_limit: 0.5",
             "  max_jobs: 2000",
             "  job_ttl_seconds: 86400",
             "",

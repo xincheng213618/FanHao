@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from .common import normalize_int
@@ -9,7 +10,7 @@ from .config import GALLERY_MUSIC_INTENT
 from .database import add_event, db
 from .profiles_links import current_profile_id
 from .queue import notify_download_queue_changed, sync_download_queue
-from .read_models import get_state
+from .read_models import UNAVAILABLE_LINK_SQL, get_state
 
 
 def reset_failed_links(payload: dict[str, Any]) -> dict[str, Any]:
@@ -219,6 +220,32 @@ def delete_failed_links(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "changed": changed, "scope": scope, "state": get_state()}
 
 
+def delete_unavailable_links(payload: dict[str, Any]) -> dict[str, Any]:
+    """Confirm exactly the global set shown by the preview, including unloaded pages."""
+    if payload.get("scope") != "all":
+        return {"ok": False, "message": "请确认移除范围为全库已不可用记录"}
+    preview = payload.get("dry_run") is True
+    with db() as conn:
+        conn.execute("BEGIN" if preview else "BEGIN IMMEDIATE")
+        digest = hashlib.sha256()
+        count = 0
+        for row in conn.execute(
+            f"SELECT id, aweme_id, failed_at FROM links WHERE {UNAVAILABLE_LINK_SQL} ORDER BY id"
+        ):
+            digest.update(repr(tuple(row)).encode("utf-8"))
+            count += 1
+        if preview:
+            return {"ok": True, "eligible": count, "snapshot": digest.hexdigest()}
+        if payload.get("snapshot") != digest.hexdigest():
+            return {"ok": False, "message": "已不可用记录有变化，请重新确认后移除"}
+        if count:
+            conn.execute(f"DELETE FROM links WHERE {UNAVAILABLE_LINK_SQL}")
+            sync_download_queue(conn)
+    if count:
+        add_event("info", f"全库已不可用记录已移除 {count} 条")
+    return {"ok": True, "changed": count, "disk_files_deleted": False}
+
+
 def delete_link(payload: dict[str, Any]) -> dict[str, Any]:
     link_id = normalize_int(payload.get("id", 0), 0, 0, 1000000000)
     if link_id <= 0:
@@ -230,7 +257,15 @@ def delete_link(payload: dict[str, Any]) -> dict[str, Any]:
         ).fetchone()
         if row is None:
             return {"ok": False, "message": "这条数据库记录已经不存在"}
-        cur = conn.execute("DELETE FROM links WHERE id=?", (link_id,))
+        if payload.get("unavailable_only") is True:
+            cur = conn.execute(
+                f"DELETE FROM links WHERE id=? AND aweme_id=? AND {UNAVAILABLE_LINK_SQL}",
+                (link_id, payload.get("aweme_id")),
+            )
+            if not cur.rowcount:
+                return {"ok": False, "message": "作品状态已变化，请刷新后重新确认"}
+        else:
+            cur = conn.execute("DELETE FROM links WHERE id=?", (link_id,))
         sync_download_queue(conn)
     changed = cur.rowcount if cur.rowcount is not None else 1
     aweme_id = str(row["aweme_id"] or "")

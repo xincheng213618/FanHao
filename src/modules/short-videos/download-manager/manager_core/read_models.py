@@ -397,6 +397,10 @@ def list_profiles(query: dict[str, list[str]]) -> dict[str, Any]:
 
 
 DOWNLOAD_TIME_SQL = "COALESCE(links.downloaded_at, links.last_started_at, links.last_seen_at, links.discovered_at)"
+# Keep unavailable works a subset of failures, never infer them from an absent
+# profile entry, an HTTP failure or a filename embedded in a filesystem error.
+UNAVAILABLE_LINK_SQL = """links.status='failed'
+    AND COALESCE(NULLIF(links.last_error, ''), links.actual_probe_error, '') LIKE '作品已不可用%'"""
 MANAGER_LINK_COLUMNS = """
     links.id, links.profile_id, links.aweme_id, links.kind, links.url,
     links.author_uid, links.author_sec_uid, links.author_nickname, links.desc,
@@ -437,7 +441,9 @@ def _link_query(query: dict[str, list[str]]) -> dict[str, Any]:
         base_params.extend([like, like, like, like, like, like, like])
     where = list(base_where)
     params = list(base_params)
-    if status:
+    if status == "unavailable":
+        where.append(UNAVAILABLE_LINK_SQL)
+    elif status:
         where.append("links.status=?")
         params.append(status)
     fingerprint = hashlib.sha256(json.dumps(
@@ -517,6 +523,13 @@ def _link_summary(conn: Any, context: dict[str, Any]) -> dict[str, int] | None:
         summary["all"] += count
         if str(row["status"] or "") in summary:
             summary[str(row["status"])] = count
+    # Keep the status histogram index-only. Inspect error text only on failed rows.
+    summary["unavailable"] = 0
+    if summary["failed"]:
+        conditions = [*context["base_where"], UNAVAILABLE_LINK_SQL]
+        summary["unavailable"] = conn.execute(
+            f"SELECT COUNT(*) FROM links {_where_sql(conditions)}", context["base_params"]
+        ).fetchone()[0]
     return summary
 
 

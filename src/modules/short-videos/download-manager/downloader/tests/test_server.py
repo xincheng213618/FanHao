@@ -5,6 +5,7 @@
 
 import asyncio
 from typing import Dict
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -142,8 +143,10 @@ async def test_detail_probe_uses_exact_download_api_and_proxy(tmp_path, monkeypa
     seen: Dict[str, object] = {}
 
     class FakeApiClient:
-        def __init__(self, _cookies, proxy=None):
+        def __init__(self, _cookies, proxy=None, detail_limiter=None):
             seen["proxy"] = proxy
+            self.last_http_status = 200
+            self.last_body_len = 100
             self.last_error = ""
             self.last_error_kind = ""
 
@@ -183,11 +186,40 @@ async def test_detail_probe_uses_exact_download_api_and_proxy(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_detail_probe_reports_real_empty_200_without_creating_a_download(tmp_path, monkeypatch):
+    from server import app as server_app
+
+    config = ConfigLoader(str(tmp_path / "sidecar.yml"))
+    config.update(path=str(tmp_path), server={"detail_rate_limit": 0.5})
+    deps = server_app._ServerDeps(config)
+    assert deps.detail_limiter.min_interval == 2
+    monkeypatch.setattr(deps.cookie_manager, "get_cookies", lambda: {"msToken": "fixture"})
+    monkeypatch.setattr(deps.detail_limiter, "acquire", AsyncMock())
+    session = MagicMock(closed=False, close=AsyncMock())
+    session.get.return_value.__aenter__.return_value = MagicMock(status=200, read=AsyncMock(return_value=b""))
+    monkeypatch.setattr("core.api_client.aiohttp.ClientSession", lambda **_: session)
+    monkeypatch.setattr(
+        server_app.DouyinAPIClient, "build_signed_request",
+        lambda *_: ("https://example.invalid", {}),
+    )
+
+    result = await server_app._probe_aweme_detail("123456789", deps)
+    assert result["transport_ok"] is True and result["download_ready"] is False
+    assert result["http_status"] == 200 and result["body_len"] == 0
+    assert result["diagnostic"]["rule"] == "payload.empty_200"
+    assert "0 字节" in result["diagnostic"]["detail"]
+    session.get.assert_called_once()
+    deps.detail_limiter.acquire.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_detail_probe_reports_antibot_403_as_reached_but_not_ready(tmp_path, monkeypatch):
     from server import app as server_app
 
     class FakeApiClient:
-        def __init__(self, _cookies, proxy=None):
+        def __init__(self, _cookies, proxy=None, detail_limiter=None):
+            self.last_http_status = 403
+            self.last_body_len = 42
             self.last_error = "HTTP 403: ArgusSecurityPlugin Signature Not Found"
             self.last_error_kind = "anti_bot"
 

@@ -1,9 +1,44 @@
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from control.rate_limiter import RateLimiter
+
+
+@pytest.mark.asyncio
+async def test_backlog_is_spaced_and_an_inflight_pause_delays_waiters(monkeypatch):
+    import control.rate_limiter as rl
+
+    now = 0.0
+    sent = []
+    limiter = RateLimiter(0.5)
+
+    async def advance(delay):
+        nonlocal now
+        if len(sent) == 1 and now == 0:
+            limiter.defer(60)
+        now += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(rl, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(rl, "asyncio", SimpleNamespace(sleep=advance))
+    monkeypatch.setattr(rl.random, "uniform", lambda *_: 0.0)
+
+    async def worker():
+        for _ in range(50):
+            await limiter.acquire()
+            sent.append(now)
+
+    await asyncio.gather(*(worker() for _ in range(8)))
+    assert sent[:3] == [0, 60, 62]
+    assert len(sent) == 400
+    assert all(b - a >= 2 for a, b in zip(sent, sent[1:]))
+    assert max(sum(t <= s < t + 300 for s in sent) for t in sent) == 150
+    now += 3600
+    await worker()
+    assert sent[-1] - sent[-50] == 98
 
 
 @pytest.mark.asyncio

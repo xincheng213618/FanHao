@@ -112,7 +112,7 @@ async def test_video_downloader_reports_item_progress(tmp_path, monkeypatch):
         (
             "anti_bot",
             "HTTP 403: Blocked by ArgusSecurityPlugin Uifid Not Found",
-            "详情接口被抖音风控拦截，稍后自动重试：123",
+            "详情接口疑似触发风控，稍后重试：123",
         ),
     ],
 )

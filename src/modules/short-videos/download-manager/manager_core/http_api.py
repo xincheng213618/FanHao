@@ -27,11 +27,15 @@ from .connectivity import probe_download_api
 from .config import BASE_DIR, DEFAULT_FAILURE_GUARD_THRESHOLD, DEFAULT_OUTPUT_DIR, FANHAO_PUBLIC_DIR, MAX_CONCURRENCY, STATIC_DIR, TEST_PROFILE_URL
 from .database import add_event, db, set_setting, setting
 from .domain_manifest import profile_output_dir
+from .follow_sync import apply_library_follow
 from .download_supervisor import download_manager
 from .downloader_client import fetch_aweme_comments
 from .extraction import reset_extract, start_extract, start_following_import, start_refresh_profiles, stop_extract
 from .library import list_library, open_library_folder, resolve_library_media, shared_player_detail, shared_player_list, shared_player_neighbor, shared_player_row, shared_player_summary, shared_player_video_from_row
-from .maintenance import delete_empty_failed_links, delete_failed_links, delete_link, delete_profile, queue_gallery_music_backfill, reset_failed_links, retry_link
+from .maintenance import (
+    delete_empty_failed_links, delete_failed_links, delete_link, delete_profile,
+    delete_unavailable_links, queue_gallery_music_backfill, reset_failed_links, retry_link,
+)
 from .profiles_links import current_profile_id, import_manifest_to_db, set_profile_auto_collect, upsert_links, upsert_profile
 from .queue import (
     ensure_profile_in_download_queue,
@@ -227,6 +231,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(start_extract(payload))
             if parsed.path == "/api/profiles/refresh":
                 return self.send_json(start_refresh_profiles(payload))
+            if parsed.path == "/api/profiles/follow":
+                result, status = apply_library_follow(payload)
+                return self.send_json(result, status=status)
             if parsed.path == "/api/profiles/auto-collect":
                 try:
                     return self.send_json(set_profile_auto_collect(payload))
@@ -315,6 +322,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(queue_gallery_music_backfill(payload))
             if parsed.path == "/api/links/delete-empty-failed":
                 return self.send_json(delete_empty_failed_links(payload))
+            if parsed.path == "/api/links/delete-unavailable":
+                return self.send_json(delete_unavailable_links(payload))
             if parsed.path == "/api/links/delete-failed":
                 return self.send_json(delete_failed_links(payload))
             if parsed.path == "/api/links/delete":
