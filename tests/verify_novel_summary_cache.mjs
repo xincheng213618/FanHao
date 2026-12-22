@@ -497,7 +497,7 @@ async function verifyCatalogEmptySearch() {
   let afterCount = null;
   DatabaseSync.prototype.prepare = function (sql, ...args) {
     const count = /SELECT COUNT\(\*\) AS count FROM novel_chapters/u.test(sql);
-    const page = /SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at\s+FROM novel_chapters/u.test(sql);
+    const page = /SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at(?:, CASE [^\n]+ END AS divider)?\s+FROM novel_chapters/u.test(sql);
     if (page && heldFailure?.stage === "prepare") throw heldFailure.error;
     const statement = inheritedPrepare.call(this, sql, ...args);
     if (!heldFailure && !afterCount) return statement;

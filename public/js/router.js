@@ -307,6 +307,9 @@ export function normalizeRoute(route = {}) {
     ...(view === "manga" && ["started", "unread"].includes(route.mangaReading) ? { mangaReading: route.mangaReading } : {}),
     novelBookId: view === "novels" ? String(route.novelBookId || "").trim() : "",
     novelChapterIndex: view === "novels" ? String(route.novelChapterIndex || "").trim() : "",
+    ...(view === "novels" && route.novelChapterIndex && /^[1-9]\d{0,9}$/.test(route.novelParagraph)
+      ? { novelParagraph: Number(route.novelParagraph) } : {}),
+    ...(view === "novels" && route.novelBookId && !route.novelChapterIndex && route.novelGuide ? { novelGuide: true } : {}),
     novelQuery: view === "novels" ? String(route.novelQuery || route.q || "").trim() : "",
     novelCategory: view === "novels" ? String(route.novelCategory || "all").trim() || "all" : "all",
     ...(view === "novels" && !["mine", "rankings", "manage"].includes(route.novelMode)
@@ -415,6 +418,8 @@ export function routeUrl(route, options = {}) {
     if (next.mangaFavorites) params.set("favorites", "1");
     if (next.mangaReading) params.set("reading", next.mangaReading);
   } else if (next.view === "novels") {
+    if (next.novelGuide) params.set("guide", "1");
+    if (next.novelParagraph) params.set("paragraph", String(next.novelParagraph));
     if (next.novelQuery) params.set("q", next.novelQuery);
     if (next.novelCategory && next.novelCategory !== "all") params.set("category", next.novelCategory);
     if (next.novelReadingStatus) params.set("readingStatus", next.novelReadingStatus);
@@ -792,6 +797,8 @@ function novelRouteFromPath(routePath, params = new URLSearchParams()) {
     gallerySort: "updated",
     novelBookId: specialRoute ? "" : decodeRouteSegment(rest[0] || ""),
     novelChapterIndex: decodeRouteSegment(chapterSegment),
+    ...(chapterSegment && /^[1-9]\d{0,9}$/.test(params.get("paragraph")) ? { novelParagraph: Number(params.get("paragraph")) } : {}),
+    ...(!specialRoute && rest[0] && !chapterSegment && params.get("guide") === "1" ? { novelGuide: true } : {}),
     novelQuery: params.get("q") || params.get("search") || "",
     novelCategory: params.get("category") || "all",
     ...(!mine && !rankings && !manage && ["unread", "reading", "finished", "review"].includes(readingStatus) ? { novelReadingStatus: readingStatus } : {}),

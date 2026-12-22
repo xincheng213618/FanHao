@@ -137,7 +137,7 @@ export function createNovelBookmarkShelf({ api, formatNumber, openBookmark, reop
       row.dataset.novelBookKey = rowKey;
       open.type = remove.type = "button";
       open.className = "novel-bookmark-shelf-open";
-      open.textContent = `${mark.title} · ${Math.round(mark.ratio * 10000) / 100}%`;
+      open.textContent = `${mark.title} · ${Math.round((mark.editionRatio ?? mark.ratio) * 10000) / 100}%`;
       open.setAttribute("aria-label", `${bookTitle} · ${open.textContent}`);
       open.disabled = checkingBook || !book.currentBook || book.currentBook.catalogRevision !== mark.catalogRevision;
       function showConflict() {

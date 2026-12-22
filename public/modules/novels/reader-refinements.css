@@ -116,6 +116,34 @@ body.novel-reader-active:has(.novel-reader-page.night) {
   outline-offset: 3px;
 }
 
+.novel-reader-paper .novel-breadcrumbs {
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 14px;
+}
+
+.novel-reader-paper .novel-breadcrumbs button:not(.novel-list-return) {
+  padding: 4px 0;
+  background: transparent;
+  color: var(--reader-panel-muted);
+  font-size: inherit;
+  overflow-wrap: anywhere;
+}
+
+.novel-reader-paper .novel-breadcrumbs button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.novel-reader-paper h1,
+.novel-reader-paper .novel-reader-meta {
+  overflow-wrap: anywhere;
+}
+
+.novel-reader-paper .novel-reader-meta {
+  color: var(--reader-panel-muted);
+}
+
 .novel-chapter-search {
   position: fixed;
   top: max(12px, env(safe-area-inset-top, 0px));
@@ -349,6 +377,87 @@ body.novel-reader-active:has(.novel-reader-page.night) {
 .novel-reader-position input { width: 100%; }
 .novel-reader-position-hint { color: var(--reader-panel-muted); font-size: 12px; line-height: 1.6; }
 .novel-reader-position-hint.error { color: var(--reader-focus); }
+
+.novel-proof { display: grid; gap: 8px; min-width: 0; }
+.novel-proof strong { font-size: 13px; color: var(--reader-panel-muted); }
+.novel-proof small { font-size: 12px; line-height: 1.6; color: var(--reader-panel-muted); }
+.novel-proof > div { display: flex; gap: 6px; flex-wrap: wrap; }
+.novel-proof button {
+  cursor: pointer;
+  flex: 1 0 auto;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--reader-control-bg);
+  color: var(--reader-panel-ink);
+  border: 1px solid var(--reader-control-line);
+  font: inherit;
+  font-size: 14px;
+}
+.novel-proof button:disabled { opacity: .55; cursor: default; }
+.novel-review-link {
+  padding: 4px 8px;
+  margin-left: 6px;
+  border: none;
+  color: var(--reader-focus);
+  font: inherit;
+  background: none;
+  cursor: pointer;
+}
+.novel-review-link:hover { text-decoration: underline; }
+.novel-proof-review {
+  box-sizing: border-box;
+  width: min(800px, calc(100vw - 24px));
+  height: min(820px, calc(100dvh - 40px));
+  max-width: none;
+  max-height: none;
+  border: 1px solid var(--reader-control-line, #d7e0ea);
+  border-radius: 14px;
+  padding: clamp(14px, 3vw, 28px);
+  color: var(--reader-panel-ink, #243959);
+  background: var(--reader-panel-bg, #fff);
+  overflow: hidden;
+  box-shadow: 0 22px 68px #10234530;
+}
+.novel-proof-review[open] { display: flex; flex-direction: column; gap: 10px; }
+.novel-proof-review::backdrop { background: rgb(20 31 48 / 38%); }
+.novel-proof-review header, .novel-proof-review .proof-tabs { display: flex; align-items: center; gap: 6px; }
+.novel-proof-review header { justify-content: space-between; font-size: 19px; }
+.novel-proof-review :is(button, select) {
+  color: inherit;
+  font: 14px/1.45 "Microsoft YaHei", sans-serif;
+  background: var(--reader-control-bg, #fff);
+  padding: 7px 12px;
+  min-height: 38px;
+  border: 1px solid var(--reader-control-line, #d7e0ea);
+  border-radius: 7px;
+  cursor: pointer;
+}
+.novel-proof-review .proof-source { font-size: 15px; overflow-wrap: anywhere; }
+.novel-proof-review select { width: 100%; }
+.novel-proof-review button[aria-pressed=true] { border-color: currentColor; color: var(--reader-focus, #1265bf); font-weight: 700; }
+.novel-proof-review button:disabled { opacity: .5; cursor: default; }
+.novel-proof-review small { color: var(--reader-panel-muted, #65758b); font-size: 13px; }
+.novel-proof-review .proof-scroll {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  position: relative;
+  padding-right: 6px;
+  font-size: 16px;
+  line-height: 1.9;
+  overflow-wrap: anywhere;
+}
+.novel-proof-review .proof-scroll:not(.original) article { border-top: 1px solid var(--reader-control-line, #e4e8ed); padding: 14px 0; }
+.novel-proof-review .proof-scroll p { margin: 4px 0; }
+.novel-proof-review .original p { text-indent: 2em; margin-bottom: 1em; }
+.novel-proof-review b { font-size: 13px; margin-right: 12px; }
+.novel-proof-review mark { background: #fae2d8; color: #812b18; border-radius: 3px; }
+.novel-proof-review p:last-child mark { background: #c8ecd9; color: #174d3c; }
+@media (max-width: 520px) {
+  .novel-proof-review .proof-tabs button { padding: 6px 7px; font-size: 13px; }
+  .novel-proof-review .proof-scroll { font-size: 15px; }
+}
 
 .novel-reader-page :is(.novel-theme-buttons button.active, .novel-font-buttons button.active) {
   border-color: var(--reader-focus);

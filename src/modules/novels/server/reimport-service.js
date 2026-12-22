@@ -227,7 +227,7 @@ export function createNovelReimportService({
 }
 
 function result(book) { return { kind: "book", book, message: `重新导入完成：${book.chapterCount} 章` }; }
-function resolveLocalSource(book) {
+export function resolveLocalSource(book) {
   const sourcePath = String(book.sourcePath || "").trim(), sourceRoot = String(book.sourceRoot || "").trim();
   if (!path.isAbsolute(sourcePath) || !path.isAbsolute(sourceRoot)) throw failure("NOVEL_REIMPORT_SOURCE", "这本书没有有效的本地 TXT 来源目录", 400);
   if (!fs.existsSync(sourcePath) || !fs.existsSync(sourceRoot)) throw failure("NOVEL_REIMPORT_SOURCE", "原始 TXT 文件或所在目录不存在", 404);

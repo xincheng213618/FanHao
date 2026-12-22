@@ -8,6 +8,7 @@ import { createNovelSettingsProvider } from "./settings.js";
 import { collectedBookWriteArgs, createNovelStore, NOVEL_WRITE_METHODS } from "./store.js";
 import { createNovelWriteWorkerClient } from "./write-worker-client.js";
 import { createNovelTextSearch } from "./text-search-service.js";
+import { createNovelGuideService } from "./guide-service.js";
 import { routeNovelApi } from "./routes.js";
 
 export function createNovelsRuntime({
@@ -29,6 +30,7 @@ export function createNovelsRuntime({
   const reimportArtifactRoot = reimportServiceOptions.artifactRoot || path.join(os.tmpdir(), `fanhao-novel-reimport-${crypto.randomUUID()}`);
   const writeService = createNovelWriteWorkerClient({ ...writeWorkerOptions, dbPath, reimportArtifactRoot, onCommitted: () => readStore.invalidate() });
   const store = { ...readStore, ...Object.fromEntries(NOVEL_WRITE_METHODS.map((method) => [method, writeService[method]])) };
+  const guideService = createNovelGuideService({ dbPath, store });
   const credentialService = createNovelCredentialService({
     credentialRoot: path.join(path.dirname(dbPath), "novel-credentials"),
     pythonPath
@@ -70,6 +72,7 @@ export function createNovelsRuntime({
   async function routeApi(req, res, url) {
     return routeNovelApi(req, res, url, {
       collectionService,
+      guideService,
       notFound,
       novelStore: store,
       novelUploadMaxBodyBytes,
@@ -88,6 +91,7 @@ export function createNovelsRuntime({
   async function stop() {
     lifecycleGeneration += 1;
     textSearch.beginStop();
+    guideService.beginStop();
     credentialService.beginStop?.();
     collectionService.beginStop?.();
     reimportService.beginStop();
@@ -103,7 +107,7 @@ export function createNovelsRuntime({
   }
 
   async function drainBackground() {
-    const drained = await Promise.allSettled([collectionService.stop(), reimportService.stop(), textSearch.stop()]);
+    const drained = await Promise.allSettled([collectionService.stop(), reimportService.stop(), textSearch.stop(), guideService.stop()]);
     const failure = drained.find((result) => result.status === "rejected");
     if (failure) throw failure.reason;
   }
@@ -123,10 +127,12 @@ export function createNovelsRuntime({
       await collectionService.start();
       assertStarting(generation);
       textSearch.start();
+      guideService.start();
     },
     async beginStop() {
       lifecycleGeneration += 1;
       textSearch.beginStop();
+      guideService.beginStop();
       credentialService.beginStop?.();
       collectionService.beginStop?.();
       reimportService.beginStop();

@@ -1,6 +1,7 @@
 export async function routeNovelApi(req, res, url, deps) {
   const {
     collectionService,
+    guideService,
     novelStore,
     notFound: notFoundResponse,
     readJsonBody,
@@ -265,6 +266,24 @@ export async function routeNovelApi(req, res, url, deps) {
     return true;
   }
 
+  const guideMatch = /^\/api\/novels\/([^/]+)\/guide(\/cancel)?$/.exec(url.pathname);
+  if (guideMatch && (req.method === "POST" || (req.method === "GET" && !guideMatch[2]))) {
+    if (!requireLocalAdmin(req, res)) return true;
+    try {
+      const bookId = decodeURIComponent(guideMatch[1]);
+      if (req.method === "GET") {
+        sendJson(res, 200, await guideService.status(bookId, Object.fromEntries(url.searchParams)));
+      } else {
+        const body = await readJsonBody(req, 4096);
+        const action = guideMatch[2] ? guideService.cancel : guideService.run;
+        sendJson(res, 202, action(bookId, body || {}));
+      }
+    } catch (error) {
+      sendJson(res, error.statusCode || 500, { error: error.statusCode ? error.message : "导读服务暂时不可用。" });
+    }
+    return true;
+  }
+
   const textSearchMatch = /^\/api\/novels\/([^/]+)\/search-text$/.exec(url.pathname);
   if (textSearchMatch && req.method === "GET") {
     if (!searchBookText) { notFound(res); return true; }
@@ -308,7 +327,9 @@ export async function routeNovelApi(req, res, url, deps) {
         notFound(res);
         return true;
       }
-      sendJson(res, 200, data);
+      // Use the verified chapter identity, never an arbitrary path or revision from the request.
+      const proof = await guideService?.chapterProof?.(data.book, data.chapter.id).catch(() => null);
+      sendJson(res, 200, { ...data, proof: proof || null });
     } catch (error) {
       sendJson(res, error.statusCode || 500, { error: error.message || "章节读取失败" });
     }

@@ -45,7 +45,9 @@ export function readStoredBookmarks(key) {
       || !Number.isSafeInteger(item.chapterIndex) || item.chapterIndex <= 0 || !Number.isFinite(item.ratio) || item.ratio < 0 || item.ratio > 1
       || typeof item.title !== "string") continue;
     seen.add(item.id);
-    items.push({ id: item.id, chapterId: item.chapterId, catalogRevision: item.catalogRevision, chapterIndex: item.chapterIndex, title: item.title.slice(0, 160), ratio: item.ratio });
+    items.push({ id: item.id, chapterId: item.chapterId, catalogRevision: item.catalogRevision, chapterIndex: item.chapterIndex,
+      title: item.title.slice(0, 160), ratio: item.ratio,
+      ...(Number.isFinite(item.editionRatio) && item.editionRatio >= 0 && item.editionRatio <= 1 ? { editionRatio: item.editionRatio } : {}) });
     if (items.length >= NOVEL_BOOKMARK_LIMIT) break;
   }
   return items;
@@ -55,7 +57,7 @@ export function writeStoredBookmarks(key, items) {
   localStorage.setItem(key, JSON.stringify({ version: 1, items }));
 }
 
-export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, openBookmark }) {
+export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, getPosition, openBookmark }) {
   const panel = document.createElement("section");
   panel.className = "novel-bookmarks";
   panel.setAttribute("aria-label", "本机书签");
@@ -103,7 +105,7 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
       const row = document.createElement("li");
       row.className = "novel-bookmark-row";
       row.dataset.bookmarkId = item.id;
-      const label = `${item.title.slice(0, 160)} · ${Math.round(item.ratio * 10000) / 100}%`;
+      const label = `${item.title.slice(0, 160)} · ${Math.round((item.editionRatio ?? item.ratio) * 10000) / 100}%`;
       const open = document.createElement("button");
       open.type = "button";
       open.className = "novel-bookmark-open";
@@ -181,14 +183,16 @@ export function createNovelBookmarksPanel({ book, chapter, isCurrent, getRatio, 
   save?.addEventListener("click", () => {
     try {
       if (!current()) return;
-      const items = read(), ratio = getRatio();
-      if (items.some(item => item.catalogRevision === book.catalogRevision && item.chapterId === chapter.id && Math.abs(item.ratio - ratio) < .000001)) {
+      const items = read(), currentRatio = getRatio();
+      const { id, index, ratio } = getPosition?.(currentRatio) || { ...chapter, ratio: currentRatio };
+      if (items.some(item => item.catalogRevision === book.catalogRevision && item.chapterId === id && Math.abs(item.ratio - ratio) < .000001)) {
         message.textContent = "这个位置已在本机书签中。"; return;
       }
       if (items.length >= NOVEL_BOOKMARK_LIMIT) { message.textContent = "本书已有 50 个本机书签，请先移除不再需要的书签。"; return; }
       const item = { id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-        catalogRevision: book.catalogRevision, chapterId: chapter.id, chapterIndex: Number(chapter.index),
-        title: String(chapter.title || `第 ${chapter.index} 章`).slice(0, 160), ratio };
+        catalogRevision: book.catalogRevision, chapterId: id, chapterIndex: Number(index),
+        title: String(chapter.title || `第 ${chapter.index} 章`).slice(0, 160), ratio,
+        ...(chapter.edition ? { editionRatio: currentRatio } : {}) };
       const next = [item, ...items];
       write(next); render(next); details.open = true;
       message.textContent = "已保存当前位置的本机书签。";

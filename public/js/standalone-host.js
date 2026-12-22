@@ -181,6 +181,7 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
       Object.assign(route, {
         novelBookId: state.novel.chapter?.bookId || state.novel.book?.id || "",
         novelChapterIndex: String(state.novel.chapter?.index || ""),
+        novelParagraph: state.novel.chapter?.row?.start,
         novelQuery: state.novel.query || "",
         novelCategory: state.novel.category || "all",
         novelReadingStatus: state.novel.readingStatus || "",

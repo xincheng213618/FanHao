@@ -1,0 +1,82 @@
+dialog.guide-evidence {
+  box-sizing: border-box;
+  width: min(640px, calc(100vw - 28px));
+  max-width: none;
+  max-height: min(780px, calc(100dvh - 48px));
+  padding: clamp(16px, 3vw, 26px);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: white;
+  color: var(--ink);
+  box-shadow: 0 24px 80px #122c4d30;
+  font: inherit;
+  overflow: hidden;
+}
+.guide-evidence[open] { display: flex; flex-direction: column; }
+.guide-evidence::backdrop { background: rgb(18 35 57 / 38%); }
+.guide-evidence-head, .guide-evidence-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.guide-evidence-head { justify-content: space-between; flex-wrap: nowrap; }
+.guide-evidence-head strong { font-size: 20px; line-height: 1.45; overflow-wrap: anywhere; }
+.guide-evidence-caption {
+  margin-top: 12px;
+  color: var(--link);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.guide-evidence-status, .guide-evidence-footer {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.guide-evidence-status { margin: 3px 0 14px; }
+.guide-evidence-body {
+  position: relative;
+  min-height: 0;
+  padding: clamp(16px, 3vw, 28px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #f8fbfe;
+  font: 17px/1.9 "Noto Serif SC", "Songti SC", SimSun, serif;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.guide-evidence-body:focus-visible { outline: 2px solid var(--link); }
+.guide-evidence-body mark {
+  background: #cceaff;
+  color: #094f89;
+  border-radius: 3px;
+  padding-block: .15em;
+  box-decoration-break: clone;
+}
+.guide-evidence-quote { padding-left: 1em; border-left: 3px solid #a4c6e4; }
+.guide-evidence-footer { margin-top: 16px; font-variant-numeric: tabular-nums; }
+dialog.guide-evidence button { min-height: 38px; white-space: nowrap; }
+.guide-evidence-footer a {
+  margin-left: auto;
+  padding-block: 7px;
+  color: var(--link);
+  text-decoration: none;
+  font-size: 14px;
+}
+.guide-evidence-footer a::after { content: " ↗"; }
+.guide-evidence-footer a:hover { text-decoration: underline; }
+@media (max-width: 520px) {
+  .guide-evidence-head strong { font-size: 18px; }
+  .guide-evidence-body { font-size: 16px; }
+  dialog.guide-evidence button { padding-inline: 9px; }
+}
+@media (max-height: 480px) {
+  dialog.guide-evidence { max-height: calc(100dvh - 16px); padding: 10px 16px; }
+  .guide-evidence-caption { margin-top: 0; }
+  .guide-evidence-status { margin: 0 0 6px; }
+  .guide-evidence-body { padding-block: 10px; }
+  .guide-evidence-footer { margin-top: 6px; }
+}

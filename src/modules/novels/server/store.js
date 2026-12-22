@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { reconcileChapters } from "./chapter-identity.js";
+import { proofTextReader } from "./proof-store.js";
 import { assertSourceSnapshot, loadLocalReimportArtifact, samePath } from "./local-reimport-artifact.js";
 
 const DEFAULT_LIMIT = 5000;
@@ -29,6 +30,8 @@ const OBSERVED_PROGRESS_EXPIRY = Symbol("observed progress expiry");
 // affected text so the rest reaches JavaScript without changing stored data.
 const CHAPTER_FULL_TEXT_SQL = `CASE WHEN typeof(content) = 'text' AND instr(content, char(0)) > 0
   THEN json_quote(content) END AS quoted_content`;
+// Distinguish an imported heading-only row from a short, readable volume preface.
+const CHAPTER_DIVIDER_SQL = "CASE WHEN char_count <= 90 AND char_count = length(title) THEN content = title END AS divider";
 const AUTHOR_INDEX_NAME = "idx_novel_books_author_updated";
 const MAX_AUTHOR_PROFILE_INDEX_ROWS = 8192;
 const AUTHOR_INDEX_SQL = `CREATE INDEX IF NOT EXISTS main.idx_novel_books_author_updated
@@ -748,13 +751,17 @@ export function createNovelStore(options = {}) {
     });
   }
 
-  function updateBookMetadata(bookId, body = {}, { sourceRealm } = {}) {
+  function updateBookMetadata(bookId, body = {}, { sourceRealm, catalogRevision, expectedSummary } = {}) {
     return withDb((database) => inTransaction(database, "BEGIN IMMEDIATE", () => {
       if (sourceRealm !== undefined && sourceRealmFromDb(database) !== sourceRealm) {
         throw Object.assign(httpError(409, "小说库来源已变化，请重新打开这本书后再校正"), { code: "NOVEL_BOOK_REALM_CHANGED" });
       }
       const current = bookRecordFromDb(database, bookId);
       if (!current) return null;
+      checkBookPreconditions(current, { catalogRevision });
+      if (expectedSummary !== undefined && current.summary !== expectedSummary) {
+        throw httpError(409, "生成期间简介已更改，已保留你的修改。");
+      }
       const title = Object.hasOwn(body, "title") ? String(body.title || "").trim().slice(0, 180) : current.title;
       const author = Object.hasOwn(body, "author") ? normalizeAuthorName(body.author) : current.author;
       const category = Object.hasOwn(body, "category") ? String(body.category || "").trim().slice(0, 80) : current.category;
@@ -860,7 +867,7 @@ export function createNovelStore(options = {}) {
       const previous = database
         .prepare(
           `
-          SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at
+          SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at, ${CHAPTER_DIVIDER_SQL}
           FROM novel_chapters
           WHERE book_id = ? AND chapter_index < ?
           ORDER BY chapter_index DESC
@@ -871,7 +878,7 @@ export function createNovelStore(options = {}) {
       const following = database
         .prepare(
           `
-          SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at
+          SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at, ${CHAPTER_DIVIDER_SQL}
           FROM novel_chapters
           WHERE book_id = ? AND chapter_index > ?
           ORDER BY chapter_index ASC
@@ -905,10 +912,12 @@ export function createNovelStore(options = {}) {
       if (!book) return null;
       checkBookPreconditions(book, { sourceRealm, catalogRevision });
       const matches = [], limit = 20;
+      const proofText = proofTextReader(dbPath, book);
       let hasMore = false;
       const params = [bookId, after];
       let contentFilter = "";
-      if (/^[\x20-\x7e]+$/u.test(text)) {
+      // A match in a proof may cross a source line break or contain a corrected character.
+      if (!proofText && /^[\x20-\x7e]+$/u.test(text)) {
         const literal = text.toLowerCase();
         let foldedContent = /[a-z]/u.test(literal) ? "lower(content)" : "content";
         // JavaScript /iu also equates ASCII K and S with K and ſ. Fold
@@ -917,7 +926,7 @@ export function createNovelStore(options = {}) {
         if (literal.includes("s")) foldedContent = `replace(${foldedContent}, 'ſ', 's')`;
         contentFilter = ` AND (typeof(content) <> 'text' OR instr(${foldedContent}, ?) > 0)`;
         params.push(literal);
-      } else {
+      } else if (!proofText) {
         // A literal /iu match must include its uncased runs unchanged. Use
         // the longest one to reject unrelated chapters before decoding them.
         // A replacement character can stand for invalid UTF-8 in older rows.
@@ -932,9 +941,10 @@ export function createNovelStore(options = {}) {
       const chapters = database.prepare(`SELECT id, chapter_index, title, content, ${CHAPTER_FULL_TEXT_SQL} FROM novel_chapters
         WHERE book_id = ? AND chapter_index > ?${contentFilter} ORDER BY chapter_index`).iterate(...params);
       for (const chapter of chapters) {
-        const content = chapterTextForDisplay(chapter);
+        const source = chapterTextForDisplay(chapter);
         // RegExp would otherwise search a binary row as a list of byte values.
-        if (typeof content !== "string") continue;
+        if (typeof source !== "string") continue;
+        const content = proofText ? proofText(chapter.id, source) : source;
         const match = pattern.exec(content);
         if (!match) continue;
         if (matches.length === limit) { hasMore = true; break; }
@@ -1003,7 +1013,7 @@ export function createNovelStore(options = {}) {
       const rows = selected?.rows ?? database
         .prepare(
           `
-          SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at
+          SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at, ${CHAPTER_DIVIDER_SQL}
           FROM novel_chapters
           WHERE ${where.join(" AND ")}
           ORDER BY chapter_index ${pageDirection}
@@ -1107,10 +1117,13 @@ export function createNovelStore(options = {}) {
         database.close();
         return null;
       }
+      let proofText;
+      try { proofText = proofTextReader(dbPath, { ...book, sourceRealm: sourceRealmFromDb(database) }); }
+      catch { /* A legacy read-only download may have no library identity. */ }
       const iterator = database
         .prepare(
           `
-          SELECT chapter_index, title, content, ${CHAPTER_FULL_TEXT_SQL}
+          SELECT id, chapter_index, title, content, ${CHAPTER_FULL_TEXT_SQL}
           FROM novel_chapters
           WHERE book_id = ?
           ORDER BY chapter_index
@@ -1129,7 +1142,8 @@ export function createNovelStore(options = {}) {
           if (result.done) return null;
           const chapter = result.value;
           const title = chapter.title || `第 ${chapter.chapter_index} 章`;
-          const content = String(chapterTextForDisplay(chapter) || "").replace(/\u0000/g, "").trim().replace(/\n{3,}/g, "\n\n");
+          const source = String(chapterTextForDisplay(chapter) || "");
+          const content = (proofText ? proofText(chapter.id, source) : source).replace(/\u0000/g, "").trim().replace(/\n{3,}/g, "\n\n");
           const prefix = firstChapter ? "" : "\n\n";
           firstChapter = false;
           return `${prefix}${title}${content ? `\n\n${content}` : ""}`;
@@ -1671,7 +1685,7 @@ function chapterList(db, bookId) {
   return db
     .prepare(
       `
-      SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at
+      SELECT id, book_id, chapter_index, title, '' AS content, char_count, updated_at, ${CHAPTER_DIVIDER_SQL}
       FROM novel_chapters
       WHERE book_id = ?
       ORDER BY chapter_index
@@ -2320,6 +2334,7 @@ function publicChapter(row, includeContent) {
     index: Number(row.chapter_index || 0),
     title: row.title || `第 ${row.chapter_index || ""} 章`,
     content: includeContent ? chapterTextForDisplay(row) || "" : "",
+    ...(row.divider != null ? { divider: Boolean(row.divider) } : {}),
     charCount: Number(row.char_count || 0),
     updatedAt: row.updated_at || ""
   };
