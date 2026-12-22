@@ -1,4 +1,4 @@
-import { portraitUrlForPerson } from "../../../../js/image.js?v=assets-4cda53b42cbe";
+import { portraitUrlForPerson } from "../../../../js/image.js?v=assets-8c8fbe0d7bed";
 
 export function mergePersonIdentity(indexedPerson, detailPerson) {
   const indexed = indexedPerson && typeof indexedPerson === "object" ? indexedPerson : null;

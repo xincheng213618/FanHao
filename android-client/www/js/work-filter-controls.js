@@ -1,5 +1,5 @@
 import { formatNumber } from "./format.js";
-import { openMobileActionSheet } from "./mobile-action-sheet.js?v=assets-4cda53b42cbe";
+import { openMobileActionSheet } from "./mobile-action-sheet.js?v=assets-8c8fbe0d7bed";
 
 const COMPACT_PRIMARY_FILTERS = Object.freeze(["all", "playable", "progress"]);
 

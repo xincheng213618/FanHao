@@ -1,5 +1,5 @@
 import { formatNumber } from "../../js/format.js";
-import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-4cda53b42cbe";
+import { openMobileActionSheet } from "../../js/mobile-action-sheet.js?v=assets-8c8fbe0d7bed";
 
 export function openPhotoResumeHistory({ trigger, isCurrent, read, discard, open, onChange }) {
   const sheet = openMobileActionSheet({ title: "套图浏览记录", trigger });

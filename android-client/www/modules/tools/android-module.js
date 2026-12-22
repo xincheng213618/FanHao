@@ -1,6 +1,6 @@
-import { fetchJson } from "../../js/api.js?v=assets-4cda53b42cbe";
+import { fetchJson } from "../../js/api.js?v=assets-8c8fbe0d7bed";
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { createToolViews } from "./tool-views.js?v=assets-4cda53b42cbe";
+import { createToolViews } from "./tool-views.js?v=assets-8c8fbe0d7bed";
 
 export function createAndroidModule({ host }) {
   const toolViews = createToolViews({
