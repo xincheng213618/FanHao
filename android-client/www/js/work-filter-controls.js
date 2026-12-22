@@ -41,21 +41,23 @@ export function createWorkFilterControls(config = {}) {
 
 function createFilterButton(option, activeFilters, onSelect) {
   const active = isFilterActive(option.value, activeFilters);
+  const excluded = activeFilters.has("not:" + option.value);
   const count = Math.max(0, Number(option.count || 0));
   const button = document.createElement("button");
   button.type = "button";
   button.classList.toggle("active", active);
+  button.classList.toggle("excluded", excluded);
   button.setAttribute("aria-pressed", active ? "true" : "false");
-  button.textContent = option.label;
-  button.title = `${option.label} · ${formatNumber(count)}`;
-  button.setAttribute("aria-label", `${option.label}，${formatNumber(count)} 个作品`);
+  button.textContent = excluded ? "排除" + option.label : option.label;
+  button.title = optionLabel(option, activeFilters);
+  button.setAttribute("aria-label", excluded ? button.textContent : `${option.label}，${formatNumber(count)} 个作品`);
   button.addEventListener("click", () => onSelect?.(option.value));
   return button;
 }
 
 function createMoreFilterButton(filterOptions, activeFilters, onSelect) {
   const secondary = filterOptions.filter((option) => !COMPACT_PRIMARY_FILTERS.includes(option.value));
-  const selected = secondary.filter((option) => activeFilters.has(option.value));
+  const selected = secondary.filter((option) => isFilterActive(option.value, activeFilters));
   const button = document.createElement("button");
   button.type = "button";
   button.className = "work-filter-more";
@@ -64,15 +66,15 @@ function createMoreFilterButton(filterOptions, activeFilters, onSelect) {
   button.setAttribute("aria-pressed", selected.length > 0 ? "true" : "false");
   button.textContent = selected.length ? `筛选 ${selected.length}` : "筛选";
   button.setAttribute("aria-label", selected.length
-    ? `更多筛选，已选择 ${selected.map((option) => option.label).join("、")}`
+    ? `更多筛选，已选择 ${selected.map(option => optionLabel(option, activeFilters)).join("、")}`
     : "更多作品筛选");
   button.addEventListener("click", () => {
     openMobileActionSheet({
       title: "更多筛选",
       options: secondary.map((option) => ({
         value: option.value,
-        label: `${option.label} · ${formatNumber(option.count || 0)}`,
-        active: activeFilters.has(option.value),
+        label: optionLabel(option, activeFilters),
+        active: isFilterActive(option.value, activeFilters),
         select: () => onSelect?.(option.value)
       }))
     });
@@ -81,7 +83,11 @@ function createMoreFilterButton(filterOptions, activeFilters, onSelect) {
 }
 
 function isFilterActive(value, activeFilters) {
-  return value === "all" ? activeFilters.size === 0 : activeFilters.has(value);
+  return value === "all" ? activeFilters.size === 0 : activeFilters.has(value) || activeFilters.has("not:" + value);
+}
+
+function optionLabel(option, activeFilters) {
+  return activeFilters.has("not:" + option.value) ? "排除" + option.label : `${option.label} · ${formatNumber(option.count || 0)}`;
 }
 
 function createCompactSummary(options = {}, loadedCount = 0) {

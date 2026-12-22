@@ -2,13 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { parseWorkCode } from "../../../../../lib/code-parser.js";
 import { classifyWorkCategory, normalizeWorkCategory, summarizeWorkCategories, WORK_CATEGORY_OPTIONS } from "./work-category.js";
 import { createPersonWorkMatcher, isVrWork as isIntakeVrWork, peopleCountChineseSidecar, peopleCountEmbeddedChinese, peopleCountVr } from "../../../../../public/modules/fanhao/file-workflows/intake-work-matches.js";
-import { baseWorkFilter, hasWorkSummaryOrFiles } from "../../../../../public/modules/fanhao/work-filter-condition.js";
-import { prepareJasnaFilters } from "../../../../../public/modules/fanhao/jasna.js";
+import { hasWorkSummaryOrFiles } from "../../../../../public/modules/fanhao/work-filter-condition.js";
+import { prepareWorkFilters } from "./work-filter-service.js";
 import { createWorkSorter } from "./work-sorter.js";
 import { createWorkSortMetadata } from "./work-sort-metadata.js";
 import { createWeightedCacheBudget, normalizeWorkSortMode } from "./work-cache-budget.js";
 import { createWorkTitleMatcher } from "./work-title-search.js";
-import { deriveWorkTraits, isWorkTraitFilter as isTraitFilter, matchesWorkTraitFilter, mediaClassificationSearch, prepareWorkTagFilters, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
+import { deriveWorkTraits, matchesWorkTraitFilter, mediaClassificationSearch, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
 
 const LIST_PAGE_CACHE_LIMIT = 96;
 const SEARCH_PAGE_CACHE_LIMIT = 192;
@@ -101,22 +101,6 @@ export function createWorkQueryService({
   let searchPageCache = new Map();
   let searchPageCacheStamp = "";
   const searchRevisionRealm = randomUUID();
-  const cacheableFilters = new Set([
-    "all",
-    "favorite",
-    "hasMagnet",
-    "highRating",
-    "info",
-    "localMarkedA",
-    "localOnly",
-    "missingCover",
-    "missingLocal",
-    "playable",
-    "progress",
-    "rated",
-    "vr"
-  ]);
-  const userStateFilters = new Set(["favorite", "progress"]);
   let staticFacetCache = new WeakMap();
   let dynamicFacetCache = new WeakMap();
   let sortedWorksCache = new WeakMap();
@@ -186,15 +170,6 @@ export function createWorkQueryService({
     return result;
   }
 
-  function prepareWorkFilters(filters, lightweight = false) {
-    const matchTags = prepareWorkTagFilters(filters.map(baseWorkFilter));
-    const matchJasna = prepareJasnaFilters(filters);
-    const matches = lightweight ? lightweightWorkMatchesFilter : workMatchesFilter;
-    return (work, filter, stamp) => isTraitFilter(filter)
-      ? matchesWorkTraitFilter(traitsForWork(work, stamp), filter, matchTags, matchJasna) === true
-      : matches(work, filter, stamp);
-  }
-
   function workMatchesFilter(work, filter, stamp) {
     switch (filter) {
       case "localOnly":
@@ -208,7 +183,7 @@ export function createWorkQueryService({
       case "progress":
         return Boolean(playbackProgressService.getWorkProgress(work));
       case "info":
-        return Boolean(workInfoFacetRow(work.id)) || Number(work.infoCount || 0) > 0;
+        return hasWorkSummaryOrFiles(work) || Boolean(workInfoFacetRow(work.id));
       case "rated":
         return workListRating(work, stamp) !== null;
       case "highRating": {
@@ -335,7 +310,7 @@ export function createWorkQueryService({
       const infoRow = compactFacetRow(work, stamp);
       const rating = optionalNumber(infoRow?.rating, work.infoSummary?.rating);
       if (Number(work.playableCount || 0) > 0) facets.playable += 1;
-      if (infoRow || Number(work.infoCount || 0) > 0) facets.info += 1;
+      if (infoRow || hasWorkSummaryOrFiles(work)) facets.info += 1;
       if (missingLocal) facets.missingLocal += 1;
       else facets.localOnly += 1;
       if (rating !== null) facets.rated += 1;
@@ -516,16 +491,16 @@ export function createWorkQueryService({
     if (!matchedWorks) {
       const visibleWorks = workClassificationService.filterForRequest(sourceWorks, url, filter);
       const filters = requestedFilters(filter);
-      const matchesFilter = prepareWorkFilters(filters, options.lightweightInfo);
       const stamp = filters.length || options.titleQuery ? currentStamp() : "";
+      const prepared = prepareWorkFilters(filters, options.lightweightInfo ? lightweightWorkMatchesFilter : workMatchesFilter, traitsForWork, { stamp });
       const matchesTitle = options.titleQuery
         ? createWorkTitleMatcher(options.titleQuery, work => compactFacetRow(work, stamp)?.code)
         : null;
       matchedWorks = filters.length || matchesTitle
-        ? visibleWorks.filter(work => filters.every((item) => matchesFilter(work, item, stamp))
+        ? visibleWorks.filter(work => prepared.matches(work)
           && (!matchesTitle || matchesTitle(work)))
         : visibleWorks;
-      cacheable = Boolean(filterContext) && filters.every((item) => cacheableFilters.has(item) || isTraitFilter(item));
+      cacheable = Boolean(filterContext) && prepared.cacheable;
     }
     const works = sortWorkList(matchedWorks, sort, options);
     const payload = pagedWorksPayload(works, url, {
@@ -654,7 +629,8 @@ export function createWorkQueryService({
     const scopeKey = excludeWestern ? `${scope}:nonWestern` : scope;
     const cacheKey = `${scopeKey}:${category}:${filterKey}`;
     const cached = readFilterCache(listSourceCache, cacheKey);
-    const filterStamp = filters.some((item) => userStateFilters.has(item)) ? `${stamp}:${userStateStamp()}` : stamp;
+    const prepared = prepareWorkFilters(filters, workMatchesFilter, traitsForWork, { stamp });
+    const filterStamp = prepared.personal ? `${stamp}:${userStateStamp()}` : stamp;
     let filtered = cached?.stamp === filterStamp ? cached.works : null;
     let cacheable = true;
 
@@ -667,11 +643,10 @@ export function createWorkQueryService({
       const scopedWorks = scoped.works;
       cacheable = scoped.cacheable !== false;
       if (cacheable && workInfoReadCacheable()) writeFilterCache(listSourceCache, scopedCacheKey, { stamp, works: scopedWorks });
-      const matchesFilter = prepareWorkFilters(filters);
       filtered = filters.length
-        ? measure("filter", () => scopedWorks.filter((work) => filters.every((item) => matchesFilter(work, item, stamp))))
+        ? measure("filter", () => scopedWorks.filter(prepared.matches))
         : scopedWorks;
-      if (cacheable && workInfoReadCacheable() && filters.every((item) => cacheableFilters.has(item) || isTraitFilter(item))) {
+      if (cacheable && workInfoReadCacheable() && prepared.cacheable) {
         writeFilterCache(listSourceCache, cacheKey, { stamp: filterStamp, works: filtered });
       }
     }
@@ -866,7 +841,7 @@ export function createWorkQueryService({
       facets,
       people: source.people,
       ...(source.codeMatch ? { codeMatch: source.codeMatch } : {}),
-      ...(/^class:/i.test(rawQuery) ? { supportsFilterExclusion: true } : {})
+      supportsFilterExclusion: true
     }, { hydrateMissingSearchResults: true, lightweightInfo: true });
     mark("payload");
     if (source.cacheable !== false && workInfoReadCacheable() && workSearchReadCacheable()) cacheSearchPage(pageCacheKey, payload);
@@ -1070,21 +1045,14 @@ export function createWorkQueryService({
     const filters = requestedFilters(filter);
     if (!filters.length) return categoryWorks;
     const filterKey = `${category}:${filters.join(",")}`;
-    const workStamp = currentStamp();
-    const conditions = filters.map((item) => {
-      const key = baseWorkFilter(item);
-      return { key, excluded: item !== key, known: cacheableFilters.has(key) || isTraitFilter(key) };
-    });
-    const matchesFilter = prepareWorkFilters(filters, true);
-    const matchesFilters = (work) => conditions.every(({ key, excluded, known }) =>
-      !known || Boolean(matchesFilter(work, key, workStamp)) !== excluded);
-    if (!conditions.every(({ known }) => known)) return categoryWorks.filter(matchesFilters);
+    const prepared = prepareWorkFilters(filters, lightweightWorkMatchesFilter, traitsForWork, { stamp: currentStamp() });
+    if (!prepared.cacheable) return categoryWorks.filter(prepared.matches);
     // Catalogue changes replace the source. Only personal conditions (including
     // exclusions) need a revision here, so static arrays retain their sort cache.
-    const stamp = conditions.some(({ key }) => userStateFilters.has(key)) ? userStateStamp() : null;
+    const stamp = prepared.personal ? userStateStamp() : null;
     const cached = readFilterCache(source.filteredByMode, filterKey);
     if (cached && cached.stamp === stamp) return cached.works;
-    const filtered = measure("filter", () => categoryWorks.filter(matchesFilters));
+    const filtered = measure("filter", () => categoryWorks.filter(prepared.matches));
     if (workInfoReadCacheable() && workSearchReadCacheable()) {
       writeFilterCache(source.filteredByMode, filterKey, { stamp, works: filtered });
     }

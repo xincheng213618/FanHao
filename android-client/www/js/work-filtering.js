@@ -2,6 +2,7 @@ import { imageUrlForWork } from "./image.js";
 import { compareWorkPopularity, compareWorkRatingCount } from "./work-sort.js?v=assets-4cda53b42cbe";
 import { isVrWork } from "./work-source.js?v=assets-4cda53b42cbe";
 import { createWorkFilterControls } from "./work-filter-controls.js?v=assets-4cda53b42cbe";
+import { cycleBrowseFilter, normalizeBrowseFilter } from "./work-browse.js?v=assets-4cda53b42cbe";
 
 const FILTER_STORAGE_KEY = "fanhao.android.workFilter";
 const SORT_STORAGE_KEY = "fanhao.android.workSort";
@@ -126,11 +127,12 @@ export function createWorkListState(context) {
   }
 
   function workMatchesFilter(work, mode) {
+    if (mode.startsWith("not:")) return !workMatchesFilter(work, mode.slice(4));
     if (mode === "all") return true;
     if (mode === "playable") return (work.playableCount || 0) > 0;
     if (mode === "favorite") return Boolean(work.favorite);
     if (mode === "progress") return Boolean(work.progress);
-    if (mode === "info") return (work.infoCount || 0) > 0;
+    if (mode === "info") return Boolean(work.infoSummary) || (work.infoCount || 0) > 0;
     if (mode === "localOnly") return !work.missingLocal;
     if (mode === "missingLocal") return Boolean(work.missingLocal);
     if (mode === "rated") return numericRating(work.infoSummary?.rating) !== null;
@@ -235,10 +237,7 @@ function validFilterValue(value) {
 }
 
 function normalizeFilterList(value) {
-  const raw = Array.isArray(value) ? value : String(value || "all").split(",");
-  return [...new Set(raw
-    .map((item) => String(item || "").trim())
-    .filter((item) => item && item !== "all" && validFilterValue(item)))];
+  return normalizeBrowseFilter(value).split(",").filter(item => validFilterValue(item.replace(/^not:/, "")));
 }
 
 function normalizeFilterMode(value) {
@@ -246,13 +245,12 @@ function normalizeFilterMode(value) {
   return filters.length ? filters.join(",") : "all";
 }
 
-function nextFilterMode(current, value) {
+export function nextFilterMode(current, value) {
   const target = String(value || "").trim();
   if (!validFilterValue(target)) return normalizeFilterMode(current);
   if (target === "all") return "all";
 
-  const filters = normalizeFilterList(current);
-  const exists = filters.includes(target);
-  const next = exists ? filters.filter((item) => item !== target) : [...filters, target];
-  return normalizeFilterMode(next);
+  const filters = new Set(normalizeFilterList(current));
+  cycleBrowseFilter(filters, target);
+  return [...filters].join(",") || "all";
 }

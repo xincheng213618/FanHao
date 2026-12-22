@@ -1,17 +1,17 @@
-import { BROWSE_FILTERS } from "../../../../js/work-browse.js?v=assets-4cda53b42cbe";
+import { BROWSE_FILTERS, cycleBrowseFilter } from "../../../../js/work-browse.js?v=assets-4cda53b42cbe";
 import { openFanhaoSheet } from "../../sheet.js?v=assets-4cda53b42cbe";
 
-export function openBrowseFilters({ trigger, selected, search, apply }) {
+export function openBrowseFilters({ trigger, selected, groups = BROWSE_FILTERS, apply }) {
   const { panel, close } = openFanhaoSheet({ title: "筛选作品", trigger });
   panel.classList.add("fanhao-filter-sheet");
   const list = document.createElement("div");
   list.className = "fanhao-filter-groups";
   const hint = document.createElement("p");
-  hint.textContent = search ? "点选包含，再点排除，第三次取消。多项同时生效。" : "可多选，作品需同时满足所选条件。";
+  hint.textContent = "点选包含，再点排除，第三次取消。多项同时生效。";
   list.append(hint);
   const draft = new Set(selected);
   const controls = new Map();
-  for (const [group, entries] of BROWSE_FILTERS) {
+  for (const [group, entries] of groups) {
     const section = document.createElement("section");
     const heading = document.createElement("strong");
     heading.textContent = group;
@@ -21,13 +21,7 @@ export function openBrowseFilters({ trigger, selected, search, apply }) {
       button.type = "button";
       button.textContent = label;
       button.addEventListener("click", () => {
-        if (draft.delete(key)) {
-          if (search) draft.add("not:" + key);
-        } else if (!draft.delete("not:" + key)) {
-          if (key === "localOnly") draft.delete("missingLocal");
-          if (key === "missingLocal") draft.delete("localOnly");
-          draft.add(key);
-        }
+        cycleBrowseFilter(draft, key);
         sync();
       });
       controls.set(key, button);

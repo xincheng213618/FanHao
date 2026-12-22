@@ -66,7 +66,7 @@ export function loadedTraitFacets(works = []) {
   };
 }
 
-export function createBrowseTraitControls({ facets, filters = [], toggle, loadedOnly = false, showResultTotal = true, allowExclusion = false }) {
+export function createBrowseTraitControls({ facets, filters = [], toggle, loadedOnly = false, showResultTotal = true }) {
   const tags = new Map();
   for (const item of facets?.tags || []) {
     const name = canonicalTag(item.name);
@@ -94,15 +94,14 @@ export function createBrowseTraitControls({ facets, filters = [], toggle, loaded
   const root = document.createElement("section");
   root.className = "browse-traits";
   root.setAttribute("aria-label", "标签与版本筛选");
-  if (showResultTotal || loadedOnly || allowExclusion) {
-    const note = document.createElement("div");
-    note.className = "browse-traits-note";
-    const total = Math.max(0, Number(facets?.total) || 0).toLocaleString("zh-CN");
-    note.textContent = showResultTotal
-      ? `${loadedOnly ? "仅统计已加载的" : "当前结果"} ${total} 部 · 多个条件同时满足`
-      : loadedOnly ? "筛选项仅统计已加载的作品" : "点击筛选项依次切换：包含 → 排除 → 不限";
-    root.append(note);
-  }
+  const note = document.createElement("div");
+  note.className = "browse-traits-note";
+  const total = Math.max(0, Number(facets?.total) || 0).toLocaleString("zh-CN");
+  const counts = showResultTotal
+    ? `${loadedOnly ? "仅统计已加载的" : "当前结果"} ${total} 部 · `
+    : loadedOnly ? "筛选项仅统计已加载的作品 · " : "";
+  note.textContent = `${counts}点击切换包含 → 排除 → 不限，多个条件同时满足`;
+  root.append(note);
 
   function addRow(label, values) {
     if (!values.length) return;

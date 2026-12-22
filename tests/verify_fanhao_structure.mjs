@@ -106,8 +106,16 @@ assert(adminUrl("scripts", { scriptId: "novel-library-rescan" }) === "/admin?scr
 
 assert.deepEqual(nextBrowseFilters(["localOnly", "favorite"], "missingLocal"), ["favorite", "missingLocal"], "changing availability must replace a contradictory scope while retaining personal filters");
 assert.deepEqual(nextBrowseFilters(["missingLocal", "vr"], "playable"), ["vr", "playable"], "playable and missing scopes must never accumulate");
-assert.deepEqual(nextBrowseFilters(["playable", "favorite"], "all"), ["favorite"], "all availability must preserve the separately selected conditions");
-assert.deepEqual(nextBrowseFilters(["localOnly", "favorite"], "favorite"), ["localOnly"], "an extra filter can be removed without changing the selected scope");
+assert.deepEqual(nextBrowseFilters(["playable", "favorite"], "missingLocal"), ["favorite", "missingLocal"]);
+assert.deepEqual(nextBrowseFilters(["localOnly", "not:playable", "favorite"], "all"), ["not:playable", "favorite"], "changing scope preserves independent conditions");
+for (const value of ["playable", "favorite", "quality4k", "ltx", "tag:fixture", "jasna:steps:4"]) {
+  const initial = ["localOnly", "vr"];
+  const included = nextBrowseFilters(initial, value);
+  assert.deepEqual(included, [...initial, value]);
+  const excluded = nextBrowseFilters(included, value);
+  assert.deepEqual(excluded, [...initial, "not:" + value]);
+  assert.deepEqual(nextBrowseFilters(excluded, value), initial);
+}
 
 let resolveSearchPrefetch;
 const searchRequestPaths = [];
@@ -325,6 +333,11 @@ try {
   searchListState.setFilterMode("progress", { rerender: false });
   searchListState.setSortMode("title", { rerender: false });
   assert.equal(searchListState.getFilterMode(), "progress", "search filters must remain usable within the current search session");
+  searchListState.setFilterMode("progress", { rerender: false });
+  assert.equal(searchListState.getServerFilterMode(), "not:progress");
+  assert.deepEqual(searchListState.visibleWorks([{ id: "seen", progress: {} }, { id: "new" }]).map(work => work.id), ["new"]);
+  searchListState.setFilterMode("progress", { rerender: false });
+  assert.equal(searchListState.getFilterMode(), "all");
   assert.equal(catalogListState.getFilterMode(), "highRating", "search filters must not mutate the catalog state");
   assert.equal(listStateStorageReads.length, 2, "only the persistent catalog state may read saved list preferences");
   assert.deepEqual(listStateStorageWrites, [], "route-local search state must not overwrite saved catalog preferences");

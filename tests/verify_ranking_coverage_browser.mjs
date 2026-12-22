@@ -10,7 +10,7 @@ const makeWorks = (key, length, local) => Array.from({ length }, (_, index) => {
   const rankNo = index + 1;
   return {
     id: `${key}-${rankNo}`, title: `合成作品 ${rankNo}`, videoCount: local(rankNo) ? 1 : 0, playableCount: 0,
-    missingLocal: !local(rankNo), ranking: { key, rankNo }
+    missingLocal: !local(rankNo), ranking: { key, rankNo }, favorite: rankNo % 2 === 0
   };
 });
 const boards = new Map([
@@ -42,9 +42,11 @@ const server = createServer(async (request, response) => {
       const key = url.searchParams.get("key"), scope = url.searchParams.get("scope") || "all";
       const offset = Number(url.searchParams.get("offset")), limit = Number(url.searchParams.get("limit"));
       const all = boards.get(key) || [];
-      const source = scope === "local" ? all.filter(({ missingLocal }) => !missingLocal)
+      const scoped = scope === "local" ? all.filter(({ missingLocal }) => !missingLocal)
         : scope === "missing" ? all.filter(({ missingLocal }) => missingLocal) : all;
-      reads.push({ key, scope, offset, limit, method: request.method, legacyMissing: url.searchParams.get("missing") });
+      const filter = url.searchParams.get("filter");
+      const source = filter ? scoped.filter(work => work.favorite === (filter === "favorite")) : scoped;
+      reads.push({ key, scope, offset, limit, filter, method: request.method, legacyMissing: url.searchParams.get("missing") });
       if (scope === "missing" && offset > 0 && holdMissingAppend) {
         oldAppend.arrived.resolve();
         await oldAppend.release.promise;
@@ -141,6 +143,20 @@ try {
   await card("y2025-61").waitFor();
   await scope("全部").click();
   await card("y2025-1").waitFor();
+  const favorite = page.locator('.browse-filter-extras [data-work-filter="favorite"]');
+  await favorite.click();
+  await card("y2025-96").waitFor();
+  assert.equal(reads.at(-1).filter, "favorite");
+  await favorite.click();
+  await card("y2025-95").waitFor();
+  assert.equal(reads.at(-1).filter, "not:favorite");
+  await more.click();
+  await card("y2025-159").waitFor();
+  assert.equal(reads.at(-1).filter, "not:favorite");
+  assert.equal(await cards.count(), 80);
+  await favorite.click();
+  await card("y2025-2").waitFor();
+  assert.equal(reads.at(-1).filter, null);
   localFailures = 2;
   await scope("本地").click();
   await page.getByText("测试榜单读取失败").waitFor();

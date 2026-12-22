@@ -46,7 +46,8 @@ export function createWorkClassificationService({ appConfigService }) {
   }
 
   function filterForRequest(works, url, filter = "all") {
-    const includeMissingLocal = requestFlag(url, "includeMissingLocal", true) || requestedFilters(filter).includes("missingLocal");
+    const includeMissingLocal = requestFlag(url, "includeMissingLocal", true)
+      || requestedFilters(filter).some(item => item === "missingLocal" || item === "not:localOnly");
     const includeCompilation = requestFlag(url, "includeCompilation", true);
     let rules;
     return (works || []).filter((work) => {

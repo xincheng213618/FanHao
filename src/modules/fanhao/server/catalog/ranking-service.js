@@ -1,3 +1,5 @@
+import { createWorkFilterService } from "../works/work-filter-service.js";
+
 const RANKING_COVER_BATCH_SIZE = 200;
 const RANKING_COVER_SEEK_MIN_BATCH = 8;
 const RANKING_COVER_CANDIDATES_PER_WORK = 4;
@@ -118,6 +120,7 @@ export function createRankingService({
   proxiedRemoteImageUrl,
   publicWork,
   storedWorkCodeKey,
+  workFilterService = createWorkFilterService(),
   userStateStamp = () => "",
   withWorkInfoReadStatus = (callback) => ({ value: callback(), cacheable: true }),
   workInfoReadCacheable = () => true
@@ -415,14 +418,21 @@ export function createRankingService({
     const scope = ["all", "local", "missing"].includes(requestedScope) ? requestedScope : onlyMissing ? "missing" : "all";
     const limit = clampInteger(url.searchParams.get("limit"), maxWorkLimit, 1, maxWorkLimit);
     const offset = clampInteger(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
-    const pageCacheKey = `${listType}:${listKey}:${scope}:${limit}:${offset}`;
+    const filter = url.searchParams.get("filter") || "all";
+    const includeTraits = url.searchParams.get("traitFacets") === "1";
+    const pageCacheKey = JSON.stringify([listType, listKey, scope, filter, includeTraits, limit, offset]);
     const cachedPage = readCachedPage(pageCacheKey);
     if (cachedPage) return cachedPage;
 
     const source = preparedWorkSource(listType, listKey);
     const { allWorks, localTotal, missingTotal, rankingRows } = source;
     const sourceWorks = scope === "local" ? source.localWorks : scope === "missing" ? source.missingWorks : allWorks;
-    const pageSource = sourceWorks.slice(offset, offset + limit);
+    let traitFacets;
+    const filtered = filter === "all" ? sourceWorks : workFilterService.filter(sourceWorks, filter, {
+      onTraitFacets: includeTraits ? facets => { traitFacets = facets; } : undefined
+    });
+    if (includeTraits) traitFacets ??= workFilterService.traitFacets(filtered);
+    const pageSource = filtered.slice(offset, offset + limit);
     prewarmCoreWorkCovers(pageSource);
     prewarmWorkInfoDetails(pageSource);
     const sourceById = new Map(pageSource.map((work) => [work.id, work]));
@@ -438,7 +448,9 @@ export function createRankingService({
       scope,
       label: listLabel(listType, listKey, rankingRows[0]?.list_label || ""),
       count: page.length,
-      total: sourceWorks.length,
+      total: filtered.length,
+      ...(filter !== "all" ? { filter } : {}),
+      ...(includeTraits ? { traitFacets } : {}),
       rankingTotal: allWorks.length,
       localTotal,
       missingTotal,

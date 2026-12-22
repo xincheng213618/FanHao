@@ -89,7 +89,7 @@ function paged(url, extra = {}, source = works) {
   const limit = Number(url.searchParams.get("limit")) || 64;
   const facetSource = url.searchParams.get("traitScope") === "person" ? source : selected;
   return { ...extra, ...(query ? { query } : {}), total: selected.length, facets: { all: source.length },
-    supportsFilterExclusion: Boolean(classification), traitFacets: traitFacets(facetSource), works: selected.slice(offset, offset + limit) };
+    supportsFilterExclusion: true, traitFacets: traitFacets(facetSource), works: selected.slice(offset, offset + limit) };
 }
 
 const server = createServer((req, res) => {
@@ -115,7 +115,7 @@ const server = createServer((req, res) => {
       if (["metadata-fixture", "class:all metadata-fixture"].includes(url.searchParams.get("q"))) {
         const classification = url.searchParams.get("q").startsWith("class:");
         const items = classification ? metadataWorks.filter(work => !work.missingLocal) : metadataWorks;
-        data = { people: [], works: items, total: items.length, supportsFilterExclusion: classification };
+        data = { people: [], works: items, total: items.length, supportsFilterExclusion: true };
       }
     }
     if (url.pathname === "/api/code-prefixes") data = { prefixes: [{ prefix: "ZZZ", localCount: 96 }], localWorkCount: 96 };
@@ -159,6 +159,25 @@ try {
 
   await page.goto(`${address}/fanhao?personId=trait-person`);
   await advancedSearch.click();
+  const quick = key => page.locator(`.browse-filter-extras [data-work-filter="${key}"]`);
+  const advancedFilter = key => page.locator(`.browse-traits [data-work-filter="${key}"]`);
+  await quick("quality4k").click();
+  await page.locator('.work-card[data-work-id="trait-90"]').waitFor();
+  await quick("ltx").click();
+  await page.locator('.browse-traits [data-work-filter="ltx"].active').waitFor();
+  assert.equal(await cardId(), "trait-95");
+  await advancedFilter("ltx").click();
+  await page.locator('.browse-filter-extras [data-work-filter="ltx"].excluded').waitFor();
+  assert.equal(await cardId(), "trait-90");
+  assert.equal(await page.locator(".work-card").count(), 1);
+  assert.equal(await advancedFilter("ltx").textContent(), "排除 LTX");
+  assert.equal(requests.findLast(url => url.pathname === "/api/people/trait-person").searchParams.get("filter"), "quality4k,not:ltx");
+  await quick("ltx").click();
+  await page.locator('.browse-traits [data-work-filter="ltx"][aria-pressed="false"]').waitFor();
+  assert.equal(await page.locator(".work-card").count(), 2);
+  assert.equal(await quick("quality4k").getAttribute("aria-pressed"), "true");
+  await page.locator(".browse-filter-reset").click();
+  await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
   await traitButton("美少女电影").click();
   await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
   assert.equal(await cardId(), "trait-70");
@@ -187,6 +206,19 @@ try {
     await traitButton("美少女电影").waitFor();
     await traitButton("美少女电影").click(); await page.locator('.work-card[data-work-id="trait-70"]').waitFor();
     assert(filteredRequest(pathname, `tag:${encodeURIComponent("美少女电影")}`), `${pathname} must refetch with its tag filter`);
+    const tag = `tag:${encodeURIComponent("美少女电影")}`;
+    await advancedFilter(tag).click();
+    await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
+    assert(filteredRequest(pathname, "not:" + tag), pathname);
+    assert.equal(await advancedFilter(tag).textContent(), "排除 美少女电影");
+    if (pathname === "/api/search") {
+      await page.waitForURL(url => url.searchParams.get("filter") === "not:" + tag);
+      await page.reload();
+      await page.locator('.work-card[data-work-id="trait-0"]').waitFor();
+      assert.equal(await advancedFilter(tag).textContent(), "排除 美少女电影");
+    }
+    await advancedFilter(tag).click();
+    await page.locator(".browse-filter-reset").waitFor({ state: "detached" });
   }
   await page.goto(`${address}/fanhao/studios`); await page.locator(".studio-card").first().waitFor();
   await page.locator('.studio-card[data-studio-id="alpha"] img').waitFor();

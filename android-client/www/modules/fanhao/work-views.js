@@ -1049,6 +1049,9 @@ export function createWorkViews(context) {
 
     if (!list.length) {
       renderMessageInto(container, source.length ? "没有符合当前筛选的作品。" : emptyMessage, "quiet", false);
+      if (renderOptions.hasServerMore && typeof renderOptions.onLoadMore === "function") {
+        container.append(createLoadMoreButton("继续加载", renderOptions.onLoadMore, renderOptions.moreOptions));
+      }
       return;
     }
 

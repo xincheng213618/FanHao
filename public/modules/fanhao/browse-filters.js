@@ -1,6 +1,6 @@
 import { excludedWorkFilter } from "./work-filter-condition.js";
 
-export const WORK_SCOPE_FILTERS = ["all", "localOnly", "playable", "missingLocal"];
+export const WORK_SCOPE_FILTERS = ["all", "localOnly", "missingLocal"];
 const filterGlyphs = { quality4k: "4K", ltx: "LTX", vr: "VR", localMarkedA: "A" };
 const filterIconPaths = {
   playable: "M9 6l10 6-10 6zM5 5v14",
@@ -31,27 +31,26 @@ function createFilterIcon(value) {
   return symbol;
 }
 
-export function nextBrowseFilters(filters, value, allowExclusion = false) {
-  const scopes = allowExclusion ? WORK_SCOPE_FILTERS.filter((scope) => scope !== "playable") : WORK_SCOPE_FILTERS;
-  if (scopes.includes(value)) {
-    const next = filters.filter((filter) => !scopes.includes(filter));
+export function nextBrowseFilters(filters, value) {
+  if (WORK_SCOPE_FILTERS.includes(value)) {
+    const next = filters.filter(filter => !WORK_SCOPE_FILTERS.includes(filter)
+      && !(value === "missingLocal" && filter === "playable"));
     return value === "all" ? next : [...next, value];
   }
   const exclusion = excludedWorkFilter(value);
   if (filters.includes(exclusion)) return filters.filter((filter) => filter !== exclusion);
-  if (!filters.includes(value)) return [...filters, value];
-  return allowExclusion
-    ? filters.map((filter) => filter === value ? exclusion : filter)
-    : filters.filter((filter) => filter !== value);
+  if (filters.includes(value)) return filters.map(filter => filter === value ? exclusion : filter);
+  const next = value === "playable" ? filters.filter(filter => filter !== "missingLocal") : filters;
+  return [...next, value];
 }
 
-export function createBrowseFilterControls({ options, filters, includeMissing, toggle, clear, allowExclusion = false }) {
+export function createBrowseFilterControls({ options, filters, includeMissing, toggle, clear }) {
   const root = document.createElement("div");
   root.className = "browse-filter-controls stat-filter-list";
   root.setAttribute("role", "group");
   root.setAttribute("aria-label", "作品筛选");
   const labels = new Map(options);
-  const scopes = WORK_SCOPE_FILTERS.filter((value) => labels.has(value) && (!allowExclusion || value !== "playable"));
+  const scopes = WORK_SCOPE_FILTERS.filter((value) => labels.has(value));
   const selectedScope = scopes.find((value) => filters.includes(value))
     || (includeMissing ? "all" : "localOnly");
   function chip(value, scope = false) {
@@ -66,7 +65,8 @@ export function createBrowseFilterControls({ options, filters, includeMissing, t
     } else {
       const caption = document.createElement("span");
       caption.className = "browse-filter-caption";
-      caption.textContent = button.dataset.tip = label;
+      caption.textContent = label;
+      button.dataset.tip = excluded ? `${label} · 再按不限` : active ? `${label} · 再按排除` : label;
       button.append(createFilterIcon(value), caption);
     }
     button.dataset.workFilter = value;
@@ -82,7 +82,7 @@ export function createBrowseFilterControls({ options, filters, includeMissing, t
     group.append(...values.map((value) => chip(value, scope)));
     return group;
   }
-  root.append(row("作品范围", scopes, true));
+  if (scopes.length) root.append(row("作品范围", scopes, true));
   const extras = options.map(([value]) => value).filter((value) => !scopes.includes(value));
   if (extras.length) root.append(row("快捷条件", extras));
   if (filters.length) {

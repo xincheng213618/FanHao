@@ -33,7 +33,7 @@ export function mountSearchResultToolbar({ container, view, params, showView, de
       }
     },
     onOpenFilters(trigger) {
-      openBrowseFilters({ trigger, selected, search: view === "search", apply: filter => change({ filter }) });
+      openBrowseFilters({ trigger, selected, apply: filter => change({ filter }) });
     }
   });
   container.append(toolbar);

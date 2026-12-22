@@ -60,7 +60,7 @@ export function installLocalFilterControls(group, { clmSource, createIcon, onCha
     if (glyph.dataset.icon) glyph.append(createIcon(glyph.dataset.icon));
     button.addEventListener("click", () => {
       if (key === "all" && !filters.length) return;
-      onChange(key === "all" ? [] : nextBrowseFilters(filters, key, true));
+      onChange(key === "all" ? [] : nextBrowseFilters(filters, key));
     });
   }
   return render;

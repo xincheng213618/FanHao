@@ -29,6 +29,7 @@ export function createRankingPage(deps) {
     formatNumber,
     getNavigationIntent = () => null,
     hidePersonProfile,
+    renderRankingFilters,
     renderWorks,
     resetWorkPaging,
     setMainHeader,
@@ -119,7 +120,7 @@ export function createRankingPage(deps) {
     // Either can fail while the library or the summary is still loading.
     summary.catch(() => {});
     page.catch(() => {});
-    return { request, key, scope, limit, summary, page, anticipated };
+    return { request, key, scope, filter: state.filterMode, limit, summary, page, anticipated };
   }
 
   function prefetchEntry() {
@@ -138,7 +139,8 @@ export function createRankingPage(deps) {
     let key = state.selectedRankingKey || "";
     const scope = selectedScope;
     const anticipatedKey = key || "y2025", limit = rankingPageSize();
-    const prefetched = entryRead?.request.isCurrent() && entryRead.key === anticipatedKey && entryRead.scope === scope && entryRead.limit >= limit
+    const prefetched = entryRead?.request.isCurrent() && entryRead.key === anticipatedKey && entryRead.scope === scope
+      && entryRead.filter === state.filterMode && entryRead.limit >= limit
       ? entryRead : null;
     entryRead = null;
     const request = beginRead(false, prefetched?.request);
@@ -198,6 +200,8 @@ export function createRankingPage(deps) {
     });
     if (scope !== "all") params.set("scope", scope);
     if (scope === "missing") params.set("missing", "1");
+    if (state.filterMode && state.filterMode !== "all") params.set("filter", state.filterMode);
+    if (renderRankingFilters && !offset) params.set("traitFacets", "1");
     const data = await api(`/api/rankings/top?${params}`, signal ? { signal } : {});
     if (scope === "local" && data.scope !== "local") throw new Error("当前服务未返回本地筛选结果。");
     return requireWorkPage(data, offset);
@@ -244,8 +248,10 @@ export function createRankingPage(deps) {
     state.rankingPageUrl = data.pageUrl || "";
     renderPanel(data);
     renderStats(data);
+    if (!options.append) renderRankingFilters?.(data.traitFacets);
     if (options.append) appendLoadedWorkPage();
-    else renderWorks(!state.rankingLists.length ? "还没有缓存排行榜。" : selectedScope === "local" ? "这个榜单暂无本地作品。"
+    else renderWorks(!state.rankingLists.length ? "还没有缓存排行榜。" : state.filterMode && state.filterMode !== "all"
+      ? "这个榜单没有符合筛选条件的作品。" : selectedScope === "local" ? "这个榜单暂无本地作品。"
       : selectedScope === "missing" ? "这个榜单暂无未下载作品。" : "这个榜单没有匹配项目。");
   }
 

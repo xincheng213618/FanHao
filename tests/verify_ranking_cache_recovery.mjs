@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createRankingService } from "../src/modules/fanhao/server/catalog/ranking-service.js";
+import { createWorkFilterService } from "../src/modules/fanhao/server/works/work-filter-service.js";
 import { routeCatalogApi } from "../src/modules/fanhao/server/catalog/routes.js";
 import { createWorkQueryService } from "../src/modules/fanhao/server/works/work-query-service.js";
 import { createFanhaoDependencies } from "../src/modules/fanhao/server/composition.js";
@@ -142,6 +143,16 @@ try {
   assert.equal(coverage.page({ missing: "1", limit: "2" }), missing, "legacy missing requests must share the same scoped cache");
   assert.equal(coverage.page({ scope: "all", missing: "1", limit: "2" }), all);
   assert.equal(coverage.page({ scope: "local", limit: "2" }), local, "other scopes cannot replace a cached local page");
+  const excluded = coverage.page({ filter: "not:favorite", limit: "2", traitFacets: "1" });
+  assert.deepEqual(ranks(excluded), [1, 2]);
+  assert.equal(excluded.total, 9);
+  assert.equal(excluded.traitFacets.total, 9);
+  assert.equal(excluded.rankingTotal, 10);
+  assert.deepEqual(ranks(coverage.page({ filter: "not:favorite", limit: "2", offset: "2" })), [4, 5]);
+  assert.deepEqual(ranks(coverage.page({ scope: "local", filter: "not:favorite,not:ltx" })), [7, 9]);
+  assert.deepEqual(ranks(coverage.page({ filter: "favorite" })), [3]);
+  assert.deepEqual(ranks(coverage.page({ filter: "not:info" })), [3, 7, 9]);
+  assert.equal(coverage.page({ limit: "2" }), all);
   assert.ok(warnings.length >= 8);
   const summarySnapshot = await verifySummarySnapshots();
   console.log(JSON.stringify({ ok: true, comparisons, failurePhases: 2, retryKinds: 3, laterCoverBatch: true, nativeClosedRecovery: true, emptyHitsPreserved: true, coverageScopes: true, summarySnapshot }));
@@ -388,6 +399,7 @@ function fixture(create, count = 6, localRanks = []) {
     return db;
   };
   const service = create({ getCoreDb, getSearchStamp: () => state.stamp, userStateStamp: () => state.user,
+    workFilterService: createWorkFilterService({ favoriteStateService: { isFavoriteWork: id => id === "local:3" } }),
     clampInteger: (value, fallback, min, max) => Math.max(min, Math.min(max, value === null ? fallback : Number(value))),
     maxWorkLimit: 1000, createId: (prefix, value) => `${prefix}:${value}`, dbBoolOrNull: value => value == null ? null : Boolean(value),
     localWorkByCodeKey: () => local, localWorkCodeKeys: () => new Set(local.keys()), looseWorkCodeKey: value => String(value || ""),

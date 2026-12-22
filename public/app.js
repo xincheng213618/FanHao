@@ -22,7 +22,7 @@ import { createWorkBrowsePreferences, isWorkBrowseRoute } from "./modules/fanhao
 import { installWorkSearchShortcut } from "./modules/fanhao/search-shortcut.js?v=20261028-search-shortcut-01";
 import { createWorkSearchSuggestions } from "./modules/fanhao/search-suggestions.js";
 import { createReadRecoveryPanel, createSearchRecoveryPanel, loadMoreWithKeyboardFocus, showWorkPageFailure } from "./modules/fanhao/search-recovery.js";
-import { createBrowseFilterControls, nextBrowseFilters } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
+import { createBrowseFilterControls, nextBrowseFilters, WORK_SCOPE_FILTERS } from "./modules/fanhao/browse-filters.js?v=20261210-quick-filters";
 import { baseWorkFilter, excludedWorkFilter, hasWorkSummaryOrFiles } from "./modules/fanhao/work-filter-condition.js";
 import { jasnaSummary, prepareJasnaFilters } from "./modules/fanhao/jasna.js";
 import { classificationQuery, createBrowseTraitControls, loadedTraitFacets, parseClassificationQuery, QUICK_EDITION_FILTERS, traitFilterLabel, workMatchesTraitFilter } from "./modules/fanhao/browse-traits.js?v=20261218-jasna";
@@ -44,7 +44,6 @@ const state = {
   ...createFanhaoState({ readStoredFlag }),
   personWorksTraitFacets: null,
   searchTraitFacets: null,
-  searchSupportsFilterExclusion: false,
   searchDisplay: null,
   searchBulkDelete: null,
   codePrefixTraitFacets: null,
@@ -523,6 +522,8 @@ function refreshFavoriteFilteredWorks() {
     refreshing = collectionPage.loadHistory();
   } else if (state.activeView === "vr") {
     refreshing = collectionPage.loadVrWorks();
+  } else if (state.activeView === "rankings") {
+    refreshing = rankingPage.loadRankingWorks();
   } else {
     renderWorks();
     return;
@@ -562,7 +563,7 @@ const collectionPage = createCollectionPage({
         const work = works.get(card.dataset.workId);
         if (work) syncWorkFavoriteCard(card, work);
       }
-      if (result && works.size && state.activeView !== "favorites" && selectedWorkFilters().includes("favorite")) {
+      if (result && works.size && state.activeView !== "favorites" && selectedWorkFilters().some(filter => baseWorkFilter(filter) === "favorite")) {
         refreshFavoriteFilteredWorks();
       }
     }
@@ -643,6 +644,7 @@ const rankingPage = createRankingPage({
   formatDate,
   formatNumber,
   hidePersonProfile,
+  renderRankingFilters,
   renderWorks,
   resetWorkPaging,
   setMainHeader,
@@ -1559,6 +1561,23 @@ function renderRankingStats(data = {}) {
   rankingPage.renderStats(data);
 }
 
+function renderRankingFilters(facets) {
+  if (!state.rankingLists.length) return;
+  const wrap = els.statsRow.querySelector(".work-browse-controls") || document.createElement("div");
+  wrap.className = "stat-quick-filters work-browse-controls";
+  const toggle = wrap.querySelector(".browse-advanced-toggle");
+  wrap.querySelector(".browse-filter-controls")?.remove();
+  wrap.querySelector(".browse-advanced-filters")?.remove();
+  wrap.prepend(createWorkFilterControls());
+  const traits = createBrowseTraitControls({
+    facets: facets || loadedTraitFacets(state.works), loadedOnly: !facets, filters: selectedWorkFilters(),
+    toggle: toggleWorkFilter, showResultTotal: false
+  });
+  appendAdvancedWorkFilters(wrap, null, toggle, traits, "rankingAdvancedFilters");
+  if (!wrap.isConnected) els.statsRow.append(wrap);
+  restorePendingWorkFilterFocus();
+}
+
 function setMainHeader(title, pathText) {
   els.currentTitle.textContent = title;
   els.currentPath.textContent = pathText;
@@ -1704,10 +1723,12 @@ function createWorkSortControls() {
 
 function createWorkFilterControls() {
   const classification = activeWorkClassification();
+  const options = state.activeView === "rankings" ? WORK_FILTER_OPTIONS.filter(([key]) => !WORK_SCOPE_FILTERS.includes(key))
+    : classification ? WORK_FILTER_OPTIONS.filter(([key]) => !["missingLocal", "localOnly"].includes(key)) : WORK_FILTER_OPTIONS;
   els.filterList = createBrowseFilterControls({
-    options: classification ? WORK_FILTER_OPTIONS.filter(([key]) => !["missingLocal", "localOnly"].includes(key)) : WORK_FILTER_OPTIONS,
+    options,
     filters: selectedWorkFilters(), includeMissing: Boolean(classification) || showMissingLocalForCurrentView(), toggle: toggleWorkFilter,
-    clear: () => setWorkFilters([]), allowExclusion: canExcludeWorkFilters()
+    clear: () => setWorkFilters([])
   });
   return els.filterList;
 }
@@ -1780,10 +1801,10 @@ function handleFilterModeChange() {
     return;
   }
   if (state.activeView === "rankings") {
-    renderRankingStats();
-  } else {
-    refreshLoadedWorkControls();
+    void rankingPage.loadRankingWorks();
+    return;
   }
+  refreshLoadedWorkControls();
   renderWorks();
 }
 
@@ -2119,7 +2140,6 @@ function appendWorkControls(works) {
     ? wrap.querySelector(":scope > .search-link-controls") || createSearchLinkControls() : null;
   const filters = selectedWorkFilters();
   const traitState = currentTraitFacets(works);
-  const allowExclusion = canExcludeWorkFilters();
   const makers = advancedPaneId ? [] : topInfoValues(works, (info) => [info.maker, info.label], 6);
   const bulkAvailable = isBulkDeleteAvailable();
   // A selection button belongs to the navigation that created it.
@@ -2127,7 +2147,7 @@ function appendWorkControls(works) {
     ? [navigationSequence, state.peopleScope, state.personWorkQuery, bulkAvailable] : null;
   const searchOwner = searchLink && !isBulkDeleteActive() ? [navigationSequence, bulkAvailable, state.searchCodeMatch] : null;
   const controlKey = searchOwner || personOwner ? JSON.stringify([wrap.dataset.workStatsContext,
-    Boolean(classification), showMissingLocalForCurrentView(), filters, allowExclusion, traitState, makers, personOwner, searchOwner]) : "";
+    Boolean(classification), showMissingLocalForCurrentView(), filters, traitState, makers, personOwner, searchOwner]) : "";
   if (controlKey && renderedWorkControlKeys.get(wrap) === controlKey
       && (!advancedPaneId || !currentWorkListRestore())
       && els.filterList?.parentElement === wrap && sort.parentElement === wrap && (!searchLink || searchLink.parentElement === wrap)) {
@@ -2157,7 +2177,7 @@ function appendWorkControls(works) {
   }
   appendBulkDeleteControls(works, wrap);
   const traits = createBrowseTraitControls({ ...traitState, filters,
-    toggle: toggleWorkFilter, showResultTotal: !advancedPaneId, allowExclusion });
+    toggle: toggleWorkFilter, showResultTotal: !advancedPaneId });
   if (advancedPaneId) appendAdvancedWorkFilters(wrap, sort, advancedToggle, traits, advancedPaneId);
   else {
     appendMetadataQuickFilters(makers, wrap);
@@ -2557,11 +2577,6 @@ function serializedWorkFilterMode() {
   return filters.length ? filters.join(",") : "all";
 }
 
-function workFilterIsActive(value) {
-  const filters = selectedWorkFilters();
-  return value === "all" ? filters.length === 0 : filters.includes(value);
-}
-
 function setWorkFilters(filters) {
   const control = document.activeElement;
   pendingWorkFilterFocus = control?.dataset.workFilter ? { control, context: workStatsContext() } : null;
@@ -2574,11 +2589,7 @@ function toggleWorkFilter(value) {
   if ((value === "all" || value === "missingLocal") && !showMissingLocalForCurrentView() && !activeWorkClassification()) {
     setShowMissingLocalForCurrentView(true);
   }
-  setWorkFilters(nextBrowseFilters(selectedWorkFilters(), value, canExcludeWorkFilters()));
-}
-
-function canExcludeWorkFilters() {
-  return Boolean(activeWorkClassification() && state.searchSupportsFilterExclusion);
+  setWorkFilters(nextBrowseFilters(selectedWorkFilters(), value));
 }
 
 function topInfoValues(works, selectValues, limit) {
@@ -2773,8 +2784,7 @@ async function loadSearchResults(query, options = {}) {
       .map((filter) => filter === "nonLtx" ? excludedWorkFilter("ltx") : filter)
       .filter((filter) => {
         const base = baseWorkFilter(filter);
-        return (base === filter || Boolean(classification))
-          && (WORK_FILTER_OPTIONS.some(([value]) => value === base) || traitFilterLabel(base));
+        return (base !== "all" && WORK_FILTER_OPTIONS.some(([value]) => value === base)) || traitFilterLabel(base);
       });
     const impliedFilter = classification?.filter;
     const filters = normalizeWorkFilters([validFilters.includes(excludedWorkFilter(impliedFilter)) ? "" : impliedFilter, ...validFilters]);
@@ -2830,7 +2840,6 @@ async function loadSearchResults(query, options = {}) {
     state.searchTotal = page.total;
     state.searchFacets = data.facets || null;
     state.searchTraitFacets = data.traitFacets || null;
-    state.searchSupportsFilterExclusion = data.supportsFilterExclusion === true;
     resetWorkPaging();
     const visible = visibleWorks();
     renderSearchStats(visible);
@@ -4048,6 +4057,8 @@ function hasAcceptedWorkLocalMarkerPage() {
   if (state.activeView === "codes") return Boolean(state.selectedCodePrefix) && Number.isSafeInteger(state.codePrefixRawLoaded);
   if (state.activeView === "studios") return Boolean(state.selectedStudio?.id) && Number.isSafeInteger(state.studioWorksRawLoaded);
   if (["favorites", "history"].includes(state.activeView)) return Number.isSafeInteger(state.collectionRawLoaded);
+  if (state.activeView === "rankings") return Boolean(state.rankingLists?.some(item => item.key === state.selectedRankingKey))
+    && Number.isSafeInteger(state.rankingRawLoaded);
   return state.activeView === "vr" && Number.isSafeInteger(state.vrRawLoaded);
 }
 
@@ -4077,7 +4088,8 @@ function beginWorkLocalMarkerForegroundRead(path, isCurrent, refresh = null) {
 }
 
 function workLocalMarkerReadContext() {
-  return JSON.stringify([workStatsContext(), state.peopleScope || "main", Boolean(state.selectedCodePrefixFamily),
+  return JSON.stringify([workStatsContext(), state.activeView === "rankings" ? rankingPage.listSelection().scope : "",
+    state.peopleScope || "main", Boolean(state.selectedCodePrefixFamily),
     state.sortMode, serializedWorkFilterMode(), showMissingLocalForCurrentView(), showCompilationsForCurrentView()]);
 }
 
@@ -4141,8 +4153,9 @@ function refreshWorkLocalMarkerMembership(pendingRead = null) {
     collectionPage.invalidatePrefetches();
     refreshing = state.activeView === "favorites" ? collectionPage.loadFavorites()
       : state.activeView === "history" ? collectionPage.loadHistory() : collectionPage.loadVrWorks();
+  } else if (state.activeView === "rankings") {
+    refreshing = rankingPage.loadRankingWorks();
   } else {
-    if (state.activeView === "rankings") renderRankingStats();
     renderWorks();
     return;
   }

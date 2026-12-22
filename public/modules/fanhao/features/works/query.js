@@ -8,7 +8,7 @@ export function selectVisibleWorks(works, options = {}) {
   const includesText = options.includesText || defaultIncludesText;
   const workSearchText = options.workSearchText || defaultWorkSearchText;
   const hideCompilation = !options.showCompilationWorks && options.isCompilation;
-  const hideMissing = !options.showMissingLocalWorks && !filters.includes("missingLocal");
+  const hideMissing = !options.showMissingLocalWorks && !filters.includes("missingLocal") && !filters.includes("not:localOnly");
   const matchesFilter = options.matchesFilter;
   const compareTitle = options.compareTitle || compareWorkTitle;
 

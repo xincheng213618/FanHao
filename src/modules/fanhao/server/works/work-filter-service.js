@@ -1,5 +1,42 @@
 import { prepareJasnaFilters } from "../../../../../public/modules/fanhao/jasna.js";
+import { baseWorkFilter, hasWorkSummaryOrFiles } from "../../../../../public/modules/fanhao/work-filter-condition.js";
 import { createWorkTraitSummary, deriveWorkTraits, isWorkTraitFilter, matchesWorkTraitFilter, prepareWorkTagFilters, summarizeWorkTraits } from "../../../../../lib/work-traits.js";
+
+const fields = new Set([
+  "favorite", "hasMagnet", "highRating", "info", "localMarkedA", "localOnly",
+  "missingCover", "missingLocal", "playable", "progress", "rated", "vr"
+]);
+
+// All feeds apply the same conditions before sorting, counting and paging.
+export function prepareWorkFilters(filters, matchField, getTraits, { stamp, collectFacets } = {}) {
+  const conditions = filters.map(item => {
+    const key = baseWorkFilter(item);
+    const trait = isWorkTraitFilter(key);
+    return { key, trait, excluded: item !== key, known: trait || fields.has(key) };
+  });
+  const hasTraits = conditions.some(condition => condition.trait);
+  const matchTags = hasTraits && prepareWorkTagFilters(conditions.map(condition => condition.key));
+  // Only positive parameters must match the same profile. An exclusion checks every profile.
+  const matchJasna = hasTraits && prepareJasnaFilters(filters);
+  const summary = hasTraits && collectFacets ? createWorkTraitSummary() : null;
+  function matches(work) {
+    let traits;
+    for (const { key, trait, excluded, known } of conditions) {
+      if (!known) continue;
+      const hit = trait
+        ? matchesWorkTraitFilter(traits ??= getTraits(work, stamp), key, matchTags, matchJasna) === true
+        : Boolean(matchField(work, key, stamp));
+      if (hit === excluded) return false;
+    }
+    summary?.add(work, traits);
+    return true;
+  }
+  return {
+    matches, summary,
+    cacheable: conditions.every(condition => condition.known),
+    personal: conditions.some(({ key }) => key === "favorite" || key === "progress")
+  };
+}
 
 export function createWorkFilterService({
   favoriteStateService = { isFavoriteWork: () => false },
@@ -18,15 +55,14 @@ export function createWorkFilterService({
     return !work.missingLocal && !work.coverId && !work.infoSummary?.imageUrl && !workHasCoreCover(work.id);
   }
 
-  function matches(work, filter) {
-    if (isWorkTraitFilter(filter)) return matchesWorkTraitFilter(traits(work), filter) === true;
+  function matchesField(work, filter) {
     switch (filter) {
       case "localOnly": return !work.missingLocal;
       case "missingLocal": return Boolean(work.missingLocal);
       case "playable": return Number(work.playableCount || 0) > 0;
       case "favorite": return favoriteStateService.isFavoriteWork(work.id);
       case "progress": return Boolean(playbackProgressService.getWorkProgress(work));
-      case "info": return work.remotePrefixOnly || Boolean(workInfoFacetRow(work.id)) || Number(work.infoCount || 0) > 0;
+      case "info": return work.remotePrefixOnly || hasWorkSummaryOrFiles(work) || Boolean(workInfoFacetRow(work.id));
       case "rated": return ratingFor(work) !== null;
       case "highRating": return (ratingFor(work) ?? -Infinity) >= 4;
       case "vr": return isVrWork(work);
@@ -38,6 +74,10 @@ export function createWorkFilterService({
     }
   }
 
+  function matches(work, filter) {
+    return prepareWorkFilters([filter], matchesField, traits).matches(work);
+  }
+
   function filters(value) {
     const items = String(value || "all").split(",").map((item) => item.trim());
     return [...new Set(items.filter((item) => item && item !== "all"))];
@@ -46,19 +86,8 @@ export function createWorkFilterService({
   function filter(works = [], value = "all", { onTraitFacets } = {}) {
     const requested = filters(value);
     if (!requested.length) return works;
-    if (!requested.some(isWorkTraitFilter)) return works.filter(work => requested.every((item) => matches(work, item)));
-    // Count accepted rows while their traits are live, without retaining
-    // every work's tags and edition evidence until a second pass.
-    const summary = onTraitFacets && createWorkTraitSummary();
-    const matchTags = prepareWorkTagFilters(requested);
-    const matchJasna = prepareJasnaFilters(requested);
-    const filtered = works.filter((work) => {
-      let workTraits;
-      const accepted = requested.every((item) => !isWorkTraitFilter(item) ? matches(work, item)
-        : matchesWorkTraitFilter(workTraits ??= traits(work), item, matchTags, matchJasna) === true);
-      if (accepted) summary?.add(work, workTraits);
-      return accepted;
-    });
+    const { matches, summary } = prepareWorkFilters(requested, matchesField, traits, { collectFacets: Boolean(onTraitFacets) });
+    const filtered = works.filter(matches);
     if (summary) onTraitFacets(summary.result());
     return filtered;
   }
@@ -76,7 +105,7 @@ export function createWorkFilterService({
       if (Number(work.playableCount || 0) > 0) counts.playable += 1;
       if (favoriteStateService.isFavoriteWork(work.id)) counts.favorite += 1;
       if (playbackProgressService.getWorkProgress(work)) counts.progress += 1;
-      if (work.remotePrefixOnly || infoRow || Number(work.infoCount || 0) > 0) counts.info += 1;
+      if (work.remotePrefixOnly || infoRow || hasWorkSummaryOrFiles(work)) counts.info += 1;
       if (missingLocal) counts.missingLocal += 1;
       else counts.localOnly += 1;
       if (rating !== null) counts.rated += 1;

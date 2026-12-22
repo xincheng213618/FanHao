@@ -24,14 +24,33 @@ export function normalizeBrowseSort(value) {
   return BROWSE_SORTS.some(option => option.value === value) ? value : "";
 }
 
-export function normalizeBrowseFilter(value, allowExclusion = false) {
+export function normalizeBrowseFilter(value) {
   const filters = new Map();
   for (const item of String(value || "").split(",")) {
     const key = item.trim();
-    const base = allowExclusion ? key.replace(/^not:/, "") : key;
+    const base = key.replace(/^not:/, "");
     if (filterLabels.has(base)) filters.set(base, key);
   }
   return [...filters.values()].join(",");
+}
+
+export function cycleBrowseFilter(filters, key) {
+  if (filters.delete(key)) {
+    filters.add("not:" + key);
+  } else if (!filters.delete("not:" + key)) {
+    filters.add(key);
+  }
+  if (key === "localOnly" || key === "missingLocal") {
+    const opposite = key === "localOnly" ? "missingLocal" : "localOnly";
+    filters.delete(opposite);
+    filters.delete("not:" + opposite);
+  }
+  if (filters.has("playable") && (filters.has("missingLocal") || filters.has("not:localOnly"))) {
+    if (key === "playable") {
+      filters.delete("missingLocal");
+      filters.delete("not:localOnly");
+    } else filters.delete("playable");
+  }
 }
 
 export function browseFilterLabel(key) {
@@ -54,7 +73,7 @@ export function browseSettings(view, params, defaultSort = "updated") {
   try { saved = localStorage.getItem(storageKey); } catch {}
   const sort = normalizeBrowseSort(params.sort) || normalizeBrowseSort(saved)
     || (search ? "popularityDesc" : normalizeBrowseSort(defaultSort) || "updated");
-  const filter = normalizeBrowseFilter(params.filter, search) || "all";
+  const filter = normalizeBrowseFilter(params.filter) || "all";
   return {
     sort, filter,
     saveSort(value) {

@@ -95,6 +95,12 @@
   color: var(--blue);
 }
 
+.work-filter-strip button.excluded {
+  color: var(--danger);
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 9%, var(--surface));
+}
+
 .content-panel[data-view="works"] > .view-meta,
 .content-panel[data-view="categories"] > .view-meta {
   display: none;

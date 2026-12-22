@@ -268,7 +268,7 @@ function sanitizeViewParams(view, params = {}) {
   if (view === "search" || view === "categories") {
     const category = String(params.category || "").trim().toLowerCase() === "western" ? "western" : "censored";
     const sort = params.sort && normalizeBrowseSort(params.sort);
-    const filter = params.filter && normalizeBrowseFilter(params.filter, view === "search");
+    const filter = params.filter && normalizeBrowseFilter(params.filter);
     return {
       ...(view === "search" ? { query: String(params.query || "").trim() } : {}),
       category,

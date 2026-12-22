@@ -1,6 +1,7 @@
 import { fetchJson } from "../../../../js/api.js?v=assets-4cda53b42cbe";
 import { cacheAgeText, captureCachedJsonFence, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "../../../../js/cache.js?v=assets-4cda53b42cbe";
 import { formatDate, formatNumber } from "../../../../js/format.js";
+import { nextFilterMode } from "../../../../js/work-filtering.js?v=assets-4cda53b42cbe";
 import { absoluteUrl, imageUrlForWork, precacheImage } from "../../../../js/image.js?v=assets-4cda53b42cbe";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
 
@@ -312,8 +313,10 @@ export function createRankingViews(deps) {
   }
 
   function setFilterMode(value, presentation) {
-    if (!ownsRanking(presentation) || filterMode === value) return;
-    filterMode = value;
+    if (!ownsRanking(presentation)) return;
+    const next = nextFilterMode(filterMode, value);
+    if (next === filterMode) return;
+    filterMode = next;
     if (!isCachedJsonFenceCurrent(presentation.fence)) {
       renderCurrentView();
       return;

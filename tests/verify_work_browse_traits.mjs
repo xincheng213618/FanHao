@@ -144,7 +144,7 @@ function collectionFor(env) {
     prewarmCoreWorkCovers: noop, prewarmRemoteImagesForWorks: noop,
     prewarmVideoProbesForWorks: noop, prewarmWorkInfoDetails: noop,
     withWorkInfoReadStatus: env.scoped, workInfoReadCacheable: () => env.state.cacheable,
-    workQueryStamp: () => `fixture:${env.state.stamp}`, userStateStamp: () => "user"
+    workQueryStamp: () => `fixture:${env.state.stamp}`, userStateStamp: () => env.state.userStamp
   });
   return env.collection;
 }
@@ -170,6 +170,8 @@ check("Jasna version, steps and CQ use one physical copy in every paged view", (
     assert.equal(all.traitFacets.jasna.find(item => item.key === "jasna:steps:4").count, 2);
     const selected = query(env, request("jasna:version:0.13.1,jasna:steps:4,jasna:cq:21"));
     assert.deepEqual(selected.works.map(work => work.id), ["work-1"], name);
+    const without28 = query(env, request("jasna:version:0.13.1,jasna:steps:4,not:jasna:cq:28"));
+    assert.deepEqual(without28.works.map(work => work.id), ["work-1"], name);
   }
   const excluded = env.service.searchPayload(request("jasna:steps:4,not:jasna:cq:28", { q: "class:ltx" }));
   assert.deepEqual(excluded.works.map(work => work.id), ["work-1"]);
@@ -373,7 +375,7 @@ check("classification search is paginated, local-only, and intersects with text 
   assert.deepEqual(search("class:ltx text fixture").works.map(({ id }) => id), ["work-1"]);
 });
 
-check("classification combines A and 4K with LTX exclusion before pagination", () => {
+check("every paged view combines A and 4K with LTX exclusion before pagination", () => {
   const env = fixture(7);
   const suffixes = ["-4K", "-LTX-4K", "-4K [LTX 本地]", "-4K", "-1080p", "-4K", "-4K"];
   for (const [index, work] of env.works.entries()) {
@@ -383,6 +385,21 @@ check("classification combines A and 4K with LTX exclusion before pagination", (
   env.works[5].videos.push({ name: "AB-105-LTX-1080p.mp4" });
   const search = (filter, offset = 0) => env.service.searchPayload(request(filter, { q: "class:all", limit: 1, offset }));
   const filter = "localMarkedA,quality4k,not:ltx";
+  for (const [name, query] of Object.entries(modes)) {
+    const page = (value, offset = 0) => query(env, request(value, { limit: 1, offset }));
+    const selected = page(filter);
+    assert.equal(selected.total, 2, name);
+    assert.equal(selected.traitFacets.total, 2, name);
+    assert.equal(editionCount(selected, "ltx"), 0, name);
+    assert.deepEqual(selected.works.map(work => work.id), ["work-0"], name);
+    assert.deepEqual(page(filter, 1).works.map(work => work.id), ["work-6"], name);
+    assert.equal(page(`quality4k,not:${tagFilter("制服,眼镜")}`).total, 3, name);
+    assert.equal(page("quality4k,not:unknown").total, 6, name);
+    assert.equal(page("not:playable").total, 3, name);
+    assert.equal(page("ltx,not:ltx").total, 0, name);
+  }
+  assert.equal(env.filterService.matches(env.works[1], "not:ltx"), false);
+  assert.equal(env.filterService.matches(env.works[0], "not:ltx"), true);
   const first = search(filter);
   assert.equal(search("localMarkedA,quality4k").total, 5);
   assert.equal(first.total, 2);
@@ -396,6 +413,20 @@ check("classification combines A and 4K with LTX exclusion before pagination", (
   assert.deepEqual(search("quality4k,not:ltx,not:localMarkedA").works.map(({ id }) => id), ["work-3"]);
   assert.equal(search(`quality4k,not:${tagFilter("制服,眼镜")}`).total, 3);
   assert.equal(search("ltx,not:ltx").total, 0);
+});
+
+check("excluded favorites and progress refresh with the personal revision", () => {
+  for (const [name, query] of Object.entries(modes)) {
+    const env = fixture(4);
+    env.state.favorites = new Map([["work-0", {}]]);
+    env.state.progress = new Map([["work-1", {}]]);
+    const ids = () => query(env, request("not:favorite,not:progress")).works.map(work => work.id);
+    assert.deepEqual(ids(), ["work-2", "work-3"], name);
+    env.state.favorites = new Map([["work-2", {}]]);
+    env.state.progress = new Map([["work-3", {}]]);
+    env.state.userStamp = "next";
+    assert.deepEqual(ids(), ["work-0", "work-1"], name);
+  }
 });
 
 check("static search filters reuse membership and order across personal revisions", () => {

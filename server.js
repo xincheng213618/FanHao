@@ -552,7 +552,17 @@ const manualCoverStateService = createManualCoverStateService({
   workInfoDetailRow,
   workInfoRow
 });
+const workFilterService = createWorkFilterService({
+  favoriteStateService,
+  isVrWork,
+  playbackProgressService,
+  publicWorkAvailability,
+  workHasCoreCover,
+  workHasLocalMarker,
+  workInfoFacetRow
+});
 const rankingService = createRankingService({
+  workFilterService,
   withWorkInfoReadStatus,
   workInfoReadCacheable,
   clampInteger,
@@ -593,15 +603,6 @@ const actorMovieService = createActorMovieService({
   publicRemoteUrl,
   storedWorkCodeKey,
   workCodeKeys
-});
-const workFilterService = createWorkFilterService({
-  favoriteStateService,
-  isVrWork,
-  playbackProgressService,
-  publicWorkAvailability,
-  workHasCoreCover,
-  workHasLocalMarker,
-  workInfoFacetRow
 });
 const studioService = createStudioService({
   withWorkInfoReadStatus,
