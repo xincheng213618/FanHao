@@ -6,7 +6,7 @@
     <title>FanHao 播放</title>
     <link rel="stylesheet" href="/css/foundation.css?v=20260717-player-startup-01" />
     <link rel="stylesheet" href="/vendor/plyr/plyr.css" />
-    <link rel="modulepreload" href="/js/player-page.js?v=20261220-move-dialog" />
+    <link rel="modulepreload" href="/js/player-page.js?v=20261223-actor-move" />
     <style>
       html.app-module-loading body {
         visibility: hidden;
@@ -640,6 +640,19 @@
         padding: 8px 10px;
         text-decoration: none;
       }
+      .player-panel:has(.player-actions-row):not(:has(.player-actions-row > :not([hidden]))) { display: none; }
+      .player-actions-row .player-actor-move:not([hidden]) {
+        flex: 1 0 100%;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px 10px;
+        text-align: left;
+        background: rgba(96, 211, 170, 0.16);
+      }
+      .player-actor-move small { font-size: 12px; font-weight: 500; }
+      .player-actions-row button:not(.danger):enabled:hover,
       .player-actions-row button.active {
         border-color: rgba(96, 211, 170, 0.54);
         background: rgba(96, 211, 170, 0.18);
@@ -656,7 +669,6 @@
         cursor: progress;
         opacity: 0.72;
       }
-      .player-time-link-status { flex-basis: 100%; color: #bff5de; font-size: 12px; line-height: 1.5; }
       .player-utility-dialog { width: min(520px, calc(100vw - 32px)); max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow: auto; padding: 22px; border: 1px solid #456255; border-radius: 14px; background: #14231c; color: #eef7f2; }
       .player-utility-dialog::backdrop { background: #000b; }
       .player-utility-dialog h2 { margin: 0; font-size: 18px; }
@@ -771,7 +783,7 @@
         display: grid;
         gap: 10px;
       }
-      .player-move-pane[hidden] { display: none; }
+      .player-move-pane[hidden], .player-move-field[hidden] { display: none; }
       .player-move-field span {
         color: rgba(238, 247, 242, 0.66);
         font-size: 12px;
@@ -826,6 +838,8 @@
         padding: 4px 2px;
       }
       .player-move-status {
+        min-width: 0;
+        overflow-wrap: anywhere;
         min-height: 18px;
         color: rgba(238, 247, 242, 0.7);
         font-size: 12px;
@@ -986,15 +1000,13 @@
             <section class="player-panel">
               <h2>操作</h2>
               <div class="player-actions-row">
-                <button id="backButton" type="button">返回资料库</button>
-                <button id="copyTimeLinkButton" type="button" disabled>复制时间链接</button>
-                <button id="playerTimeJumpButton" type="button" disabled aria-haspopup="dialog" title="跳到时间（G）">跳到时间</button>
-                <button id="playerBookmarksButton" type="button" disabled aria-haspopup="dialog" aria-controls="playerBookmarksDialog" title="播放书签（B）">播放书签</button>
-                <button id="playerShortcutsButton" type="button" aria-haspopup="dialog" aria-controls="playerShortcutsDialog">快捷键 (?)</button>
-                <span id="playerTimeLinkStatus" class="player-time-link-status" role="status" aria-live="polite" hidden></span>
+                <button id="moveToPersonButton" type="button" class="player-actor-move" aria-haspopup="dialog" hidden>
+                  订正作品演员<small id="moveToPersonHint">迁移到其他演员目录</small>
+                </button>
+                <button id="recoverMoveButton" type="button" hidden>核对迁移</button>
+                <span id="moveNotice" class="player-move-status" role="status" hidden></span>
                 <button id="correctTagsButton" type="button" aria-haspopup="dialog" aria-controls="playerTagsDialog" hidden>订正标签</button>
-                <button id="correctActorButton" type="button" hidden>订正演员</button>
-                <button id="moveToPersonButton" type="button" hidden>迁移演员</button>
+                <button id="correctActorButton" type="button" hidden>按目录订正演员</button>
                 <button id="openFileButton" type="button" hidden>打开文件夹</button>
                 <button id="deleteLocalButton" type="button" class="danger" hidden>删除本地文件</button>
                 <a id="javdbLink" href="#" target="_blank" rel="noreferrer" hidden>JavDB</a>
@@ -1082,7 +1094,7 @@
     <script src="/vendor/plyr/plyr.min.js"></script>
     <script type="module">
       try {
-        await import("/js/player-page.js?v=20261220-move-dialog");
+        await import("/js/player-page.js?v=20261223-actor-move");
       } finally {
         document.documentElement.classList.remove("app-module-loading");
       }

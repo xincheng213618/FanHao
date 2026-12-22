@@ -24,8 +24,9 @@ function readBookmarks(key) {
     && typeof mark.note === "string" && mark.note.length <= MAX_NOTE_LENGTH);
 }
 
-export function createPlayerBookmarks({ button, dialog, getContext, seek, formatTime }) {
-  if (!button || !dialog) return { open() {}, setAvailable() {} };
+export function createPlayerBookmarks({ dialog, getContext, seek, formatTime }) {
+  if (!dialog) return { open() {}, setAvailable() {} };
+  let available = false;
   const form = dialog.querySelector("form");
   const input = form.querySelector("input");
   const save = form.querySelector('[type="submit"]');
@@ -40,7 +41,7 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
   input.maxLength = MAX_NOTE_LENGTH;
 
   function liveContext() {
-    if (!current || button.disabled || !dialog.open || !dialog.isConnected) return null;
+    if (!current || !available || !dialog.open || !dialog.isConnected) return null;
     const context = getContext();
     return context && context.revision === current.revision && bookmarkKey(context) === current.key ? context : null;
   }
@@ -129,7 +130,7 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
   }
 
   function open() {
-    if (button.disabled || document.querySelector("dialog[open], .player-move-dialog")) return;
+    if (!available || document.querySelector("dialog[open], .player-move-dialog")) return;
     const context = getContext();
     if (!context) return;
     current = { key: bookmarkKey(context), revision: context.revision, at: null };
@@ -186,7 +187,6 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
   });
   dialog.querySelector("[data-bookmark-close]").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => { if (!dialog.open) current = null; });
-  button.addEventListener("click", open);
   window.addEventListener("storage", event => {
     if (!current || (event.key !== null && event.key !== current.key) || !liveContext()) return;
     try {
@@ -198,8 +198,8 @@ export function createPlayerBookmarks({ button, dialog, getContext, seek, format
     }
   });
 
-  function setAvailable(available) {
-    button.disabled = !available;
+  function setAvailable(value) {
+    available = Boolean(value);
     if (!available) {
       current = null;
       dialog.close();

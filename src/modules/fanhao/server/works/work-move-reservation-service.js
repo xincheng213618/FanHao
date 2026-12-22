@@ -497,19 +497,25 @@ export function createWorkMoveReservationService({
         throw reservationError("reservation 获取时源 local_work 已变化", "WORK_MOVE_RESERVATION_MISMATCH");
       }
 
+      // Loose videos can use the actor directory itself as local_path.
+      // Only the new work subdirectory is claimed there. Keep source,
+      // nested work, file and image checks independent of this exception.
+      const targetParent = normalizedPathKey(path.dirname(expected.newPath));
+      const actorRoot = plan.personDir && normalizedPathKey(plan.personDir) === targetParent ? targetParent : "";
       const sharedLocalWork = db.prepare(`
         WITH candidates AS (
           SELECT id, lower(rtrim(replace(COALESCE(local_path, ''), char(92), '/'), '/')) AS path_key
           FROM local_works
           WHERE id <> ? AND trim(COALESCE(local_path, '')) <> ''
-        ), wanted(path_key) AS (VALUES (?), (?))
+        ), wanted(path_key, allowed_parent) AS (VALUES (?, ''), (?, ?))
         SELECT candidates.id
         FROM candidates JOIN wanted
           ON candidates.path_key = wanted.path_key
           OR substr(candidates.path_key, 1, length(wanted.path_key) + 1) = wanted.path_key || '/'
-          OR substr(wanted.path_key, 1, length(candidates.path_key) + 1) = candidates.path_key || '/'
+          OR (candidates.path_key <> wanted.allowed_parent
+              AND substr(wanted.path_key, 1, length(candidates.path_key) + 1) = candidates.path_key || '/')
         ORDER BY candidates.id LIMIT 1
-      `).get(expected.localWorkId, expected.oldPathKey, expected.newPathKey);
+      `).get(expected.localWorkId, expected.oldPathKey, expected.newPathKey, actorRoot);
       const sharedLocalFile = db.prepare(`
         WITH candidates AS (
           SELECT id, lower(rtrim(replace(COALESCE(file_path, ''), char(92), '/'), '/')) AS path_key

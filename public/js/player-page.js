@@ -2,9 +2,9 @@ import { createApiClient, addQueryParam } from "./api.js?v=20260701-gallery-merg
 import { jasnaDetails, jasnaSummary } from "../modules/fanhao/jasna.js";
 import { isTrustedNetworkFeatureAvailable } from "./client-shell.js?v=20260712-project-refactor-03";
 import { createLatestRequestGate, readWithTimeout } from "../modules/fanhao/latest-request.js?v=20260717-fanhao-latest-request-01";
-import { createPlaybackTimeLink, createPlaybackTimeLinkControl, parsePlaybackStart } from "./player-time-link.js";
+import { parsePlaybackStart } from "./player-time-link.js";
 import { createPlaybackTimeJumpControl } from "./player-time-jump.js";
-import { createPlayerBookmarks } from "./player-bookmarks.js?v=20261113-player-bookmarks-01";
+import { createPlayerBookmarks } from "./player-bookmarks.js?v=20261223-actor-move";
 import { canManageWebLibrary, captureWebAccount } from "../platform/accounts/session-context.js";
 import { publishWatchHistoryChange } from "./watch-history-change.js";
 import { createPlayerEpisodeNavigation } from "./player-episode-navigation.js?v=20261202-episode-position-01";
@@ -17,9 +17,11 @@ import { createCompletedWorkMoveReloader } from "../modules/fanhao/work-move-com
 import { createSubtitleControls } from "../modules/fanhao/subtitle-controls.js?v=20261114-player-subtitles-01";
 import { matchWorkCodePrefix } from "../modules/fanhao/work-code-prefix.js";
 import {
+  isVrLibraryPath,
   isVrWorkForMove,
   personMoveDisplayName,
   personMoveSearchValues,
+  personMoveSourcePaths,
   planWorkMoveTarget,
   workMoveSourceRoot
 } from "../modules/fanhao/work-move-target.js?v=20260816-vr-target-01";
@@ -38,7 +40,6 @@ const subtitlePreview = params.get("preview") === "1" && Boolean(workId && reque
 let pendingLinkStart = parsePlaybackStart(params.get("t"));
 let pendingLinkVideoId = "";
 const returnTo = params.get("returnTo") || "";
-let episodeReturnPath = "";
 
 const els = {
   title: document.querySelector("#playerTitle"),
@@ -77,17 +78,16 @@ const els = {
   fileNext: document.querySelector("#playerFileNext"),
   filePosition: document.querySelector("#playerFilePosition"),
   meta: document.querySelector("#playerMeta"),
-  back: document.querySelector("#backButton"),
   correctTags: document.querySelector("#correctTagsButton"),
   tagsDialog: document.querySelector("#playerTagsDialog"),
   correctActor: document.querySelector("#correctActorButton"),
   moveToPerson: document.querySelector("#moveToPersonButton"),
+  moveHint: document.querySelector("#moveToPersonHint"),
+  recoverMove: document.querySelector("#recoverMoveButton"),
+  moveNotice: document.querySelector("#moveNotice"),
   openFile: document.querySelector("#openFileButton"),
   deleteLocal: document.querySelector("#deleteLocalButton"),
-  copyTimeLink: document.querySelector("#copyTimeLinkButton"),
-  shortcuts: document.querySelector("#playerShortcutsButton"),
   shortcutsDialog: document.querySelector("#playerShortcutsDialog"),
-  timeJump: document.querySelector("#playerTimeJumpButton"),
   javdb: document.querySelector("#javdbLink")
 };
 const subtitleHost = document.querySelector("#playerSubtitles");
@@ -153,13 +153,7 @@ let pendingSourcePosition = null;
 let pendingSourceAutoPlay = null;
 let pagePlaybackSnapshot = null;
 let playerVideoEventsController = null;
-const timeLinkControl = createPlaybackTimeLinkControl({
-  button: els.copyTimeLink,
-  status: document.querySelector("#playerTimeLinkStatus"),
-  getLink: playbackTimeLinkSnapshot
-});
 const timeJumpControl = createPlaybackTimeJumpControl({
-  button: els.timeJump,
   getPosition: () => currentVideo && currentPlayInfo ? {
     position: mediaPosition(),
     duration: usesCustomControls() || els.video?.readyState >= 1 ? mediaDuration() : 0
@@ -168,7 +162,6 @@ const timeJumpControl = createPlaybackTimeJumpControl({
   formatTime: formatPlaybackTime
 });
 const bookmarks = createPlayerBookmarks({
-  button: document.querySelector("#playerBookmarksButton"),
   dialog: document.querySelector("#playerBookmarksDialog"),
   getContext: playbackBookmarkContext,
   seek: seekTo,
@@ -193,14 +186,6 @@ const ACTIVE_MOVE_STORAGE_KEY = workId ? `fanhao.work-move.${workId}` : "";
 const ACTIVE_MOVE_REQUEST_STORAGE_KEY = workId ? `fanhao.work-move-request.${workId}` : "";
 
 initializePlayerExperience();
-
-els.back?.addEventListener("click", () => {
-  if (window.opener && !window.opener.closed) {
-    window.close();
-    return;
-  }
-  window.location.href = episodeReturnPath || returnTo || (mediaId ? "/media" : diskDrive ? "/disk-usage" : "/");
-});
 
 els.openFile?.addEventListener("click", () => {
   openCurrentLocalFolder();
@@ -235,7 +220,8 @@ els.correctActor?.addEventListener("click", () => {
   correctCurrentActorFromFolder();
 });
 
-els.moveToPerson?.addEventListener("click", handleMoveAction);
+els.moveToPerson?.addEventListener("click", () => handleMoveAction(false));
+els.recoverMove?.addEventListener("click", () => handleMoveAction(true));
 
 els.toggleSidebar?.addEventListener("click", () => {
   setSidebarCollapsed(!sidebarCollapsed, { persist: true });
@@ -315,7 +301,6 @@ window.addEventListener("pagehide", () => {
     request.abort();
   }
   episodeNavigation.suspend();
-  timeLinkControl.invalidate();
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
   startupWorkInterrupted ||= Boolean(initialWorkSelection?.isCurrent());
@@ -361,7 +346,6 @@ els.stage?.addEventListener("enterfullscreen", revealPlayerUi);
 els.stage?.addEventListener("exitfullscreen", revealPlayerUi);
 els.stage?.addEventListener("focusin", revealPlayerUi);
 document.addEventListener("keydown", handlePlayerKeyboard);
-els.shortcuts?.addEventListener("click", () => els.shortcutsDialog?.showModal());
 els.shortcutsDialog?.querySelector("button")?.addEventListener("click", () => els.shortcutsDialog.close());
 document.addEventListener("keydown", restoreAutoplayAudioFromInteraction, { capture: true });
 document.addEventListener("click", restoreAutoplayAudioFromInteraction, { capture: true });
@@ -552,17 +536,6 @@ function shouldIgnorePlayerShortcut(event) {
   return target.matches("button, a") && [" ", "enter"].includes(String(event.key || "").toLowerCase());
 }
 
-function playbackTimeLinkSnapshot() {
-  if (!currentVideo || !currentPlayInfo || !playbackSourceController) return null;
-  const href = new URL(window.location.href);
-  if (currentWork?.diskUsage) {
-    href.searchParams.set("diskDrive", currentVideo.diskDrive || diskDrive);
-    href.searchParams.set("diskPath", currentVideo.diskPath || diskPath);
-  }
-  const position = mediaPosition();
-  return { href: createPlaybackTimeLink(href.href, currentVideo.id, position), label: formatPlaybackTime(position) };
-}
-
 function playbackBookmarkContext() {
   if (!currentVideo?.id || !currentPlayInfo || !playbackSourceController || els.video.hidden) return null;
   let account;
@@ -656,7 +629,7 @@ function setStreamPending(pending) {
 }
 
 async function openGalleryMedia(media) {
-  episodeReturnPath = episodeNavigation.open(media, { mediaId, returnTo, position: params.get("episodePosition") });
+  episodeNavigation.open(media, { mediaId, returnTo, position: params.get("episodePosition") });
   currentWork = galleryMediaAsWork(media);
   document.title = `${currentWork.title} - FanHao`;
   els.title.textContent = currentWork.title;
@@ -950,7 +923,6 @@ async function playVideo(video, options = {}) {
     pendingSeekProgress = null;
     lastProgressCheckpoint = null;
   }
-  timeLinkControl.invalidate();
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
   if (pendingLinkStart !== null) {
@@ -1078,7 +1050,6 @@ function setVideoSourceAt(position, options = {}) {
   if (els.playbackRate) els.playbackRate.hidden = false;
   els.notice.hidden = true;
   els.retrySource.hidden = true;
-  timeLinkControl.setAvailable(true);
   timeJumpControl.setAvailable(true);
   bookmarks.setAvailable(true);
 
@@ -1204,7 +1175,7 @@ function pauseVideoPlayback({ saveProgress = false } = {}) {
 function restoreAutoplayAudioFromInteraction(event) {
   // Utility dialogs and their openers preserve the current playback intent.
   if (document.querySelector("dialog[open]") ||
-      event?.target?.closest?.("#playerShortcutsButton, #playerTimeJumpButton, #playerBookmarksButton, #copyTimeLinkButton, #playerPlaybackRate, #playerFileNavigation [aria-disabled='true'], #playerFilesTools, #playerSubtitles, #toggleSidebarButton, #correctTagsButton") ||
+      event?.target?.closest?.("#moveToPersonButton, #recoverMoveButton, .player-move-dialog, #playerPlaybackRate, #playerFileNavigation [aria-disabled='true'], #playerFilesTools, #playerSubtitles, #toggleSidebarButton, #correctTagsButton") ||
       (useCurrentTimeForFileSwitch() && event?.target?.closest?.("#playerFileNavigation button, #playerFiles .player-file-button")) ||
       (event?.type === "keydown" && (["?", "g", "b", "[", "]"].includes(String(event.key).toLowerCase()) || event.isComposing || event.keyCode === 229))) return;
   if (!els.video || els.video.dataset.autoplayMuted !== "1") return;
@@ -2254,23 +2225,30 @@ function updateCorrectActorButton() {
   const available = canManageWebLibrary() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
   els.correctActor.hidden = !available;
   els.correctActor.disabled = !available;
-  els.correctActor.textContent = "订正演员";
-  els.correctActor.title = available ? "按本地文件夹名订正这个作品的演员关联" : "";
+  els.correctActor.title = available ? "按当前文件夹名更新演员关联，文件不移动" : "";
+}
+
+function failedMove(job) {
+  return ["rolled_back", "failed"].includes(job?.status);
 }
 
 function updateMoveToPersonButton() {
   if (!els.moveToPerson) return;
   const available = canManageWebLibrary() && currentWork && !currentWork.missingLocal && !currentWork.galleryMedia && !currentWork.diskUsage;
   els.moveToPerson.hidden = !available;
-  els.moveToPerson.disabled = !available || moveRecoveryPending || moveActionPending;
-  els.moveToPerson.textContent = moveLookupTimedOut ? "核对迁移" : pendingMoveJob?.status === "blocked" ? "迁移需处理"
-    : pendingMoveJob?.status === "completed" ? "刷新作品资料" : pendingMoveJob?.id ? "恢复迁移"
-    : pendingMoveRequest ? "核对迁移" : "迁移演员";
-  els.moveToPerson.title = available
-    ? moveRecoveryNotice || (pendingMoveJob?.id
-      ? pendingMoveJob.status === "blocked" ? `任务 ${pendingMoveJob.id} 已阻断，需要人工检查` : `继续任务 ${pendingMoveJob.id}`
-      : pendingMoveRequest ? "按原提交编号核对迁移结果" : "移动作品文件夹，并把作品分配给指定人物")
-    : "";
+  const busy = moveRecoveryPending || moveActionPending;
+  const unresolved = pendingMoveJob?.id && !failedMove(pendingMoveJob) && pendingMoveJob.status !== "unknown";
+  els.moveToPerson.disabled = !available || busy || Boolean(unresolved);
+  if (!moveActionPending) {
+    els.moveHint.textContent = moveRecoveryPending ? "正在核对迁移" : unresolved ? "请先处理已有迁移" : "迁移到其他演员目录";
+  }
+  els.recoverMove.hidden = !available || !(moveLookupTimedOut || pendingMoveJob?.id || pendingMoveRequest);
+  els.recoverMove.disabled = !available || busy;
+  els.recoverMove.textContent = moveLookupTimedOut ? "核对迁移" : pendingMoveJob?.status === "blocked" ? "迁移需处理"
+    : pendingMoveJob?.status === "completed" ? "刷新作品资料" : failedMove(pendingMoveJob) ? "重试上次迁移"
+    : unresolved ? "恢复迁移" : "核对迁移";
+  els.moveNotice.hidden = !available || !moveRecoveryNotice;
+  els.moveNotice.textContent = moveRecoveryNotice;
 }
 
 function showMoveRecoveryNotice(message) {
@@ -2375,12 +2353,13 @@ async function openMovePersonDialog() {
     dialog.className = "player-move-dialog";
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
-    dialog.setAttribute("aria-label", "迁移演员");
+    dialog.setAttribute("aria-labelledby", "playerMoveTitle");
 
     const head = document.createElement("header");
     head.className = "player-move-head";
     const title = document.createElement("h2");
-    title.textContent = "迁移演员";
+    title.id = "playerMoveTitle";
+    title.textContent = "订正作品演员";
     const close = document.createElement("button");
     close.type = "button";
     close.textContent = "关闭";
@@ -2388,22 +2367,26 @@ async function openMovePersonDialog() {
 
     const body = document.createElement("div");
     body.className = "player-move-body";
+    const source = document.createElement("div");
+    source.className = "player-move-status";
+    source.textContent = `当前演员：${currentWork.personName || "未指定"}。将移动整个作品文件夹并更新演员关联。`;
+    source.title = formatLibraryPath(currentWork.relativePath || "");
 
     const tabs = document.createElement("div");
     tabs.className = "player-move-tabs";
     const existingTab = document.createElement("button");
     existingTab.type = "button";
-    existingTab.textContent = "已有人物";
+    existingTab.textContent = "已有演员";
     const createTab = document.createElement("button");
     createTab.type = "button";
-    createTab.textContent = "新建人物";
+    createTab.textContent = "新建演员";
     tabs.append(existingTab, createTab);
 
     const existingPane = document.createElement("div");
     existingPane.className = "player-move-pane";
     const existingInput = document.createElement("input");
     existingInput.type = "text";
-    existingInput.placeholder = "输入人物姓名，例如：皆瀬あかり";
+    existingInput.placeholder = "输入演员姓名、别名或 ID";
     existingInput.autocomplete = "off";
     existingInput.setAttribute("role", "combobox");
     existingInput.setAttribute("aria-autocomplete", "list");
@@ -2414,7 +2397,9 @@ async function openMovePersonDialog() {
     existingResults.setAttribute("role", "listbox");
     const existingHint = document.createElement("div");
     existingHint.className = "player-move-empty";
-    existingPane.append(createMoveField("搜索人物", existingInput), existingResults, existingHint);
+    const directory = document.createElement("select");
+    const directoryField = createMoveField("目标目录", directory);
+    existingPane.append(createMoveField("搜索演员", existingInput), existingResults, existingHint, directoryField);
 
     const createPane = document.createElement("div");
     createPane.className = "player-move-pane";
@@ -2468,17 +2453,12 @@ async function openMovePersonDialog() {
     let visibleExistingPeople = [];
     let selectionVersion = 0;
     const beginSelection = () => {
-      // Editing back to the same person must not revive an earlier submit.
+      // Only the latest selection may populate the directory picker.
       const version = ++selectionVersion;
       return () => !lifetime.signal.aborted && mode === "existing" && version === selectionVersion;
     };
     const movePersonDetails = new Map();
     const movePersonDetailRequests = new Map();
-    const exactExistingMatches = () => {
-      const query = normalizePersonSearchText(existingInput.value);
-      if (!query) return [];
-      return movePeople.filter((person) => movePersonSearchValues(person).includes(query));
-    };
     const resolvedMovePerson = (person) => movePersonDetails.get(String(person?.id || "")) || person;
     const loadMovePersonDetail = async (personId) => {
       const id = String(personId);
@@ -2509,15 +2489,17 @@ async function openMovePersonDialog() {
     };
     const renderExistingPeople = () => {
       const isCurrent = beginSelection();
-      const query = existingInput.value.trim();
+      const query = parsePersonIdInput(existingInput.value) || existingInput.value.trim();
       visibleExistingPeople = searchMovePeople(movePeople, query);
-      const exactMatches = exactExistingMatches();
+      const normalizedQuery = normalizePersonSearchText(query);
+      const exactMatches = visibleExistingPeople.filter(person => movePersonSearchValues(person).includes(normalizedQuery));
       if (exactMatches.length === 1) {
         selectedExistingPerson = resolvedMovePerson(exactMatches[0]);
       } else if (selectedExistingPerson && !visibleExistingPeople.some((person) => person.id === selectedExistingPerson.id)) {
         selectedExistingPerson = null;
       }
-      if (vrMove && selectedExistingPerson && !movePersonDetails.has(String(selectedExistingPerson.id))) {
+      const loading = selectedExistingPerson && !movePersonDetails.has(String(selectedExistingPerson.id));
+      if (loading) {
         void loadMovePersonDetail(selectedExistingPerson.id).then((detail) => {
           if (!isCurrent()) return;
           selectedExistingPerson = detail;
@@ -2560,17 +2542,17 @@ async function openMovePersonDialog() {
 
       existingResults.hidden = visibleExistingPeople.length === 0;
       existingHint.hidden = visibleExistingPeople.length > 0;
-      existingHint.textContent = query ? "没有找到匹配人物，可切换到“新建人物”" : "输入姓名后，从候选人物中选择";
+      existingHint.textContent = query ? "没有找到匹配演员，可切换到“新建演员”" : "输入姓名后，从候选演员中选择";
       existingInput.setAttribute("aria-expanded", visibleExistingPeople.length > 0 ? "true" : "false");
       if (mode === "existing") {
-        submit.disabled = !selectedExistingPerson;
         const plannedTarget = selectedExistingPerson ? plannedExistingTarget(selectedExistingPerson) : null;
-        status.textContent = plannedTarget?.unavailableReason
-          ? plannedTarget.unavailableReason
-          : plannedTarget
-          ? `已选择：${personMoveDisplayName(plannedTarget.person)}${plannedTarget.adjustedForVr ? ` · ${formatLibraryPath(plannedTarget.targetDirectory)}` : ""}`
-          : selectedExistingPerson ? "无法确定目标保存位置" : "";
-        if (selectedExistingPerson && (!plannedTarget || plannedTarget.unavailableReason)) submit.disabled = true;
+        const paths = loading ? [] : personMoveSourcePaths(plannedTarget?.person)
+          .filter(path => !vrMove || isVrLibraryPath(path));
+        directory.replaceChildren(...paths.map(path => new Option(formatLibraryPath(path), path)));
+        directoryField.hidden = !paths.length;
+        submit.disabled = !paths.length;
+        status.textContent = loading ? "正在读取演员目录…" : plannedTarget?.unavailableReason ||
+          (selectedExistingPerson && !paths.length ? "找不到目标演员目录" : "");
       }
     };
     const renderMode = () => {
@@ -2608,32 +2590,9 @@ async function openMovePersonDialog() {
     submit.addEventListener("click", async () => {
       status.textContent = "";
       if (mode === "existing") {
-        let targetPerson = selectedExistingPerson;
-        const personId = targetPerson?.id || parsePersonIdInput(existingInput.value);
-        if (!personId) {
-          status.textContent = existingInput.value.trim() ? "请从候选人物中选择" : "请输入人物姓名";
-          return;
-        }
-        const isCurrent = beginSelection();
-        submit.disabled = true;
-        try {
-          if (!targetPerson) {
-            targetPerson = movePeople.find((person) => String(person.id) === String(personId)) || null;
-          }
-          if (!targetPerson || vrMove) targetPerson = await loadMovePersonDetail(personId);
-          if (!isCurrent()) return;
-          const plannedTarget = plannedExistingTarget(targetPerson);
-          if (!plannedTarget || plannedTarget.unavailableReason) {
-            status.textContent = plannedTarget?.unavailableReason || "无法确定目标保存位置";
-            submit.disabled = false;
-            return;
-          }
-          closeDialog(plannedTarget);
-        } catch (error) {
-          if (!isCurrent()) return;
-          status.textContent = error.message || "读取目标人物失败";
-          submit.disabled = false;
-        }
+        const plannedTarget = plannedExistingTarget(selectedExistingPerson);
+        if (!directory.value || !plannedTarget || plannedTarget.unavailableReason) return;
+        closeDialog({ ...plannedTarget, targetDirectory: directory.value });
         return;
       }
 
@@ -2669,7 +2628,7 @@ async function openMovePersonDialog() {
       });
     });
 
-    body.append(tabs, existingPane, createPane);
+    body.append(source, tabs, existingPane, createPane);
     dialog.append(head, body, foot);
     overlay.append(dialog);
     document.body.append(overlay);
@@ -2686,16 +2645,16 @@ function createMoveField(labelText, control) {
   return label;
 }
 
-async function handleMoveAction() {
+async function handleMoveAction(recover) {
   if (moveActionPending || moveRecoveryPending || !canManageWebLibrary()) return;
-  if (moveLookupTimedOut) return restoreMoveJobEntry();
+  if (recover && (moveLookupTimedOut || pendingMoveJob?.status === "unknown")) return restoreMoveJobEntry();
   moveActionPending = true;
-  els.moveToPerson.disabled = true;
   moveRecoveryNotice = "";
+  updateMoveToPersonButton();
   try {
-    if (pendingMoveJob?.id) await resumePendingMoveJob();
+    if (!recover) await moveCurrentWorkToPerson();
+    else if (pendingMoveJob?.id) await resumePendingMoveJob();
     else if (pendingMoveRequest) await recoverPendingMoveRequest();
-    else await moveCurrentWorkToPerson();
   } catch (error) {
     if (error?.name !== "AbortError") showMoveRecoveryNotice(error.message || "迁移作品失败");
   } finally {
@@ -2704,47 +2663,53 @@ async function handleMoveAction() {
   }
 }
 
-async function moveCurrentWorkToPerson() {
-  if (!els.moveToPerson || !currentWork?.id || currentWork.missingLocal || !canManageWebLibrary()) return;
-  const account = captureWebAccount();
-  let target = null;
-  try {
-    target = await openMovePersonDialog();
-  } catch (error) {
-    showNotice(error.message || "打开迁移窗口失败");
-    return;
-  }
-  if (!target) {
-    return;
-  }
-
-  const pathText = formatLibraryPath(currentWork.relativePath || "");
-  const targetPerson = target.person || null;
-  const targetPath = formatLibraryPath(targetPerson?.relativePath || targetPerson?.sourcePaths?.[0] || "");
-  const message = [
-    "迁移这个作品到目标人物？",
-    pathText,
-    "",
-    `目标人物：${targetPerson?.name || target.personId || target.createPerson?.name || ""}`,
-    targetPath ? `目标文件夹：${targetPath}` : "",
-    "",
-    "会移动作品文件夹，并把这个作品分配给目标人物。"
-  ].filter((line) => line !== "").join("\n");
-  if (!window.confirm(message)) return;
-
-  els.moveToPerson.textContent = "释放播放";
+async function releasePlaybackForMove(account) {
+  els.moveHint.textContent = "正在停止播放";
   stopCurrentPlayback();
   await delay(1800);
   const currentAccount = captureWebAccount();
   if (currentAccount.owner !== account.owner || currentAccount.revision !== account.revision) {
     throw new Error("账号已切换，请在当前账号中重新选择迁移目标。");
   }
-  els.moveToPerson.textContent = "迁移中";
+  els.moveHint.textContent = "迁移中";
+}
+
+async function moveCurrentWorkToPerson() {
+  if (!els.moveToPerson || !currentWork?.id || currentWork.missingLocal || !canManageWebLibrary()) return;
+  const account = captureWebAccount();
+  const target = await openMovePersonDialog();
+  if (!target) return;
+
+  // A lost POST response can precede a committed move. Resolve its key
+  // before replacing the local receipt, and check other tabs' active jobs.
+  const previous = pendingMoveRequest && await findMoveJobForWork(pendingMoveRequest.key);
+  const active = await findMoveJobForWork();
+  moveLookupTimedOut = false;
+  if (active || (previous && !failedMove(previous))) {
+    rememberMoveJob(active || previous);
+    showMoveRecoveryNotice("已有迁移任务，请先核对任务结果。");
+    return;
+  }
+
+  const pathText = formatLibraryPath(currentWork.relativePath || "");
+  const targetPerson = target.person || null;
+  const targetPath = formatLibraryPath(target.targetDirectory || targetPerson?.relativePath || "");
+  const message = [
+    "确认订正作品演员并迁移整个文件夹？",
+    pathText,
+    `目标演员：${targetPerson?.name || target.personId || target.createPerson?.name || ""}`,
+    targetPath ? `目标文件夹：${targetPath}` : "",
+    pendingMoveRequest && !previous ? "未查到上次提交的回执。继续将替换上次请求。" : ""
+  ].filter((line) => line !== "").join("\n");
+  if (!window.confirm(message)) return;
+
+  await releasePlaybackForMove(account);
   const idempotencyKey = globalThis.crypto?.randomUUID?.() || `move-${workId}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const body = target.mode === "create"
     ? { createPerson: target.createPerson, idempotencyKey }
     : { personId: target.personId, targetDirectory: target.targetDirectory || "", idempotencyKey };
   const request = { key: idempotencyKey, body, owner: account.owner };
+  clearRememberedMoveJob();
   rememberMoveRequest(request);
   const data = await submitMoveRequest(request);
   const completedJob = await waitForWorkMoveJob(data.job);
@@ -2805,7 +2770,7 @@ async function waitForWorkMoveJob(initialJob) {
       if (job.status === "blocked") {
         throw new Error(job.error || `迁移任务 ${job.id} 已阻断，需要人工检查后恢复`);
       }
-      if (["rolled_back", "failed"].includes(job.status)) {
+      if (failedMove(job)) {
         throw new Error(job.error || "文件移动失败，原目录已保留");
       }
       if (workMoveCleanupRetryRequired(job)) {
@@ -2815,7 +2780,7 @@ async function waitForWorkMoveJob(initialJob) {
         continue;
       }
       const percent = Math.max(0, Math.min(100, Math.round(Number(job.progress || 0) * 100)));
-      els.moveToPerson.textContent = job.phase === "cleanup" ? "清理源目录" : percent > 0 ? `迁移中 ${percent}%` : "迁移中";
+      els.moveHint.textContent = job.phase === "cleanup" ? "清理源目录" : percent > 0 ? `迁移中 ${percent}%` : "迁移中";
       await abortableDelay(500, controller.signal);
       const payload = await fetchWorkMoveJobWithBackoff({
         api,
@@ -2954,6 +2919,19 @@ async function restoreMoveJobEntry() {
     const requestKey = pendingMoveRequest?.key || "";
     if (!job) job = await lookup(() => findMoveJobForWork(requestKey, request.signal));
     if (!request.isCurrent()) return;
+    if (failedMove(job)) {
+      const active = await lookup(() => findMoveJobForWork("", request.signal));
+      if (!request.isCurrent()) return;
+      const target = pendingMoveRequest?.body?.targetDirectory;
+      const alreadyMoved = job.personId && String(job.personId) === String(currentWork?.personId)
+        && (!target || formatLibraryPath(currentWork.relativePath).startsWith(formatLibraryPath(target) + "/"));
+      if (!active && alreadyMoved) {
+        clearRememberedMoveJob();
+        moveLookupTimedOut = false;
+        return;
+      }
+      job = active || job;
+    }
     moveLookupTimedOut = false;
     if (!job) {
       // A successful early lookup can precede the original POST's commit.
@@ -3002,7 +2980,17 @@ async function resumePendingMoveJob() {
       rememberMoveJob(job);
       if (job.status === "blocked") throw new Error(job.error || `迁移任务 ${job.id} 已阻断，需要人工检查`);
     }
-    if (["rolled_back", "failed"].includes(job.status)) {
+    if (failedMove(job)) {
+      const account = captureWebAccount();
+      const active = await findMoveJobForWork();
+      if (active) {
+        rememberMoveJob(active);
+        showMoveRecoveryNotice("已有迁移任务，请先核对任务结果。");
+        return;
+      }
+      const target = pendingMoveRequest?.body?.targetDirectory || pendingMoveRequest?.body?.createPerson?.name;
+      if (!window.confirm(`按上次选择的目标重新迁移整个作品文件夹？${target ? "\n" + formatLibraryPath(target) : ""}`)) return;
+      await releasePlaybackForMove(account);
       job = await retryWorkMoveJob(job.id);
       rememberMoveJob(job);
     }
@@ -3122,7 +3110,6 @@ async function deleteCurrentLocalFiles() {
 }
 
 function stopCurrentPlayback() {
-  timeLinkControl.invalidate();
   timeJumpControl.invalidate();
   bookmarks.setAvailable(false);
   pendingLinkStart = null;

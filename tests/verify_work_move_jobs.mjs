@@ -1331,9 +1331,21 @@ async function verifyActualAdminSqliteCommit() {
   assert.equal(path.resolve(db.prepare("SELECT local_path FROM local_works WHERE id = 1").get().local_path), path.resolve(fixture.source));
   assert.equal(path.resolve(db.prepare("SELECT local_path FROM local_works WHERE id = 3").get().local_path), path.resolve(fixture.source));
   assert.equal(path.resolve(db.prepare("SELECT file_path FROM local_files WHERE id = 1").get().file_path), path.resolve(infoPath));
+  const setOtherPath = db.prepare("UPDATE local_works SET local_path = ? WHERE id = 3");
+  for (const conflict of [fixture.target, path.join(fixture.target, "other"), path.dirname(fixture.source)]) {
+    setOtherPath.run(conflict);
+    assert.throws(() => admin.acquireWorkMoveReservation(plan, reservationContext), /其他数据库引用/);
+  }
   db.prepare("DELETE FROM local_works WHERE id = 3").run();
   db.prepare("DELETE FROM works WHERE id = 3").run();
+  db.prepare("INSERT INTO works VALUES (6, '[]', '')").run();
+  db.prepare("INSERT INTO local_works VALUES (6, 6, ?, '', '')").run(fixture.targetPerson);
+  db.prepare("INSERT INTO local_files VALUES (6, 6, ?, '', '')").run(path.join(fixture.target, "other.mp4"));
+  assert.throws(() => admin.acquireWorkMoveReservation(plan, reservationContext), /其他数据库引用/);
+  const looseFile = path.join(fixture.targetPerson, "loose.mp4");
+  db.prepare("UPDATE local_files SET file_path = ? WHERE id = 6").run(looseFile);
   admin.acquireWorkMoveReservation(plan, reservationContext);
+  assert.throws(() => db.prepare("DELETE FROM local_works WHERE id = 6").run(), /ancestor path reserved/);
   db.prepare("UPDATE work_move_path_reservations SET lease_until = '2000-01-01T00:00:00.000Z' WHERE job_id = ?").run(plan.jobId);
   db.prepare("UPDATE fanhao_images.work_move_path_reservations SET lease_until = '2000-01-01T00:00:00.000Z' WHERE job_id = ?").run(plan.jobId);
   reservationContext = {
@@ -1513,6 +1525,7 @@ async function verifyActualAdminSqliteCommit() {
   assert.equal(fs.existsSync(fixture.source), false, "cleanup may delete only after every late database writer was rejected");
   gateDb.close();
   admin.releaseWorkMoveReservation(plan.jobId, { ...reservationContext, terminalStatus: "completed" });
+  assert.equal(db.prepare("SELECT file_path FROM local_files WHERE id = 6").get().file_path, looseFile);
   const releasedMain = db.prepare("SELECT released_at, terminal_status FROM work_move_path_reservations WHERE job_id = ?").get(plan.jobId);
   const releasedImages = db.prepare("SELECT released_at, terminal_status FROM fanhao_images.work_move_path_reservations WHERE job_id = ?").get(plan.jobId);
   assert.ok(releasedMain.released_at && releasedImages.released_at, "both durable reservation mirrors must release after the terminal state");

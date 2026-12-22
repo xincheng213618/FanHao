@@ -17,6 +17,9 @@ export async function runWebPlayerFixture() {
   let browser;
   const adminHeaders = { "X-FanHao-Account-Owner": "account:fixture-admin", "X-FanHao-Library-Admin": "1" };
   const guestHeaders = { "X-FanHao-Account-Owner": "guest", "X-FanHao-Library-Admin": "0" };
+  const actor = { id: "829", name: "Fixture Actor", relativePath: "G:/Fixture Actor", sourcePaths: ["G:/Fixture Actor", "V:/Fixture Actor"] };
+  const moves = [];
+  let activeMove = null;
   const work = { id: "fixture-work", title: "Synthetic player", relativePath: "fixture", videos: ["A", "B", "C"].map((id, index) => ({ id, name: `Video ${id}`, ext: ".mp4", playable: true, progress: { videoId: id, position: 31 + 42 * index, duration: 600 } })) };
   const info = (id, extra = {}) => ({ mode: "direct", streamUrl: `/synthetic/${id}`, fallbackStreamUrl: `/synthetic/${id}-compat`, duration: 600, label: `Direct ${id}`, ...extra });
   const server = createServer(async (req, res) => {
@@ -28,7 +31,24 @@ export async function runWebPlayerFixture() {
     };
     try {
       if (url.pathname === "/api/works/fixture-work") { json({ work }); return; }
-      if (url.pathname === "/api/works/fixture-work/move-job") { json({ job: null }); return; }
+      if (url.pathname === "/api/works/fixture-work/move-job") { json({ job: activeMove }); return; }
+      if (url.pathname === "/api/library/roots") { json({ roots: ["G:/", "V:/"] }); return; }
+      if (url.pathname === "/api/library") { json({ people: [{ id: actor.id, name: actor.name }] }); return; }
+      if (url.pathname === "/api/people/829") { json({ person: actor }); return; }
+      if (url.pathname === "/api/work-move-jobs/old") {
+        json({ job: { id: "old", workId: work.id, personId: actor.id, status: "rolled_back" } });
+        return;
+      }
+      if (url.pathname === "/api/works/fixture-work/move-to-person" && req.method === "POST") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        moves.push(JSON.parse(body));
+        work.personId = actor.id;
+        work.personName = actor.name;
+        work.relativePath = moves.at(-1).targetDirectory + "/fixture";
+        json({ job: { id: "new", workId: work.id, personId: actor.id, status: "completed" } });
+        return;
+      }
       const play = /^\/api\/playinfo\/([ABC])$/.exec(url.pathname);
       if (play) { json(info(play[1], play[1] === "B" ? { mode: "remux" } : {})); return; }
       if (url.pathname.startsWith("/api/progress/")) { json({}); return; }
@@ -101,6 +121,59 @@ export async function runWebPlayerFixture() {
     await sourceIs(page, "C");
     await page.evaluate(() => __emitMedia("loadedmetadata"));
     assert.equal(await video.evaluate(node => node.currentTime), 115);
+    page.setDefaultTimeout(6000);
+    const primary = page.locator("#moveToPersonButton");
+    const recovery = page.locator("#recoverMoveButton");
+    await primary.waitFor();
+    assert.equal(await page.locator("#backButton,#copyTimeLinkButton,#playerTimeJumpButton,#playerBookmarksButton,#playerShortcutsButton").count(), 0);
+    assert.equal(await recovery.isVisible(), false);
+    for (const key of ["g", "b", "?"]) {
+      await page.keyboard.press(key);
+      await page.locator("dialog[open]").waitFor();
+      await page.keyboard.press("Escape");
+      await page.locator("dialog[open]").waitFor({ state: "hidden" });
+    }
+    const selectActor = async () => {
+      await primary.click();
+      const dialog = page.getByRole("dialog", { name: "订正作品演员" });
+      await dialog.locator("input[role=combobox]").fill(actor.name);
+      const directory = dialog.locator("select:visible");
+      await directory.waitFor();
+      assert.equal(await directory.inputValue(), actor.relativePath);
+      return { directory, submit: dialog.getByRole("button", { name: "迁移", exact: true }) };
+    };
+    await page.evaluate(() => localStorage.setItem("fanhao.work-move-request.fixture-work", "uncertain"));
+    await page.reload();
+    await sourceIs(page, "A");
+    await recovery.waitFor();
+    assert.match(await primary.textContent(), /订正作品演员/);
+    const first = await selectActor();
+    activeMove = { id: "other", workId: work.id, status: "running" };
+    await first.submit.click();
+    await page.getByText("恢复迁移", { exact: true }).waitFor();
+    assert.equal(await primary.isDisabled(), true);
+    assert.equal(moves.length, 0);
+    activeMove = null;
+    await page.evaluate(() => {
+      localStorage.removeItem("fanhao.work-move-request.fixture-work");
+      localStorage.setItem("fanhao.work-move.fixture-work", "old");
+    });
+    await page.reload();
+    await sourceIs(page, "A");
+    await page.getByText("重试上次迁移", { exact: true }).waitFor();
+    const second = await selectActor();
+    await second.directory.selectOption(actor.sourcePaths[1]);
+    let confirmation;
+    page.once("dialog", prompt => { confirmation = prompt.message(); return prompt.accept(); });
+    await second.submit.click();
+    await page.waitForFunction(() => !localStorage.getItem("fanhao.work-move.fixture-work") && !document.querySelector("#moveToPersonButton").disabled);
+    assert.match(confirmation, /V:\/Fixture Actor/);
+    assert.equal(moves.length, 1);
+    assert.equal(moves[0].personId, actor.id);
+    assert.equal(moves[0].targetDirectory, actor.sourcePaths[1]);
+    assert.ok(moves[0].idempotencyKey);
+    assert.equal(await recovery.isVisible(), false);
+    console.log("PASS player action panel, keyboard controls, move recovery and explicit actor directory");
     assert.deepEqual(faults, []);
     console.log("PASS bundled Plyr resumes direct playback and saves progress on pause in compatibility mode");
   } finally {
