@@ -114,7 +114,7 @@ let batchRun = null;
 const state = {
   items: [], localItems: [], results: [], actors: [], actorItemCount: 0, avatars: {}, actorPersonIds: new Map(),
   query: "", actor: "", status: "all", sort: defaultSort, direction: -1, shown: 0,
-  libraryChecked: false, downloadsChecked: false, fetchedAt: "", snapshotVersion: undefined,
+  libraryChecked: false, downloadsChecked: false, localPending: false, fetchedAt: "", snapshotVersion: undefined,
   fullSyncBaseVersion: undefined, latestAddedAt: 0
 };
 let localCatalogRequest;
@@ -122,6 +122,8 @@ let localCatalogError = "";
 let localCatalogRevision = 0;
 const removedLocalIndexCodes = new Map();
 let catalogLoad;
+let detailsController;
+let detailsError = "";
 let catalogSyncStorage = true;
 let catalogSyncState = clmSource ? null : readCatalogSyncState();
 let localRevisionForCatalogCopies = null;
@@ -236,7 +238,7 @@ const is4kCopy = (copy) => hasDimensions(copy)
   && (Math.max(copy.width, copy.height) >= 3840 || Math.min(copy.width, copy.height) >= 2160);
 const usesIndexedMedia = (item) => item.libraryOnly || item.indexedLocalMedia;
 const isPending = (item) => !item.libraryOnly && Boolean(item.pending || item.waiting || item.missing || !item.links.length);
-const hasMediaUrl = (url) => typeof url === "string" && /^\/media\/(?:remote-image\?|image\/[^/?#]+$|core-image\/\d+\?)/.test(url);
+const hasMediaUrl = (url) => typeof url === "string" && /^\/media\/(?:remote-image\?|image\/[^/?#]+$|core-image\/\d+\?|work\/\d+\/cover$)/.test(url);
 const coverSources = (item) => [item.coverUrl, ...(item.coverFallbacks || [])].filter(hasMediaUrl);
 const seriesCards = installSeriesCards({ getItems: () => state.items, getCover: (item) => coverSources(item)[0] });
 
@@ -623,7 +625,7 @@ function appendImage(parent, urls, alt, cover = false) {
   const image = element("img", "", "", cover ? "card" : "avatar");
   image.alt = alt;
   image.decoding = "async";
-  if (cover) image.classList.add("in");
+  if (cover) image.addEventListener("load", () => image.classList.add("in"), { once: true });
   parent.append(image);
   (cover ? coverImages : avatarImages).observe(image, sources);
 }
@@ -645,7 +647,8 @@ function localStateView(item) {
   const row = element("div", "fanhao-local-state");
   const { library, downloads, marked, ltxLocal = 0, folderMarked } = item.local;
   if (!hasLocal(item)) {
-    row.append(element("span", "", state.libraryChecked && state.downloadsChecked ? "本地未发现" : "本地状态不完整"));
+    row.append(element("span", "", state.localPending ? "本地待核对"
+      : state.libraryChecked && state.downloadsChecked ? "本地未发现" : "本地状态不完整"));
     return row;
   }
   if (library) row.append(element("span", "fanhao-present", `馆藏 ${library}`));
@@ -669,7 +672,7 @@ function localStateView(item) {
 function renderLocalMedia(row, copies, pending = false) {
   row.replaceChildren(...copies.map(({ source, size, marked, ltxLocal, width, height, probeBusy, hasSidecar, hasChineseSidecar, jasna }) => {
     const location = source === "library" ? "馆藏" : "下载盘";
-    const resolution = width && height ? `${width}×${height}` : pending ? "读取分辨率…"
+    const resolution = width && height ? `${width}×${height}` : state.localPending ? "分辨率待核对" : pending ? "读取分辨率…"
       : probeBusy ? "分辨率检测繁忙" : "分辨率暂不可读";
     const copy = element("div", "", `${location} · ${resolution} · ${formatSize(size)}`);
     if (ltxLocal || marked) copy.append(" ", element("span", "fanhao-local-marker", ltxLocal ? "LTX 本地" : "LTX"));
@@ -786,7 +789,9 @@ function readItemMedia(item, { cache, active, controller }) {
 }
 
 function loadVisibleMedia() {
-  if (recentPreview?.visible) return;
+  // A per-card probe would otherwise start a second catalog scan before the
+  // background verification has populated the server's media cache.
+  if (recentPreview?.visible || state.localPending) return;
   for (const [row, code] of visibleMedia) {
     const item = row.isConnected ? state.results.find((item) => item.code === code) : undefined;
     const reads = item && mediaReadsFor(item);
@@ -985,9 +990,17 @@ function focusResourceLinksButton(code) {
   (launcher || $("search")).focus({ preventScroll: true });
 }
 
-function closeDetachedResourceLinks() {
+function closeDetachedResourceLinks(keepOpen = false) {
   const dialog = $("resourceLinksDialog");
   if (!dialog.open || !resourceLinksButton || resourceLinksButton.isConnected) return;
+  if (keepOpen) {
+    const index = state.results.findIndex((item) => item.code === dialog.dataset.code);
+    const launcher = $("grid").children[index]?.querySelector(".fanhao-link-count");
+    if (launcher) {
+      resourceLinksButton = launcher;
+      return;
+    }
+  }
   dialog.close();
   focusResourceLinksButton(dialog.dataset.code);
 }
@@ -1279,7 +1292,7 @@ function replaceResultCards(count) {
   appendResults(count);
 }
 
-function reconcileResultCards(previousResults, count) {
+function reconcileResultCards(previousResults, count, applyingDetails) {
   const previous = previousResults.slice(0, state.shown);
   if (previous.every((item, index) => item === state.results[index])) {
     appendResults(count - state.shown);
@@ -1289,11 +1302,15 @@ function reconcileResultCards(previousResults, count) {
   const grid = $("grid");
   const next = state.results.slice(0, count);
   const retained = new Set(next);
+  const loadedCovers = new Map();
   const cards = new Map(previous.map((item, index) => [item, grid.children[index]]));
   for (const [item, card] of cards) {
     if (retained.has(item)) continue;
     const image = card.querySelector(".cover img");
-    if (image) coverImages.unobserve(image);
+    if (image) {
+      coverImages.unobserve(image);
+      if (applyingDetails && image.complete && image.naturalWidth) loadedCovers.set(item.code, image);
+    }
     const media = card.querySelector(".fanhao-local-media");
     if (media) {
       visibleMedia.delete(media);
@@ -1305,7 +1322,17 @@ function reconcileResultCards(previousResults, count) {
   for (const item of next) {
     const card = cards.get(item);
     if (card === cursor && card) cursor = card.nextElementSibling;
-    else grid.insertBefore(card ?? cardView(item), cursor);
+    else {
+      const node = card ?? cardView(item);
+      const loaded = loadedCovers.get(item.code);
+      const image = loaded && node.querySelector(".cover img");
+      if (image && (loaded.getAttribute("src") === item.coverUrl ||
+        (loaded.getAttribute("src")?.startsWith("/media/work/") && item.coverUrl?.startsWith("/media/core-image/")))) {
+        coverImages.unobserve(image);
+        image.replaceWith(loaded);
+      }
+      grid.insertBefore(node, cursor);
+    }
   }
   state.shown = next.length;
   updateResultPagination();
@@ -1409,7 +1436,7 @@ function renderJasnaChips() {
   }, "chip", "main")));
 }
 
-function renderResults(resetScroll = false, reuseCards = false, { prioritizeProbes = resetScroll } = {}) {
+function renderResults(resetScroll = false, reuseCards = false, { prioritizeProbes = resetScroll, applyingDetails = false } = {}) {
   cancelRestoreAfterScroll();
   updateCatalogControls();
   if (clmSource && !catalogReady) return;
@@ -1538,8 +1565,10 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
   const count = Math.max(BATCH_SIZE, reuseCards ? state.shown : 0, position?.shown ?? 0,
     anchorIndex < 0 ? 0 : anchorIndex + BATCH_SIZE);
   const notes = [];
+  if (detailsError) notes.push(detailsError);
+  else if (state.localPending) notes.push("正在核对视频和字幕…");
   if (readingLocalCatalog) notes.push("正在读取本机馆藏…");
-  if (pendingResultProbes) notes.push(`正在读取 ${pendingResultProbes} 部的分辨率…`);
+  if (pendingResultProbes && !state.localPending) notes.push(`正在读取 ${pendingResultProbes} 部的分辨率…`);
   if (failedResultProbes) notes.push(`${failedResultProbes} 部分辨率读取失败，可重读本地状态`);
   if (localError) notes.push(localError);
   if (jasnaFilters.length) notes.push("仅筛选已读取参数的本地文件");
@@ -1549,13 +1578,13 @@ function renderResults(resetScroll = false, reuseCards = false, { prioritizeProb
   $("results").textContent = awaitingFullCatalog ? "" : notes.join(" · ");
   $("batchLinks").disabled = partialCatalog || !results.some(({ links }) => links.length);
   $("batchCount").textContent = resultsPending ? "—" : String(results.length);
-  $("empty").hidden = results.length !== 0 || partialCatalog || waitingForFilterData || Boolean(localError || failedResultProbes);
+  $("empty").hidden = results.length !== 0 || partialCatalog || waitingForFilterData || state.localPending || Boolean(localError || failedResultProbes);
   if (reuseCards) {
-    reconcileResultCards(previousResults, count);
+    reconcileResultCards(previousResults, count, applyingDetails);
   } else {
     replaceResultCards(count);
   }
-  closeDetachedResourceLinks();
+  closeDetachedResourceLinks(applyingDetails);
   loadVisibleMedia();
   if ($("batchDialog").open && batchReady) renderBatch();
   if (position) {
@@ -1578,6 +1607,9 @@ function toggleActors(open) {
 }
 
 function applyCatalogMetadata(payload) {
+  detailsController?.abort();
+  detailsError = "";
+  state.localPending = payload.localPending === true;
   state.libraryChecked = payload.libraryChecked;
   state.downloadsChecked = payload.downloadsChecked;
   state.snapshotVersion = isCatalogSnapshotVersion(payload.snapshotVersion) ? payload.snapshotVersion : undefined;
@@ -1623,7 +1655,7 @@ function renderRecentPreview() {
   state.results = [...recentPreview.items.values()];
   renderStatus(total, pending);
   renderActors();
-  $("results").textContent = `${total} 部 · 本地 ${local} · LTX ${marked}`;
+  $("results").textContent = `${total} 部 · 本地 ${local} · LTX ${marked}${state.localPending ? " · 本地待核对" : ""}`;
   $("batchCount").textContent = String(total);
   $("batchLinks").disabled = true;
   $("localVolume").hidden = true;
@@ -1634,6 +1666,51 @@ function renderRecentPreview() {
 async function readCatalogResponse(url) {
   const response = await fetch(url);
   return { ok: response.ok, payload: await response.json() };
+}
+
+async function completeCatalog(items) {
+  const controller = new AbortController();
+  detailsController = controller;
+  const { signal } = controller;
+  let payload, updated;
+  try {
+    const response = await fetch(`${catalogEndpoint}?view=details`, { signal });
+    if (!response.ok) throw new Error();
+    payload = await response.json();
+    if (signal.aborted || items !== state.items) return;
+    if (!state.snapshotVersion || payload.snapshotVersion !== state.snapshotVersion || !Array.isArray(payload.details)
+      || typeof payload.libraryChecked !== "boolean" || typeof payload.downloadsChecked !== "boolean") throw new Error();
+    const byCode = new Map(payload.details.map((detail) => [detail.code, detail]));
+    updated = items.map((item) => {
+      const detail = byCode.get(item.code);
+      if (!detail || (detail.coverFallbacks != null && !Array.isArray(detail.coverFallbacks)) ||
+        (detail.local !== null && (!Array.isArray(detail.local?.copies) || !detail.local.copies.every(isCatalogRecord)
+          || ![detail.local.library, detail.local.downloads, detail.local.marked].every(isCatalogCount)))) throw new Error();
+      const local = detail.local ?? { library: 0, downloads: 0, marked: 0, ltxLocal: 0, markedA: 0, folderMarked: 0, copies: [] };
+      const sizes = new Set(local.copies.map(({ size }) => size));
+      return { ...item, local, coverUrl: detail.coverUrl, coverFallbacks: detail.coverFallbacks,
+        links: item.links.map((link) => ({ ...link, sizeMatch: sizes.has(link.size) })) };
+    });
+  } catch {
+    if (signal.aborted || items !== state.items) return;
+    detailsError = "本地核对未完成，当前显示索引记录，请重读本地状态。";
+    renderResults(false, true);
+    return;
+  } finally {
+    if (detailsController === controller) detailsController = null;
+  }
+  state.items = updated;
+  state.libraryChecked = payload.libraryChecked;
+  state.downloadsChecked = payload.downloadsChecked;
+  state.localPending = false;
+  if (!state.libraryChecked || !state.downloadsChecked) detailsError = "部分本地目录或索引暂不可读，结果可能不完整。";
+  growthCatalog = { items: updated, fetchedAt: state.fetchedAt };
+  seriesCards.update();
+  if (clmSource) {
+    catalogMediaReads = resetMediaReads(catalogMediaReads);
+    seedCatalogMediaReads(updated);
+  }
+  renderResults(false, true, { applyingDetails: true });
 }
 
 const isCatalogRecord = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -1929,9 +2006,9 @@ async function readAndApplyCatalog({ refresh = false, catalogJson, recentBase, b
     const url = refresh ? `${catalogEndpoint}?refresh=1` : initialUrl;
     let { ok, payload } = await readCatalogResponse(url);
     if (showNewerCatalogSyncHint(receiptId)) return false;
-    if (url === "/api/fanhao/ltx?preview=recent" && ok && payload?.preview === "recent") {
+    if (!clmSource && ok && payload?.preview === "recent" && new URL(url, location.href).searchParams.get("preview") === "recent") {
       if (canShowRecentPreview() && hasRecentPreview(payload)) showRecentPreview(payload);
-      ({ ok, payload } = await readCatalogResponse("/api/fanhao/ltx"));
+      ({ ok, payload } = await readCatalogResponse(payload.localPending ? "/api/fanhao/ltx?view=index" : "/api/fanhao/ltx"));
       if (showNewerCatalogSyncHint(receiptId)) return false;
     }
     if (!ok) {
@@ -1975,7 +2052,8 @@ async function readAndApplyCatalog({ refresh = false, catalogJson, recentBase, b
     catalogReadFailed = false;
     catalogReady = true;
     renderResults(false, reuseCards && !refresh && !sync);
-    const note = [!state.libraryChecked || !state.downloadsChecked ? "部分本地目录或索引暂不可读，结果可能不完整。" : "",
+    if (state.localPending) void completeCatalog(items);
+    const note = [!state.localPending && (!state.libraryChecked || !state.downloadsChecked) ? "部分本地目录或索引暂不可读，结果可能不完整。" : "",
       ...(clmSource && Array.isArray(payload.clm?.warnings) ? payload.clm.warnings.filter((warning) => typeof warning === "string") : [])].filter(Boolean).join(" ");
     const snapshotChanged = recovery?.baseVersion ? Boolean(state.snapshotVersion && state.snapshotVersion !== recovery.baseVersion)
       : Boolean(state.fetchedAt && state.fetchedAt !== recovery?.base);
@@ -2035,6 +2113,7 @@ async function readAndApplyCatalog({ refresh = false, catalogJson, recentBase, b
       if (localFilter) restoreCurrentPositionOnRender();
       if (hadPreview) {
         state.items = [...recentPreview.items.values()];
+        if (state.localPending) void completeCatalog(state.items);
         seriesCards.update();
         const { total } = recentPreview.counts;
         partialCatalogTotal = total > state.items.length ? total : null;

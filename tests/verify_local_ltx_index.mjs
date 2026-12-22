@@ -600,6 +600,41 @@ async function verifyLibraryAvailability() {
       incomingRoots: [inbox], libraryRoots: [library, nested, path.join(root, "unused-offline-root")], coverUrl: () => "" });
     const summary = ({ items, libraryChecked, downloadsChecked }) => ({ libraryChecked, downloadsChecked,
       copies: items.map(({ local, links }) => [local.library, local.downloads, links[0].sizeMatch]) });
+    const deferred = createLtxCatalogService({ snapshotPath: snapshot, getDb: () => fixtureDb, getLibraryStamp: () => 0,
+      incomingRoots: [inbox], libraryRoots: [library, nested], coverUrl: () => "",
+      resolveCovers(ids) { return new Map(ids.map((id) => [String(id), [`/media/core-image/${id}?v=fixture`]])); } });
+    const sidecar = path.join(nested, "AB-123.zh.srt");
+    fixtureDb.prepare("INSERT INTO local_files VALUES (?, 'sub', 10, NULL, 1, 1, 'info', '.srt')").run(sidecar);
+    const originalIo = { stat: fsp.stat, lstat: fsp.lstat, readdir: fsp.readdir };
+    const reads = [];
+    let preview;
+    try {
+      for (const [name, read] of Object.entries(originalIo)) {
+        fsp[name] = (target, ...args) => {
+          if (target !== snapshot) reads.push(name);
+          return read(target, ...args);
+        };
+      }
+      preview = await deferred.read({ view: "index" });
+      assert.equal(await deferred.read({ view: "index" }), preview);
+    } finally {
+      Object.assign(fsp, originalIo);
+    }
+    assert.deepEqual(reads, [], "the index reads neither media nor download directories");
+    assert.equal(preview.localPending, true);
+    assert.deepEqual(summary(preview), { libraryChecked: false, downloadsChecked: false,
+      copies: [[1, 0, true], [1, 0, true], [0, 0, false]] });
+    assert.equal(preview.items[0].coverUrl, "/media/work/1/cover");
+    assert.equal(preview.items[0].local.copies[0].hasChineseSidecar, true);
+    const verified = await deferred.read({ view: "details" });
+    assert.equal(verified.snapshotVersion, preview.snapshotVersion);
+    assert.ok(verified.libraryChecked && verified.downloadsChecked);
+    assert.equal(verified.details[0].coverUrl, "/media/core-image/1?v=fixture");
+    assert.equal(verified.details[0].local.copies[0].hasChineseSidecar, false);
+    assert.equal(verified.details[2].local.downloads, 1);
+    assert.equal(preview.items[0].local.copies[0].hasChineseSidecar, true, "the published preview stays immutable");
+    assert.equal((await deferred.read({ view: "index" })).localPending, undefined, "a verified LTX projection is reusable");
+    fixtureDb.exec("DELETE FROM local_files WHERE file_id='sub'");
     const online = await service.read();
     assert.deepEqual(summary(online), { libraryChecked: true, downloadsChecked: true,
       copies: [[1, 0, true], [1, 0, true], [0, 1, true]] });

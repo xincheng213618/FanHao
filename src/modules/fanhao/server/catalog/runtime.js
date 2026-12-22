@@ -14,7 +14,7 @@ function recentFirst(left, right) {
   return right.addedAt - left.addedAt || ltxCollator.compare(left.code, right.code);
 }
 
-function createLtxRecentPreview({ fetchedAt, snapshotVersion, libraryChecked, downloadsChecked, items, avatars }) {
+function createLtxRecentPreview({ fetchedAt, snapshotVersion, libraryChecked, downloadsChecked, localPending, items, avatars }) {
   const counts = { total: items.length, local: 0, marked: 0, pending: 0 };
   const actorCounts = new Map();
   for (const { local, pending, waiting, missing, links, libraryOnly, actors } of items) {
@@ -24,7 +24,7 @@ function createLtxRecentPreview({ fetchedAt, snapshotVersion, libraryChecked, do
     for (const actor of new Set(actors)) actorCounts.set(actor, (actorCounts.get(actor) || 0) + 1);
   }
   return {
-    preview: "recent", fetchedAt, snapshotVersion, libraryChecked, downloadsChecked, counts, avatars,
+    preview: "recent", fetchedAt, snapshotVersion, libraryChecked, downloadsChecked, localPending, counts, avatars,
     items: items.toSorted(recentFirst).slice(0, LTX_PREVIEW_SIZE),
     actors: [...actorCounts].sort(([left, leftCount], [right, rightCount]) =>
       rightCount - leftCount || ltxCollator.compare(left, right))
@@ -127,8 +127,10 @@ export function createCatalogRuntime(deps) {
       if (!deps.ltx.requireLocalAdmin(req, res)) return true;
       try {
         const { searchParams } = url;
-        const payload = await ltxService.read({ refresh: searchParams.get("refresh") === "1" });
-        if (searchParams.get("preview") === "recent" && !searchParams.has("refresh")) {
+        const refresh = searchParams.get("refresh") === "1";
+        const view = refresh ? null : searchParams.get("view");
+        const payload = await ltxService.read({ refresh, view });
+        if (view !== "details" && searchParams.get("preview") === "recent" && !searchParams.has("refresh")) {
           let preview = ltxPreviews.get(payload);
           if (!preview) {
             preview = createLtxRecentPreview(payload);

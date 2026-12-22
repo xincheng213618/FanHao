@@ -148,8 +148,14 @@ try {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const fanhaoHome = await fetch(`${origin}/fanhao`);
   assert.equal(fanhaoHome.status, 200);
-  assert.match(await fanhaoHome.text(), /href="\/fanhao\/ltx\?source=clm"/,
-    "the FanHao sidebar must link to the in-app CLM source");
+  const homeSource = await fanhaoHome.text();
+  const seedLink = /href="\/fanhao\/ltx\?source=clm"/;
+  if (!seedLink.test(homeSource)) {
+    assert.match(homeSource, /\/fanhao-app\.js\b/);
+    const sidebar = await fetch(`${origin}/fanhao-app.js`);
+    assert.equal(sidebar.status, 200);
+    assert.match(await sidebar.text(), seedLink, "the FanHao sidebar must link to the in-app CLM source");
+  }
   await context.route("**/*", (route) => route.request().url().startsWith(`${origin}/`) ? route.continue() : route.abort());
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
@@ -460,6 +466,73 @@ try {
   assert.equal(await localVideo.getAttribute("data-mode"), "neutral");
 
   assert.equal(captures.length, 1, "local filtering must not capture");
+  for (const endpoint of [ltx, clm]) {
+    const staged = await browser.newPage();
+    staged.setDefaultTimeout(8000);
+    staged.on("pageerror", (error) => errors.push(error.message));
+    const gate = Promise.withResolvers();
+    const version = "b".repeat(64);
+    const indexed = { ...clmItem, coverUrl: "/media/work/1/cover" };
+    const stale = { ...storedResolutionItem, coverUrl: "" };
+    const calls = [];
+    let rejectDetails = false;
+    await staged.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === indexed.coverUrl) return route.fulfill({ contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"/>' });
+      if (url.pathname === endpoint + "/local-media") calls.push("probe");
+      if (url.pathname !== endpoint) return route.continue();
+      const view = url.searchParams.get("view");
+      calls.push(view);
+      if (view === "index") return route.fulfill({ json: {
+        items: [indexed, stale], snapshotVersion: version, localPending: true, libraryChecked: false, downloadsChecked: false
+      } });
+      if (view === "details") {
+        await gate.promise;
+        if (rejectDetails && endpoint === clm) return route.fulfill({ status: 503 });
+        return route.fulfill({ json: { snapshotVersion: rejectDetails ? "c".repeat(64) : version, libraryChecked: true, downloadsChecked: true, details: [
+          { code: indexed.code, local: indexed.local, coverUrl: fixtureCover },
+          { code: stale.code, local: null, coverUrl: "" }
+        ] } });
+      }
+      if (url.searchParams.get("refresh") === "1") return route.fulfill({ json: {
+        items: [indexed], snapshotVersion: version, libraryChecked: true, downloadsChecked: true
+      } });
+      return route.fulfill({ status: 500 });
+    });
+    try {
+      await staged.goto(`${origin}${entry}${endpoint === clm ? "?source=clm" : "?local=present"}`);
+      await staged.waitForFunction(() => document.querySelectorAll("#grid .card").length === 2
+        && document.querySelector("#results").textContent.includes("正在核对")
+        && document.querySelector("#grid .cover img")?.naturalWidth > 0);
+      assert.deepEqual(calls, ["index", "details"], "no probes can race the deferred file checks");
+      await staged.locator("#search").fill("FIX");
+      await staged.locator("#grid .fanhao-link-count").click();
+      const dialog = staged.locator("#resourceLinksDialog");
+      await dialog.waitFor();
+      if (endpoint === clm) await dialog.locator("input[type=checkbox]").first().check();
+      gate.resolve();
+      await staged.waitForFunction(() => !document.querySelector("#results").textContent.includes("正在核对")
+        && document.querySelector("#grid .cover img")?.getAttribute("src") === "/media/image/fixture-poster");
+      assert.equal(await staged.locator("#search").inputValue(), "FIX");
+      assert.ok(await dialog.isVisible(), "background updates must not close resource selection");
+      if (endpoint === clm) assert.equal(await dialog.locator("input:checked").count(), 1);
+      await staged.keyboard.press("Escape");
+      await staged.locator("#search").fill("");
+      assert.equal(await staged.locator("#grid .card").count(), 1, "a missing copy leaves the local-only view");
+      rejectDetails = true;
+      await staged.reload();
+      await staged.waitForFunction(() => document.querySelector("#results").textContent.includes("本地核对未完成"));
+      assert.equal(await staged.locator("#grid .card").count(), 2, "a failed or mismatched response must preserve the index");
+      await staged.locator("#reload").click();
+      await staged.waitForFunction(() => document.querySelectorAll("#grid .card").length === 1
+        && !document.querySelector("#results").textContent.includes("核对未完成"));
+    } finally {
+      gate.resolve();
+      await staged.close();
+    }
+  }
   assert.deepEqual(errors, []);
   console.log("FanHao LTX and CLM popularity, library links, JavDB card fallback, CLM capture history, resolution reload, score sorting, and magnet link names passed");
 } finally {

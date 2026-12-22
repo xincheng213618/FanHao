@@ -148,8 +148,11 @@ export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActo
       return true;
     }
     try {
-      // Revalidate local copies when opening the seed library. Per-work media requests reuse this scan.
-      if (read) sendJson(res, 200, await catalog.read({ refresh: true }));
+      // Keep the per-visit recheck, but allow the page to render the index first.
+      if (read) {
+        const view = url.searchParams.get("refresh") === "1" ? null : url.searchParams.get("view");
+        sendJson(res, 200, await catalog.read({ refresh: true, view }));
+      }
       else sendJson(res, 200, await catalog.readLocalMedia(url.searchParams.get("code"), { allowPartial: url.searchParams.get("partial") === "1" }));
     } catch (error) {
       if (error.cause?.code === "ENOENT") {

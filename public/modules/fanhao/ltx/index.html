@@ -17,7 +17,7 @@
       catalog.rel = "preload";
       catalog.as = "fetch";
       catalog.crossOrigin = "";
-      catalog.href = clm ? "/api/fanhao/clm" : recent ? "/api/fanhao/ltx?preview=recent" : "/api/fanhao/ltx";
+      catalog.href = clm ? "/api/fanhao/clm?view=index" : recent ? "/api/fanhao/ltx?preview=recent&view=index" : "/api/fanhao/ltx?view=index";
       document.head.append(catalog);
     }
   </script>
@@ -26,7 +26,7 @@
   <link rel="stylesheet" href="/modules/fanhao/ltx/styles.css?v=20261218-jasna">
   <link rel="stylesheet" href="/modules/fanhao/ltx/growth-chart.css?v=20261127-ltx-growth-time">
   <link rel="modulepreload" href="/modules/fanhao/ltx/filter-views.js?v=20261218-jasna">
-  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261220-jasna"></script>
+  <script type="module" src="/modules/fanhao/ltx/page.js?v=20261223-index"></script>
 </head>
 <body>
   <div id="app" class="ready">

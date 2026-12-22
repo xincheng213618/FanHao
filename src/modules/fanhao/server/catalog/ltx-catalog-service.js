@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setImmediate as yieldToServer } from "node:timers/promises";
 import { matchesIndexedVideo } from "../../../../platform/server/video-probe-service.js";
 import { workCodeKey } from "../../../../../lib/code-parser.js";
 import { hasLocalWorkMarkerPrefix } from "../../../../../lib/local-work-marker.js";
@@ -140,7 +141,7 @@ function catalogActors(db, keys) {
   return actors;
 }
 
-function catalogCovers(db, keys, resolveCovers) {
+async function catalogCovers(db, keys, resolveCovers, indexOnly) {
   if (!db || !resolveCovers || !keys.size) return new Map();
   const rows = db.prepare(`
     SELECT wanted.value AS key, w.id
@@ -148,11 +149,27 @@ function catalogCovers(db, keys, resolveCovers) {
     CROSS JOIN works w ON w.code_search = wanted.value
     ORDER BY w.id
   `).all(JSON.stringify([...keys]));
-  const covers = resolveCovers(rows.map(({ id }) => id));
   const byCode = new Map();
-  for (const { key, id } of rows) {
-    if (!byCode.has(key)) byCode.set(key, []);
-    byCode.get(key).push(...(covers.get(String(id)) || []));
+  if (indexOnly) {
+    // The image worker can look up one visible work on demand. No image-store
+    // query is needed here, and no off-screen images are requested by the grid.
+    for (const { key, id } of rows) {
+      if (!byCode.has(key)) byCode.set(key, []);
+      byCode.get(key).push(`/media/work/${id}/cover`);
+    }
+    return byCode;
+  }
+  // Cover metadata lives in a separate, large SQLite store. Leave room for
+  // other requests and the asynchronous file checks between synchronous reads.
+  const batchSize = 100;
+  for (let offset = 0; offset < rows.length; offset += batchSize) {
+    if (offset) await yieldToServer();
+    const batch = rows.slice(offset, offset + batchSize);
+    const covers = resolveCovers(batch.map(({ id }) => id));
+    for (const { key, id } of batch) {
+      if (!byCode.has(key)) byCode.set(key, []);
+      byCode.get(key).push(...(covers.get(String(id)) || []));
+    }
   }
   return byCode;
 }
@@ -238,8 +255,8 @@ function sameLibraryRootAvailability(before, after) {
   return [...before].every(([root, available]) => after.get(root) === available);
 }
 
-async function collectLibrary(files, keys, db, libraryRoots, getLibraryWork) {
-  if (!db) return { complete: false, rootAvailability: new Map() };
+function readLibraryIndex(keys, db, libraryRoots) {
+  if (!db) return null;
   const rows = db.prepare(`
     SELECT wanted.value AS key, f.file_path AS file, f.file_id AS id, f.size, f.modified_at AS modifiedAt,
       f.work_id AS workId, f.local_work_id AS localWorkId, f.file_type AS fileType, lw.local_path AS workPath
@@ -268,6 +285,33 @@ async function collectLibrary(files, keys, db, libraryRoots, getLibraryWork) {
       sidecars.get(stem).push({ file: row.file, chinese: /^zh(?:-|$)/i.test(suffix[1] || "") });
     }
   }
+  for (const row of videos) {
+    if (videoStems.get(row.stem) === 1) row.indexedSidecars = sidecars.get(row.stem);
+  }
+  return { videos, indexedRoots };
+}
+
+function addLibraryVideo(files, row, stat, getLibraryWork, subtitleFlags) {
+  const video = getLibraryWork?.(row.workId)?.videos?.find((file) => file.path === row.file && matchesIndexedVideo(file, stat));
+  addLocal(files, {
+    ...row, stat, source: "library", subtitleFlags,
+    indexedFile: video ?? { id: row.id, path: row.file, size: row.size, modifiedAt: row.modifiedAt }
+  });
+}
+
+async function collectLibrary(files, index, getLibraryWork, indexOnly) {
+  if (!index) return { complete: false, rootAvailability: new Map() };
+  const { videos, indexedRoots } = index;
+  if (indexOnly) {
+    for (const row of videos) {
+      if (!(row.size > 0)) continue;
+      const { indexedSidecars = [] } = row;
+      addLibraryVideo(files, row, { size: row.size, mtimeMs: Date.parse(row.modifiedAt) }, getLibraryWork, {
+        hasSidecar: indexedSidecars.length > 0, hasChineseSidecar: indexedSidecars.some(({ chinese }) => chinese)
+      });
+    }
+    return { complete: false, rootAvailability: null };
+  }
   const before = await readLibraryRootAvailability(indexedRoots);
   let complete = true;
   for (let offset = 0; offset < videos.length; offset += LOCAL_STAT_BATCH_SIZE) {
@@ -275,13 +319,7 @@ async function collectLibrary(files, keys, db, libraryRoots, getLibraryWork) {
       try {
         const stat = await getLocalFile(row.file);
         if (!stat) return;
-        const indexedSidecars = videoStems.get(row.stem) === 1 ? sidecars.get(row.stem) : undefined;
-        const video = getLibraryWork?.(row.workId)?.videos?.find((file) => file.path === row.file && matchesIndexedVideo(file, stat));
-        addLocal(files, {
-          ...row, stat, source: "library",
-          indexedSidecars, subtitleFlags: await availableSidecars(indexedSidecars),
-          indexedFile: video ?? { id: row.id, path: row.file, size: row.size, modifiedAt: row.modifiedAt }
-        });
+        addLibraryVideo(files, row, stat, getLibraryWork, await availableSidecars(row.indexedSidecars));
       } catch { complete = false; }
     }));
   }
@@ -370,6 +408,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
   const libraryRootsBySpecificity = libraryRoots.map((root) => path.resolve(root)).sort((a, b) => b.length - a.length);
   let cached;
   let loading;
+  let staged;
   let syncing;
   let intakeSnapshotIndex;
   let syncReceiptCache;
@@ -406,6 +445,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     // An earlier read may still be scanning local files against the old snapshot.
     cached = null;
     loading = null;
+    staged = null;
     intakeSnapshotIndex = null;
     return recent ? { ok: true, added } : { ok: true };
   }
@@ -522,7 +562,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0 || version == null) version = await currentSnapshotVersion();
         const snapshot = await loadSnapshotVersion(version);
-        if (snapshot) return await projectSnapshotCatalog(snapshot, version);
+        if (snapshot) return await prepareSnapshotCatalog(snapshot, version);
       }
       throw snapshotReadError();
     } catch (error) {
@@ -531,7 +571,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     }
   }
 
-  async function projectSnapshotCatalog(snapshot, version) {
+  async function prepareSnapshotCatalog(snapshot, version) {
     const snapshotTime = typeof snapshot.fetched_at === "string" ? Date.parse(snapshot.fetched_at) : NaN;
     const now = Date.now();
     const latestAddedAt = snapshotTime >= MIN_LTX_ADDED_AT ? Math.min(snapshotTime, now) : now;
@@ -559,15 +599,26 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       const url = typeof value === "string" ? coverUrl(value) : "";
       return url ? [[actor, url]] : [];
     }));
-    const files = new Map();
     const details = catalogDetails(db, keys);
-    const covers = catalogCovers(db, keys, resolveCovers);
-    const { complete: libraryChecked, rootAvailability } = await collectLibrary(files, keys, db, libraryRootsBySpecificity, getLibraryWork);
-    const downloadsChecked = await collectDownloads(files, keys, incomingRoots, libraryRoots);
+    const index = readLibraryIndex(keys, db, libraryRootsBySpecificity);
+    return { keys, index, items, workMetadata, prior, remote, libraryWorkIds, avatars, actorPersonIds, details,
+      fetchedAt: snapshot.fetched_at, clm: snapshot.clm, snapshotVersion: snapshotToken(version) };
+  }
+
+  async function projectCatalog(prepared, indexOnly) {
+    const { keys, index, items, workMetadata, prior, remote, libraryWorkIds, avatars, actorPersonIds, details,
+      fetchedAt, clm, snapshotVersion } = prepared;
+    const files = new Map();
+    const [covers, { complete: libraryChecked, rootAvailability }] = await Promise.all([
+      catalogCovers(getDb(), keys, resolveCovers, indexOnly),
+      collectLibrary(files, index, getLibraryWork, indexOnly)
+    ]);
+    const downloadsChecked = !indexOnly && await collectDownloads(files, keys, incomingRoots, libraryRoots);
     const payload = {
-      fetchedAt: snapshot.fetched_at,
-      ...(snapshot.clm ? { clm: snapshot.clm } : {}),
-      snapshotVersion: snapshotToken(version),
+      fetchedAt,
+      ...(clm ? { clm } : {}),
+      snapshotVersion,
+      ...(indexOnly ? { localPending: true } : {}),
       libraryChecked,
       downloadsChecked,
       avatars,
@@ -576,8 +627,8 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
         const copies = [...(files.get(key)?.values() || [])];
         const sizes = new Set(copies.map((file) => file.size));
         const metadata = workMetadata?.get(key);
-        const rawScore = snapshot.clm ? (hasClmRating(metadata?.rawScore) ? metadata.rawScore : null) : item.rawScore;
-        const votes = snapshot.clm ? (rawScore !== null ? ratingVotes(metadata.votes) : 0) : item.votes;
+        const rawScore = clm ? (hasClmRating(metadata?.rawScore) ? metadata.rawScore : null) : item.rawScore;
+        const votes = clm ? (rawScore !== null ? ratingVotes(metadata.votes) : 0) : item.votes;
         const remoteWork = remote?.get(key);
         const coreDetail = details.get(key);
         const detailUrl = item.detailUrl || coreDetail || remoteWork?.detailUrl || "";
@@ -587,13 +638,13 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
         const embedded = libraryCovers.filter((url) => !url.startsWith("/media/remote-image?"));
         const originals = libraryCovers.filter((url) => url.startsWith("/media/remote-image?"));
         const remoteCover = remoteWork?.coverUrl ? coverUrl(remoteWork.coverUrl) : "";
-        const [primaryCover = "", ...coverFallbacks] = [...new Set([...embedded, coverUrl(cover), ...originals, remoteCover].filter(Boolean))];
+        const [primaryCover = "", ...coverFallbacks] = [...new Set([...embedded, cover && coverUrl(cover), ...originals, remoteCover].filter(Boolean))];
         const libraryWorkId = libraryWorkIds.get(key);
         return {
           ...item,
           key,
           ...(libraryWorkId ? { libraryWorkId } : {}),
-          title: metadata?.title || (snapshot.clm ? remoteWork?.title : item.title) || item.title || remoteWork?.title || "",
+          title: metadata?.title || (clm ? remoteWork?.title : item.title) || item.title || remoteWork?.title || "",
           date: metadata?.date || item.date || remoteWork?.date || "",
           detailUrl,
           ...(javdbDetailUrl ? { javdbDetailUrl } : {}),
@@ -612,7 +663,9 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
             folderMarked: copies.filter((file) => file.folderMarked).length,
             copies: copies.map((copy) => {
               const { source, size, marked, ltxLocal, markedA, hasSidecar = false, hasChineseSidecar = false } = copy;
-              const probe = snapshot.clm && videoProbeService?.peekCached?.(videoProbeFile(copy, true), { verifiedStat: copy.stat });
+              const indexed = copy.indexedFile;
+              const probe = indexOnly && indexed?.width > 0 && indexed.height > 0 ? indexed
+                : clm && videoProbeService?.peekCached?.(videoProbeFile(copy, true), indexOnly ? {} : { verifiedStat: copy.stat });
               return { source, size, marked, ltxLocal, markedA, hasSidecar, hasChineseSidecar,
                 ...(copy.indexedFile?.jasna ? { jasna: copy.indexedFile.jasna } : {}),
                 ...(probe?.width > 0 && probe?.height > 0 ? { width: probe.width, height: probe.height } : {}) };
@@ -625,14 +678,16 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     return { payload, files, rootAvailability };
   }
 
-  async function readCatalog({ refresh = false, checkLibraryAvailability = false } = {}) {
+  async function readCatalog({ refresh = false, checkLibraryAvailability = false, view } = {}) {
     // The on-disk snapshot can also be replaced by the sync script.
     const fileVersion = await currentSnapshotVersion().catch(() => null);
     const libraryStamp = fileVersion && getLibraryStamp?.();
     const remoteRevision = remoteMetadata?.revision();
     const version = fileVersion && JSON.stringify([fileVersion, libraryStamp, remoteRevision]);
-    if (loading?.version === version) return loading.request;
-    if (!refresh && version && cached?.version === version) {
+    const indexOnly = view === "index";
+    if (indexOnly && version && staged?.version === version) return staged.request;
+    if (!indexOnly && loading?.version === version) return loading.request;
+    if (!refresh && version && cached?.version === version && !loading) {
       const previous = cached;
       const { catalog } = previous;
       if (checkLibraryAvailability && catalog.rootAvailability.size) {
@@ -640,17 +695,36 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
         const currentFileVersion = await currentSnapshotVersion().catch(() => null);
         if (currentFileVersion !== fileVersion || cached !== previous || loading || getLibraryStamp?.() !== libraryStamp
           || remoteMetadata?.revision() !== remoteRevision) {
-          return readCatalog({ checkLibraryAvailability });
+          return readCatalog({ checkLibraryAvailability, view });
         }
-        if (!sameLibraryRootAvailability(catalog.rootAvailability, current)) return readCatalog({ refresh: true });
+        if (!sameLibraryRootAvailability(catalog.rootAvailability, current)) return readCatalog({ refresh: true, view });
       }
       return catalog;
     }
 
-    const request = readSnapshot(fileVersion).then((catalog) => {
+    // Share the database reads across the two page requests. An index preview
+    // must never serve local-media, batch actions or explicit full refreshes.
+    const draft = view === "details" && version && staged?.version === version ? staged : null;
+    const prepared = draft?.prepared ?? readSnapshot(fileVersion);
+    const projection = prepared.then(async (data) => {
+      try { return await projectCatalog(data, indexOnly); }
+      catch (error) { error.snapshotVersion = data.snapshotVersion; throw error; }
+    });
+    if (indexOnly) {
+      const request = projection.catch((error) => {
+        if (staged?.request === request) staged = null;
+        throw error;
+      });
+      staged = { version, prepared, request };
+      return request;
+    }
+    const request = projection.then((catalog) => {
       if (loading?.request === request) cached = catalog.rootAvailability ? { version, catalog } : null;
       return catalog;
-    }).finally(() => { if (loading?.request === request) loading = null; });
+    }).finally(() => {
+      if (loading?.request === request) loading = null;
+      if (staged?.version === version) staged = null;
+    });
     loading = { version, request };
     return request;
   }
@@ -744,6 +818,14 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     beginStop() { shutdown.abort(ltxSyncError("FanHao 正在停止，目录同步已取消。")); },
     async stop() { await syncing?.catch(() => {}); },
     readLocalMedia,
-    async read(options) { return (await readCatalog({ ...options, checkLibraryAvailability: true })).payload; }
+    async read(options) {
+      const { payload } = await readCatalog({ ...options, checkLibraryAvailability: true });
+      if (options?.view !== "details") return payload;
+      const { snapshotVersion, libraryChecked, downloadsChecked, items } = payload;
+      return { snapshotVersion, libraryChecked, downloadsChecked,
+        details: items.map(({ code, coverUrl, coverFallbacks, local }) => ({
+          code, coverUrl, coverFallbacks, local: local.copies.length ? local : null
+        })) };
+    }
   };
 }

@@ -312,7 +312,7 @@ async function verifyPersistentLocalMatching() {
         const { items } = await read("/api/fanhao/clm");
         return new Map(items.map(({ code, local }) => [code, local.copies]));
       },
-      readCatalog: () => read("/api/fanhao/clm"),
+      readCatalog: (query = "") => read(`/api/fanhao/clm${query}`),
       readLocalMedia: (code) => read(`/api/fanhao/clm/local-media?code=${code}`),
       stop: () => Promise.all([runtime.stop(), videoProbeService.stop()])
     };
@@ -373,6 +373,18 @@ async function verifyPersistentLocalMatching() {
     await setFile(3, 10, 1280, 720);
     await setFile(4, 10, 1920, 1080);
     await indexFile(4);
+    const preview = await application.readCatalog("?view=index");
+    const stored = new Map(preview.items.map(({ code, local }) => [code, local.copies]));
+    assert.equal(preview.localPending, true);
+    assert.deepEqual(sizes(stored, 0), [["library", 1920, 1080]], "the provisional 4K filter can use the indexed dimensions");
+    assert.deepEqual(sizes(stored, 1), [], "download discovery is deferred");
+    assert.deepEqual(sizes(stored, 2), [["library", 3840, 2160]], "the first response does not check the deleted copy");
+    const verified = await application.readCatalog("?view=details");
+    assert.equal(verified.snapshotVersion, preview.snapshotVersion);
+    assert.equal(verified.details.find((entry) => entry.code === codes[2]).local, null);
+    assert.equal(verified.details.find((entry) => entry.code === codes[0]).local.copies[0].width, undefined);
+    assert.equal(verified.details.find((entry) => entry.code === codes[1]).local.downloads, 1);
+    assert.equal((await application.readCatalog("?view=index&refresh=1")).localPending, undefined);
     const changed = await application.readCopies();
     assert.deepEqual(sizes(changed, 0), [["library", undefined, undefined]], "a replaced file must not inherit old dimensions");
     assert.deepEqual(sizes(changed, 1), sizes(reopened, 1));
