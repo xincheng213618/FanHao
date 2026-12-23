@@ -7,6 +7,7 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createComputerControlRuntime } from "../src/modules/system/server/computer-control/runtime.js";
+import { createRemoteSleepService } from "../src/modules/system/server/computer-control/remote-sleep.js";
 import { commandForAction, createComputerControlService, launchComputerControlCommand } from "../src/modules/system/server/computer-control/service.js";
 import { createStaticFileServer } from "../src/platform/server/static-files.js";
 import { createAuthServices } from "../src/platform/server/auth.js";
@@ -174,6 +175,88 @@ assert.match(settingsActions.find((action) => action.id === "shutdown").confirm,
 const settingsResult = runtime.settings.action("cancel");
 assert.equal(settingsResult.action, "cancel");
 
+// Only a configured Windows host can receive the fixed sleep command. No
+// system-control fixture may start a real SSH connection or power action.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-remote-sleep-"));
+  const targetsPath = path.join(dir, "computer-control.json");
+  const target = { computerName: "fixture-pc", address: "192.168.1.22", label: "工作电脑", sshHost: "fixture-lan" };
+  const targetId = "FIXTURE-PC";
+  const warnings = [], calls = [];
+  let result;
+  const options = { targetsPath, warn: message => warnings.push(message),
+    run(...args) { calls.push(args); return result?.(); } };
+  const configure = (...remoteSleepTargets) => {
+    fs.writeFileSync(targetsPath, JSON.stringify({ remoteSleepTargets }));
+    return createRemoteSleepService(options);
+  };
+  try {
+    assert.deepEqual(createRemoteSleepService(options).list(), []);
+    assert.equal(warnings.length, 0);
+    for (const invalid of [
+      { sshHost: "-oProxyCommand=foo" }, { computerName: "name' foo" }, { computerName: "local" },
+      { address: "example.org" }, { address: "127.0.0.1" }, { address: "203.0.113.1" }, { address: "192.168.1.500" }
+    ]) assert.deepEqual(configure({ ...target, ...invalid }).list(), []);
+    assert.deepEqual(configure(target, { ...target, address: "10.0.0.2" }).list(), []);
+    assert.deepEqual(configure(target, { ...target, computerName: "different" }).list(), []);
+    fs.writeFileSync(targetsPath, "{");
+    assert.deepEqual(createRemoteSleepService(options).list(), []);
+    assert(warnings.length > 0);
+    const remoteSleep = configure(target);
+    const descriptors = [{ id: targetId, label: target.label, address: target.address }];
+    assert.deepEqual(remoteSleep.list(), descriptors);
+    remoteSleep.list()[0].address = "10.0.0.9";
+    const api = createComputerControlRuntime({
+      service, requireLocalAdmin: () => true, isDirectHostRequest: () => true, remoteSleep,
+      readJsonBody: async req => req.body, sendJson: (_, status, payload) => { response = { status, payload }; }
+    });
+    async function dispatch(body, suffix = "/remote-sleep") {
+      response = null;
+      assert.equal(await api.routeApi({ method: "POST", body }, {}, new URL("http://fixture/api/system/control" + suffix)), true);
+      return response;
+    }
+    const queued = scheduled.length;
+    for (const body of [null, {}, { action: "sleep" }, { targetId: [targetId] }, { targetId, action: "shutdown" },
+      { targetId, address: "192.168.1.21" }, { targetId, args: ["/r"] }]) {
+      assert.equal((await dispatch(body)).status, 400);
+    }
+    for (const id of ["local", "other", target.address, "-o", ""]) assert.equal((await dispatch({ targetId: id })).status, 404);
+    assert.equal((await dispatch({ targetId, action: "sleep" }, "")).status, 400);
+    assert.equal(calls.length, 0);
+    let release;
+    result = () => new Promise(resolve => { release = resolve; });
+    const pending = dispatch({ targetId });
+    await Promise.resolve();
+    assert.equal((await dispatch({ targetId })).status, 409);
+    release();
+    const accepted = await pending;
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.payload.targetId, targetId);
+    assert.equal(accepted.payload.action, "sleep");
+    assert(Number.isFinite(Date.parse(accepted.payload.sentAt)));
+    assert.equal(calls.length, 1);
+    const [file, args, launchOptions] = calls[0];
+    assert.equal(file, "ssh");
+    assert.equal(launchOptions.windowsHide, true);
+    assert(launchOptions.timeout > 0 && launchOptions.timeout < 15000);
+    for (const flag of ["BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectionAttempts=1",
+      "ClearAllForwardings=yes", "ForwardAgent=no", "HostName=" + target.address]) assert(args.includes(flag), flag);
+    assert.equal(args.at(-2), target.sshHost);
+    assert.match(args.at(-1), /MachineName -ne 'FIXTURE-PC'.*exit 42.*\\shutdown\.exe'\) \/h"$/);
+    for (const [code, status] of [[42, 409], [255, 502], ["ETIMEDOUT", 502], ["ENOENT", 502]]) {
+      result = () => { throw Object.assign(new Error("secret diagnostic"), { code }); };
+      const failed = await dispatch({ targetId });
+      assert.equal(failed.status, status);
+      assert.doesNotMatch(JSON.stringify(failed), /secret diagnostic|fixture-lan/);
+    }
+    assert.equal(scheduled.length, queued, "no remote request, failure or timeout can fall back to local sleep");
+    assert.equal(calls.length, 5, "no automatic retries on lost receipts");
+  } finally {
+    if (fs.existsSync(targetsPath)) fs.unlinkSync(targetsPath);
+    fs.rmdirSync(dir);
+  }
+}
+
 const publicDir = path.join(root, "public");
 const staticServer = createStaticFileServer({
   publicDir,
@@ -213,9 +296,13 @@ const { token: ordinary } = await accountStore.register({ username: "fixture-use
 accountStore.close();
 const securedDeps = {
   requireLocalAdmin: auth.requireAdministrator, sendJson,
-  readJsonBody: async req => { securedReads++; return { action: req.fixtureAction || "sleep" }; }
+  readJsonBody: async req => { securedReads++; return req.remote ? { targetId: "FIXTURE-PC" } : { action: req.fixtureAction || "sleep" }; }
 };
-const securedRuntime = createComputerControlRuntime({ ...securedDeps, service: {
+const securedRuntime = createComputerControlRuntime({ ...securedDeps, isDirectHostRequest: auth.isDirectHostRequest,
+  remoteSleep: {
+    list: () => [{ id: "FIXTURE-PC", label: "测试电脑", address: "192.168.1.22" }],
+    sleep: async id => { assert.equal(id, "FIXTURE-PC"); securedDispatches++; return { ok: true }; }
+  }, service: {
   actionDescriptors: service.actionDescriptors, status: service.status,
   dispatch: (action) => { assert.equal(action, "sleep"); securedDispatches++; return { ok: true }; }
 } });
@@ -227,20 +314,23 @@ const cases = [
   { name: "LAN Android guest without origin", peer: "192.168.1.50", host: "192.168.1.20:29998", extra: { origin: undefined }, allowed: false, statusAllowed: true },
   { name: "LAN Android guest from unrelated origin", peer: "192.168.1.50", host: "192.168.1.20:29998", extra: { origin: "https://foreign.example" }, allowed: false },
   { name: "LAN Android admin", peer: "192.168.1.50", host: "192.168.1.20:29998", token: admin, allowed: true },
+  { name: "LAN admin behind proxy", peer: "192.168.1.50", host: "192.168.1.20:29998", token: admin,
+    extra: { via: "reverse-proxy" }, allowed: true, direct: false },
   { name: "loopback guest browser", peer: "::ffff:127.0.0.1", host: "localhost:29998", headers: { origin: "http://localhost:29998" }, allowed: true },
   { name: "loopback admin browser", peer: "::ffff:127.0.0.1", host: "localhost:29998", headers: { origin: "http://localhost:29998" }, token: admin, allowed: true },
   { name: "LAN IPv6 admin", peer: "fd00::2", host: "[fd00::1]:29998", token: admin, allowed: true },
   { name: "public peer", peer: "203.0.113.5", host: "public.example", allowed: false },
-  { name: "public Host through NAT loopback", peer: "192.168.1.1", host: "public.example", token: admin, allowed: true },
+  { name: "public Host through NAT loopback", peer: "192.168.1.1", host: "public.example", token: admin, allowed: true, direct: false },
   { name: "public Host through local proxy", peer: "127.0.0.1", host: "public.example", token: admin,
-    headers: { origin: "https://public.example", "x-forwarded-for": "203.0.113.5", "x-forwarded-proto": "https" }, allowed: true },
+    headers: { origin: "https://public.example", "x-forwarded-for": "203.0.113.5", "x-forwarded-proto": "https" }, allowed: true, direct: false },
   { name: "forwarded header cannot grant administration", peer: "203.0.113.5", host: "192.168.1.20:29998",
     extra: { "x-forwarded-for": "192.168.1.50" }, allowed: false },
-  { name: "public admin account", peer: "203.0.113.5", host: "public.example", token: admin, allowed: true },
+  { name: "public admin account", peer: "203.0.113.5", host: "public.example", token: admin, allowed: true, direct: false },
   { name: "LAN ordinary account", peer: "192.168.1.50", host: "192.168.1.20:29998", token: ordinary, allowed: false },
   { name: "cross-origin LAN page", peer: "192.168.1.50", host: "192.168.1.20:29998", token: admin, extra: { origin: "https://foreign.example" }, allowed: false }
 ];
-for (const testCase of cases) for (const entry of ["status", "control", "settings-action"]) {
+const controlEntries = ["status", "control", "settings-action", "remote"];
+for (const testCase of cases) for (const entry of controlEntries) {
   securedResponse = null; securedReads = 0; securedDispatches = 0;
   const req = { method: entry === "status" ? "GET" : "POST", socket: { remoteAddress: testCase.peer },
     headers: { host: testCase.host, ...(testCase.headers || androidHeaders), ...testCase.extra,
@@ -248,11 +338,16 @@ for (const testCase of cases) for (const entry of ["status", "control", "setting
   if (entry === "settings-action") {
     await routeAdminApi(req, {}, new URL("http://fixture/api/admin/settings/system/actions/sleep"), { ...securedDeps,
       adminSettingsService: { async runModuleSettingsActionResponse() { securedDispatches++; return { statusCode: 202, payload: { ok: true } }; } } });
-  } else await securedRuntime.routeApi(req, {}, new URL("http://fixture/api/system/control"));
-  const allowed = entry === "status" ? testCase.statusAllowed ?? testCase.allowed : testCase.allowed;
-  assert.equal(securedResponse.status, allowed ? entry === "status" ? 200 : 202 : 403, `${testCase.name}: ${entry}`);
+  } else {
+    req.remote = entry === "remote";
+    await securedRuntime.routeApi(req, {}, new URL("http://fixture/api/system/control" + (req.remote ? "/remote-sleep" : "")));
+  }
+  const direct = testCase.direct !== false;
+  const allowed = entry === "status" ? testCase.statusAllowed ?? testCase.allowed : testCase.allowed && (entry !== "remote" || direct);
+  assert.equal(securedResponse.status, allowed ? ["status", "remote"].includes(entry) ? 200 : 202 : 403, `${testCase.name}: ${entry}`);
   if (allowed && entry === "status") {
     assert(securedResponse.payload.actions.some(action => action.id === "sleep"));
+    assert.equal(securedResponse.payload.remoteSleepTargets?.length, direct ? 1 : undefined, testCase.name);
   }
   const expectedWrites = allowed && entry !== "status" ? 1 : 0;
   assert.equal(securedReads, expectedWrites, `${testCase.name}: reject before reading a command`);
@@ -269,7 +364,7 @@ for (const action of ["sleep", "shutdown", "restart", "cancel", "mute", "lock"])
   assert.equal(securedResponse.status, 403, `ordinary account must be denied ${action}`);
   assert.equal(securedDispatches, 0);
 }
-console.log(`System control verification passed: ${cases.length * 3} actual network/admin gate cases, dispatch/failure status and safe real console launch (power actions mocked; no real OS action executed).`);
+console.log(`System control verification passed: ${cases.length * controlEntries.length} network/admin gate cases, local and SSH dispatch, failure status and safe real console launch (power actions mocked).`);
 
 const taskFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "fanhao-admin-tasks-"));
 const taskPaths = {

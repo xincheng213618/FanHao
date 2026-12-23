@@ -1099,6 +1099,10 @@ const moduleRegistry = await discoverFanHaoModules({
           serveWholeFile,
           updateDir: ANDROID_UPDATE_DIR
         },
+        computerControl: {
+          targetsPath: path.join(DATA_DIR, "computer-control.json"),
+          isDirectHostRequest: (req) => isDirectHostRequest(req)
+        },
         localOpen: {
           readJsonBody,
           requireTrustedNetworkPage,
@@ -1435,6 +1439,7 @@ function emptyLibrary() {
 const {
   requireAdministrator: checkAdministrator,
   requireHostAdministrator: checkHostAdministrator,
+  isDirectHostRequest,
   requestCorsOrigin,
   requestAccess,
   requestAuthState,

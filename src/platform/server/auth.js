@@ -414,9 +414,13 @@ export function createAuthServices({
     return false;
   }
 
+  function isDirectHostRequest(req) {
+    return !hasProxyHeaders(req) && isSameTrustedNetworkOrigin(req);
+  }
+
   function requireHostAdministrator(req, res, errorMessage) {
     if (!requireAdministrator(req, res)) return false;
-    if (!hasProxyHeaders(req) && isSameTrustedNetworkOrigin(req)) return true;
+    if (isDirectHostRequest(req)) return true;
     sendJson(res, 403, { error: errorMessage });
     return false;
   }
@@ -583,6 +587,7 @@ export function createAuthServices({
 
   return {
     closeAccounts: () => accounts?.close(),
+    isDirectHostRequest,
     isSameTrustedNetworkOrigin,
     isTrustedNetworkAccess,
     requireAdministrator,
