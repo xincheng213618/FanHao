@@ -414,6 +414,14 @@ const cases = [
       imageWriter.exec("CREATE TABLE images(id INTEGER PRIMARY KEY, updated_at TEXT); INSERT INTO images VALUES (1, '2026')");
       const { refresh } = createTableStampWorkerClient({ dbPath: databasePath, imageDbPath, WorkerCtor: FixtureWorker });
       const initialImage = await refresh("images");
+      writer.exec("CREATE TABLE person_redirects(source_id INTEGER PRIMARY KEY, target_id INTEGER, created_at TEXT)");
+      assert.equal((await refresh("person_redirects")).content_revision, "");
+      writer.exec("INSERT INTO person_redirects VALUES (3, 4, '2026'), (1, 2, '2026')");
+      const initialRedirects = readTableStampRow(writer, "person_redirects");
+      assert.deepEqual(await refresh("person_redirects"), initialRedirects);
+      assert.equal(initialRedirects.content_revision, "1:2|3:4");
+      writer.exec("UPDATE person_redirects SET target_id=4 WHERE source_id=1");
+      assert.equal((await refresh("person_redirects")).content_revision, "1:4|3:4");
       assert.deepEqual(await refresh("work_covers"), initialImage);
       assert.equal((await refresh("actor_profile_publications")).content_revision, "1:before");
       writer.exec("UPDATE actor_profile_publications SET operation_id='after' WHERE person_id=1");

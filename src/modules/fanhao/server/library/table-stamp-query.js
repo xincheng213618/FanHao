@@ -56,6 +56,16 @@ export function readTableStampRow(db, table) {
     db.prepare(`SELECT 1 FROM ${safeTable} LIMIT 0`).get();
     return { row_count: 0, max_rowid: 0, max_updated_at: "", content_revision: externalCommitRevision(db) };
   }
+  if (table === "person_redirects") {
+    // Redirects have no updated_at. Retargeting a source can also preserve
+    // both its creation time and row count, so stamp the actual identity map.
+    const row = db.prepare(`
+      SELECT COUNT(*) AS row_count, COALESCE(MAX(source_id), 0) AS max_rowid,
+        COALESCE(group_concat(source_id || ':' || target_id, '|'), '') AS content_revision
+      FROM (SELECT source_id, target_id FROM person_redirects ORDER BY source_id, target_id)
+    `).get();
+    return { ...row, max_updated_at: "" };
+  }
   const contentRevisionSql = table === "actor_profile_publications"
     ? `, (SELECT COALESCE(group_concat(pointer, '|'), '') FROM (
           SELECT CAST(person_id AS TEXT) || ':' || operation_id AS pointer
