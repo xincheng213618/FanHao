@@ -9,6 +9,12 @@ const within = (candidate, root) => {
 // Candidate metadata only: no media bytes, decoder, database writes or deletion.
 export async function checkDuplicateAvailability(snapshot, roots = []) {
   const allowed = [...new Set(roots.map(root => path.resolve(root)))], rootStates = new Map();
+  const resolving = new Map(), checking = new Map();
+  // Coalesce concurrent checks for siblings, never reuse a completed check.
+  function shared(inFlight, key, read) {
+    if (!inFlight.has(key)) inFlight.set(key, read(key).finally(() => inFlight.delete(key)));
+    return inFlight.get(key);
+  }
   const unknown = message => ({ availabilityStatus: "unknown", availabilityError: message });
   function rootState(root) {
     if (!rootStates.has(root)) rootStates.set(root, (async () => {
@@ -17,17 +23,17 @@ export async function checkDuplicateAvailability(snapshot, roots = []) {
     })());
     return rootStates.get(root);
   }
-  async function projectedPath(location) {
-    let ancestor = location;
-    for (;;) {
-      try { await fs.lstat(ancestor); break; }
-      catch (error) {
-        const parent = path.dirname(ancestor);
-        if (error.code !== "ENOENT" || parent === ancestor) throw error;
-        ancestor = parent;
-      }
+  async function projectedDirectory(directory) {
+    try { await fs.lstat(directory); }
+    catch (error) {
+      const parent = path.dirname(directory);
+      if (error.code !== "ENOENT" || parent === directory) throw error;
+      return path.resolve(await shared(resolving, parent, projectedDirectory), path.basename(directory));
     }
-    return path.resolve(await fs.realpath(ancestor), path.relative(ancestor, location));
+    return fs.realpath(directory);
+  }
+  async function rootOnline(root) {
+    try { return (await fs.stat(root)).isDirectory(); } catch { return false; }
   }
   async function inspect(file) {
     const location = path.resolve(file.path), candidates = allowed.filter(root => within(location, root));
@@ -44,16 +50,19 @@ export async function checkDuplicateAvailability(snapshot, roots = []) {
     } catch (error) {
       if (error.code === "ENOENT") {
         try {
-          const projected = await projectedPath(location);
+          // The leaf already returned ENOENT. Resolve its nearest existing
+          // ancestor, then recheck the leaf and the authorized root below.
+          const directory = await shared(resolving, path.dirname(location), projectedDirectory);
+          const projected = path.resolve(directory, path.basename(location));
           const authorized = online.filter(root => within(projected, root.real));
           if (!authorized.length) return unknown("视频路径经过链接后超出资料库范围。");
           // Recheck after resolving ancestors: a concurrently restored file or
           // newly offline disk must not be classified as a confirmed absence.
           try { await fs.lstat(location); return unknown("检查期间视频路径发生变化，请重试。"); }
           catch (again) { if (again.code !== "ENOENT") throw again; }
-          if ((await Promise.all(authorized.map(async root => {
-            try { return (await fs.stat(root.root)).isDirectory(); } catch { return false; }
-          }))).some(Boolean)) return { availabilityStatus: "missing", availabilityError: "" };
+          if ((await Promise.all(authorized.map(root => shared(checking, root.root, rootOnline)))).some(Boolean)) {
+            return { availabilityStatus: "missing", availabilityError: "" };
+          }
         } catch { /* Keep uncertain or inaccessible paths visible for review. */ }
       }
       return unknown("文件不可访问，请检查磁盘或重新扫描。");

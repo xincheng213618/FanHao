@@ -384,7 +384,18 @@ async function verifyPersistentLocalMatching() {
     assert.equal(verified.details.find((entry) => entry.code === codes[2]).local, null);
     assert.equal(verified.details.find((entry) => entry.code === codes[0]).local.copies[0].width, undefined);
     assert.equal(verified.details.find((entry) => entry.code === codes[1]).local.downloads, 1);
+    assert.equal(await application.readCatalog("?view=index"), preview, "reopening an unchanged archive reuses the prepared index after details");
+    await unlink(files[3]);
+    const revisited = await application.readCatalog("?view=details");
+    assert.equal(revisited.details.find((entry) => entry.code === codes[3]).local, null, "a cached index never skips checking downloads on the next visit");
+    await setFile(3, 10, 1920, 1080);
+    db.exec("UPDATE local_files SET size=size+1 WHERE file_id='video-4'");
+    const edited = await application.readCatalog("?view=index");
+    assert.notEqual(edited, preview);
+    assert.equal(edited.items.find((entry) => entry.code === codes[4]).local.copies[0].size, 11);
+    db.exec("UPDATE local_files SET size=size-1 WHERE file_id='video-4'");
     assert.equal((await application.readCatalog("?view=index&refresh=1")).localPending, undefined);
+    assert.notEqual(await application.readCatalog("?view=index"), edited);
     const changed = await application.readCopies();
     assert.deepEqual(sizes(changed, 0), [["library", undefined, undefined]], "a replaced file must not inherit old dimensions");
     assert.deepEqual(sizes(changed, 1), sizes(reopened, 1));

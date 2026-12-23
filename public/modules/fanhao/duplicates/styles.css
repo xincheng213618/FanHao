@@ -50,6 +50,9 @@ h1 { margin:5px 0 10px; font-size:clamp(26px,3vw,36px); line-height:1.35; }
 .notice.error,.group-error { color:#a94532; }
 .notice.empty { padding:50px 20px; border:1px dashed var(--line); border-radius:12px; text-align:center; }
 .groups { display:grid; gap:22px; }
+.index-preview { display:flex; align-items:center; gap:10px; padding:16px 20px; min-width:0; background:var(--panel); border:1px solid var(--line); border-radius:12px; }
+.index-preview strong { overflow-wrap:anywhere; }
+.index-preview .group-title { flex:1; margin:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
 .review-navigation { position:sticky; top:0; z-index:2; display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:12px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
 .review-navigation span { color:var(--muted); font-size:12px; }
 #reviewPosition { font-variant-numeric:tabular-nums; }

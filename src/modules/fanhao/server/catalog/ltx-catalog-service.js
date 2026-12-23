@@ -255,9 +255,9 @@ function sameLibraryRootAvailability(before, after) {
   return [...before].every(([root, available]) => after.get(root) === available);
 }
 
-function readLibraryIndex(keys, db, libraryRoots) {
+async function readLibraryIndex(keys, db, libraryRoots) {
   if (!db) return null;
-  const rows = db.prepare(`
+  const filesForKeys = db.prepare(`
     SELECT wanted.value AS key, f.file_path AS file, f.file_id AS id, f.size, f.modified_at AS modifiedAt,
       f.work_id AS workId, f.local_work_id AS localWorkId, f.file_type AS fileType, lw.local_path AS workPath
     FROM json_each(?) wanted
@@ -265,12 +265,24 @@ function readLibraryIndex(keys, db, libraryRoots) {
     JOIN local_files f ON f.work_id = w.id
     LEFT JOIN local_works lw ON lw.id = f.local_work_id
     WHERE f.file_type = 'video' OR (f.file_type = 'info' AND lower(f.ext) IN ('.srt','.ass','.ssa','.vtt'))
-  `).all(JSON.stringify([...keys])).filter(({ file }) => typeof file === "string" && path.isAbsolute(file));
+  `);
   const videos = [];
   const videoStems = new Map();
   const sidecars = new Map();
   const indexedRoots = new Set();
-  for (const row of rows) {
+  // Each batch uses the code and work indexes. Finish its SQLite statement
+  // before yielding so a large catalog never holds a cursor across requests.
+  const codes = [...keys];
+  const batchSize = 1000;
+  for (let offset = 0; offset < codes.length; offset += batchSize) {
+    if (offset) await yieldToServer();
+    const rows = filesForKeys.all(JSON.stringify(codes.slice(offset, offset + batchSize)));
+    for (const row of rows) {
+      if (typeof row.file !== "string" || !path.isAbsolute(row.file)) continue;
+      indexRow(row);
+    }
+  }
+  function indexRow(row) {
     if (row.fileType === "video") {
       const stem = localStemKey(row, path.extname(row.file));
       videos.push({ ...row, stem });
@@ -280,7 +292,7 @@ function readLibraryIndex(keys, db, libraryRoots) {
     } else {
       const suffix = SIDECAR_SUFFIX.exec(row.file);
       const stem = localStemKey(row, suffix?.[0]);
-      if (!stem) continue;
+      if (!stem) return;
       if (!sidecars.has(stem)) sidecars.set(stem, []);
       sidecars.get(stem).push({ file: row.file, chinese: /^zh(?:-|$)/i.test(suffix[1] || "") });
     }
@@ -303,7 +315,8 @@ async function collectLibrary(files, index, getLibraryWork, indexOnly) {
   if (!index) return { complete: false, rootAvailability: new Map() };
   const { videos, indexedRoots } = index;
   if (indexOnly) {
-    for (const row of videos) {
+    for (const [i, row] of videos.entries()) {
+      if (i && i % 500 === 0) await yieldToServer();
       if (!(row.size > 0)) continue;
       const { indexedSidecars = [] } = row;
       addLibraryVideo(files, row, { size: row.size, mtimeMs: Date.parse(row.modifiedAt) }, getLibraryWork, {
@@ -403,8 +416,17 @@ async function collectDownloads(files, keys, incomingRoots, libraryRoots) {
   return complete;
 }
 
+async function projectInBatches(items, project) {
+  const projected = [];
+  for (let i = 0; i < items.length; i++) {
+    if (i && i % 500 === 0) await yieldToServer();
+    projected.push(project(items[i]));
+  }
+  return projected;
+}
+
 export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, getLibraryWork, incomingRoots, libraryRoots = [], coverUrl, resolveCovers,
-  videoProbeService, loadCatalogSnapshot, remoteMetadata, hasLibraryWork, normalizePersonName, createPersonLinkCheck, readStoredActors }) {
+  videoProbeService, loadCatalogSnapshot, readSourceRevision, remoteMetadata, hasLibraryWork, normalizePersonName, createPersonLinkCheck, readStoredActors }) {
   const libraryRootsBySpecificity = libraryRoots.map((root) => path.resolve(root)).sort((a, b) => b.length - a.length);
   let cached;
   let loading;
@@ -478,7 +500,10 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
   }
 
   async function currentSnapshotVersion() {
-    try { return snapshotVersion(await fs.stat(snapshotPath, { bigint: true })); }
+    try {
+      const version = snapshotVersion(await fs.stat(snapshotPath, { bigint: true }));
+      return readSourceRevision ? JSON.stringify([version, await readSourceRevision()]) : version;
+    }
     catch (error) { throw snapshotReadError(error); }
   }
 
@@ -575,12 +600,13 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     const snapshotTime = typeof snapshot.fetched_at === "string" ? Date.parse(snapshot.fetched_at) : NaN;
     const now = Date.now();
     const latestAddedAt = snapshotTime >= MIN_LTX_ADDED_AT ? Math.min(snapshotTime, now) : now;
-    const items = snapshot.items.map((item) => projectItem(item, snapshot.genres, latestAddedAt)).filter(Boolean);
+    const items = (await projectInBatches(snapshot.items, (item) => projectItem(item, snapshot.genres, latestAddedAt))).filter(Boolean);
     const db = getDb();
     const keys = new Set(items.map((item) => item.key).filter(Boolean));
     const workMetadata = snapshot.clm ? catalogWorkMetadata(db, keys) : null;
     const prior = snapshot.clm ? null : ratingPrior(items);
     const remote = remoteMetadata?.read(keys);
+    await yieldToServer();
     const missingActorKeys = new Set(items.filter(({ key, actors }) => key && !actors.length).map(({ key }) => key));
     const localActors = catalogActors(db, missingActorKeys);
     const unresolvedActorKeys = new Set([...missingActorKeys].filter((key) => !localActors.get(key)?.size && !remote?.get(key)?.actors?.length));
@@ -600,7 +626,9 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       return url ? [[actor, url]] : [];
     }));
     const details = catalogDetails(db, keys);
-    const index = readLibraryIndex(keys, db, libraryRootsBySpecificity);
+    await yieldToServer();
+    const index = await readLibraryIndex(keys, db, libraryRootsBySpecificity);
+    await yieldToServer();
     return { keys, index, items, workMetadata, prior, remote, libraryWorkIds, avatars, actorPersonIds, details,
       fetchedAt: snapshot.fetched_at, clm: snapshot.clm, snapshotVersion: snapshotToken(version) };
   }
@@ -623,7 +651,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       downloadsChecked,
       avatars,
       actorPersonIds,
-      items: items.map(({ key, links, cover, ...item }) => {
+      items: await projectInBatches(items, ({ key, links, cover, ...item }) => {
         const copies = [...(files.get(key)?.values() || [])];
         const sizes = new Set(copies.map((file) => file.size));
         const metadata = workMetadata?.get(key);
@@ -685,6 +713,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     const remoteRevision = remoteMetadata?.revision();
     const version = fileVersion && JSON.stringify([fileVersion, libraryStamp, remoteRevision]);
     const indexOnly = view === "index";
+    if (refresh && !indexOnly && view !== "details") staged = null;
     if (indexOnly && version && staged?.version === version) return staged.request;
     if (!indexOnly && loading?.version === version) return loading.request;
     if (!refresh && version && cached?.version === version && !loading) {
@@ -723,7 +752,9 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       return catalog;
     }).finally(() => {
       if (loading?.request === request) loading = null;
-      if (staged?.version === version) staged = null;
+      // CLM checks the disks on every visit. Keep its versioned index separate
+      // from those results, so a new visit never needs to regroup unchanged seeds.
+      if (!loadCatalogSnapshot && staged?.version === version) staged = null;
     });
     loading = { version, request };
     return request;
@@ -776,6 +807,7 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
   }
 
   return {
+    readSnapshotToken,
     async readStoredActors(keys) {
       const matches = new Map();
       if (!keys.size) return matches;

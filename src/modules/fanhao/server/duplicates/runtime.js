@@ -13,7 +13,11 @@ export function createDuplicateRuntime(deps) {
     const suffix = match[1] || "";
     try {
       let result;
-      if (req.method === "GET" && !suffix) result = await service.list({ q: url.searchParams.get("q") || "", offset: Number(url.searchParams.get("offset") || 0), limit: Number(url.searchParams.get("limit") || 20), refresh: url.searchParams.get("refresh") === "1" });
+      if (req.method === "GET" && !suffix) result = await service.list({
+        q: url.searchParams.get("q") || "", offset: Number(url.searchParams.get("offset") || 0),
+        limit: Number(url.searchParams.get("limit") || 20), refresh: url.searchParams.get("refresh") === "1",
+        preview: url.searchParams.get("view") === "index", verify: url.searchParams.get("view") === "details"
+      });
       else if (req.method === "GET" && /^checks\/[a-f0-9-]{36}$/.test(suffix)) result = service.check(suffix.split("/")[1]);
       else if (req.method === "POST" && ["resolve", "recheck", "cleanup", "refresh", "probe", "check"].includes(suffix)) {
         const body = await deps.readJsonBody(req, 4096);
@@ -30,5 +34,7 @@ export function createDuplicateRuntime(deps) {
     } catch (error) { if (!res.destroyed) deps.sendJson(res, error.statusCode || 503, { error: error.statusCode ? error.message : "重复文件比对暂时不可用，请重试。", code: error.code || "DUPLICATE_UNAVAILABLE" }); }
     return true;
   }
-  return { routeApi, beginStop: service.beginStop, stop: service.stop };
+  // Only group database rows in the worker. Media disks stay idle until a visit.
+  function start() { void service.prewarm?.().catch(() => {}); }
+  return { routeApi, start, beginStop: service.beginStop, stop: service.stop };
 }

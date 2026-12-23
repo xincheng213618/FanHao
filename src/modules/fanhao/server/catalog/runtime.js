@@ -37,6 +37,7 @@ export function createCatalogRuntime(deps) {
   const ltx = deps.ltx ? { ...deps.ltx, remoteMetadata: metadata } : null;
   const ltxService = ltx ? createLtxCatalogService(ltx) : null;
   const clm = deps.clm && ltx ? createClmRuntime({ ...deps.clm, ltx,
+    readActorRevision: () => ltxService.readSnapshotToken().catch(() => null), sendCatalog: createCachedJsonSender(),
     readStoredActors: ltxService.readStoredActors, readJsonBody: deps.readJsonBody, sendJson: deps.sendJson }) : null;
   const prefixRefresh = metadata ? createCodePrefixRefreshRuntime({ ...deps.prefixRefresh, metadata,
     missingActorKeys: clm?.missingActorKeys, readJsonBody: deps.readJsonBody, sendJson: deps.sendJson }) : null;
@@ -160,6 +161,7 @@ export function createCatalogRuntime(deps) {
   return {
     beginStop() { ltxService?.beginStop(); clm?.beginStop(); prefixRefresh?.beginStop(); },
     findIntakeMetadata: ltxService?.findIntakeMetadata,
+    prewarmClm: clm?.prewarm,
     routeApi,
     start,
     async stop() { await Promise.all([ltxService?.stop(), clm?.stop(), prefixRefresh?.stop()]); }

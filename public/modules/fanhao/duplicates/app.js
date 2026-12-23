@@ -35,6 +35,7 @@ let query = initialParams.get("q") || "", total = 0, hasMore = false, loading = 
 let reviewCursor = initialParams.has("review") ? { groupId: initialParams.get("review"), index: 0 } : null;
 let orderedGroups = [];
 let catalog = null;
+let cleaning = false;
 let exportSnapshot = null;
 const groups = new Map(), elements = new Map(), comparisons = new Map(), fileLimits = new Map(), jobs = new Map(), busy = new Set(), errors = new Map(), pollErrors = new Map(), previews = new Map(), pollTimers = new Map(), pollRequests = new Map();
 const legacyReferences = readStored(localStorage, REFERENCES_KEY);
@@ -490,12 +491,37 @@ function updateGroup(group) {
     renderAfterDecision(group.id);
   }
 }
+function renderIndexPreview(page) {
+  const label = page.previouslyChecked ? "上次核对" : "索引预览";
+  $("status").textContent = "正在核对本地文件，完成后会更新统计并开放比对。";
+  $("resultCount").textContent = `${label} · ${count(page.total)} 组候选`;
+  if (page.summary) {
+    renderSummary(page.summary);
+    for (const heading of $("summary").querySelectorAll("span")) heading.prepend(`${label} · `);
+  }
+  if (offset || reviewCursor || reviewFilter !== "all") return;
+  $("groups").replaceChildren(...page.groups.map(group => {
+    const row = node("article", "", "index-preview");
+    row.append(node("strong", group.code), chip(group.partLabel || "未标分卷"), node("span", group.title, "group-title"));
+    return row;
+  }));
+}
 async function readCatalog(request, force) {
   const search = query;
   if (!force && catalog?.query === search && Date.now() - catalog.at < INDEX_CACHE_MS) return catalog;
-  const readPage = start => api(`/api/fanhao/duplicates?${new URLSearchParams({ q: search, offset: String(start), limit: String(INDEX_BATCH_SIZE), ...(force && start === 0 ? { refresh: "1" } : {}) })}`, { signal: request.signal });
+  const readPage = (start, extra = {}) => api(`/api/fanhao/duplicates?${new URLSearchParams({
+    q: search, offset: String(start), limit: String(INDEX_BATCH_SIZE), ...extra
+  })}`, { signal: request.signal });
   const invalidCatalog = () => new Error("候选索引已变化，请重新读取候选。");
-  const first = await readPage(0), count = first?.total, revision = first?.catalogRevision;
+  // A visit rechecks file presence. Only the explicit reload button discards
+  // unchanged database groups. Searches can use the verified snapshot.
+  let first = await readPage(0, force ? { refresh: "1" } : catalog ? {} : { view: "index" });
+  if (first?.availabilityPending) {
+    request.signal.throwIfAborted();
+    if (listRequest === request) renderIndexPreview(first);
+    first = await readPage(0, { view: "details" });
+  }
+  const count = first?.total, revision = first?.catalogRevision;
   if (!Number.isSafeInteger(count) || count < 0) throw invalidCatalog();
   const unique = new Map();
   const addPage = (page, start) => {
@@ -518,7 +544,7 @@ async function readCatalog(request, force) {
   for (let start = INDEX_BATCH_SIZE; start < count; start += INDEX_BATCH_SIZE * 4) {
     if (listRequest === request) $("resultCount").textContent = `已读取 ${unique.size} / ${count} 组，正在核对索引…`;
     const offsets = Array.from({ length: 4 }, (_, index) => start + index * INDEX_BATCH_SIZE).filter(value => value < count);
-    const pages = await Promise.all(offsets.map(readPage));
+    const pages = await Promise.all(offsets.map(start => readPage(start)));
     pages.forEach((page, index) => addPage(page, offsets[index]));
   }
   return { query: search, at: Date.now(), summary: first.summary, groups: [...unique.values()] };
@@ -638,6 +664,7 @@ async function load({ force = false } = {}) {
     request.abort(); // A failed batch may have other page reads in flight.
     if (catalog?.query === query) catalog = null;
     $("summary").hidden = true;
+    $("groups").replaceChildren();
     orderedGroups = [];
     total = 0; hasMore = false; $("status").textContent = error.message || "候选读取失败，请重试。"; $("status").classList.add("error"); $("retry").hidden = false; $("resultCount").textContent = "候选读取失败";
   } finally {
@@ -646,6 +673,7 @@ async function load({ force = false } = {}) {
   }
 }
 function updatePaging() {
+  $("cleanup").disabled = loading || cleaning;
   $("reviewFilter").disabled = loading;
   $("groupSort").disabled = loading;
   $("listPaging").hidden = Boolean(reviewCursor);
@@ -697,7 +725,7 @@ $("cleanup").addEventListener("click", async () => {
   const cleanupQuery = query, cleanupView = view, status = $("cleanupStatus");
   status.textContent = "";
   status.classList.remove("error");
-  $("cleanup").disabled = true; $("cleanup").textContent = "正在检查并清理…";
+  cleaning = true; $("cleanup").disabled = true; $("cleanup").textContent = "正在检查并清理…";
   try {
     const result = await api("/api/fanhao/duplicates/cleanup", { method: "POST", body: { q: cleanupQuery } });
     displayLibraryRefresh(result.libraryRefresh);
@@ -707,7 +735,7 @@ $("cleanup").addEventListener("click", async () => {
     if (catalog) catalog.at = -Infinity;
     if (active && cleanupView === view) await load({ force: true });
   } catch (error) { status.textContent = error.message || "索引清理失败，请重试。"; status.classList.add("error"); }
-  finally { $("cleanup").disabled = false; $("cleanup").textContent = "清理失效索引"; }
+  finally { cleaning = false; $("cleanup").disabled = loading; $("cleanup").textContent = "清理失效索引"; }
 });
 function stepPage(step) {
   if (loading || reviewCursor || !total || (step < 0 ? offset <= 0 : !hasMore)) return;
@@ -719,4 +747,4 @@ $("previous").addEventListener("click", () => stepPage(-1));
 $("next").addEventListener("click", () => stepPage(1));
 window.addEventListener("pagehide", () => { active = false; listRequest?.abort(); stopPolling(); if ($("reviewExport").open) $("reviewExport").close(); });
 window.addEventListener("pageshow", (event) => { if (event.persisted) { active = true; load(); } });
-load({ force: true });
+load();

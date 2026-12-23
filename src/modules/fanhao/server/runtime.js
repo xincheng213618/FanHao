@@ -51,6 +51,8 @@ export function createFanhaoRuntime(deps) {
     // this outside the broad eager-prewarm gate makes the default landing page
     // responsive without delaying the HTTP listener.
     library.prewarmPeopleIndexCovers();
+    duplicates?.start();
+    catalog.prewarmClm?.();
     intake?.start();
     // The remaining response-cache warmups are optional and substantially
     // broader, so normal startup keeps them disabled.

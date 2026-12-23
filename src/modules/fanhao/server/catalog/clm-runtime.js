@@ -4,6 +4,7 @@ import { openClmCatalogStore } from "./clm-catalog-store.js";
 import { createClmCaptureService } from "./clm-capture-service.js";
 import { createLtxCatalogService } from "./ltx-catalog-service.js";
 import { workCodePrefix } from "../works/work-code-prefix.js";
+import { connectionRevision, databaseFileRevision } from "../library/database-revision.js";
 
 const emptyArchive = { totalStored: 0, totalStoredWorks: 0, warnings: [] };
 
@@ -102,10 +103,19 @@ export function loadClmCatalogSnapshot(databaseFile, catalogSources = {}) {
   };
 }
 
-export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActors, readJsonBody, sendJson, requireTrustedNetworkPage,
+export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActors, readActorRevision, readJsonBody, sendJson, sendCatalog = sendJson, requireTrustedNetworkPage,
   createCapture = createClmCaptureService }) {
   const capture = createCapture({ databaseFile, profileDir });
+  let warming;
   const catalog = createLtxCatalogService({ ...ltx, snapshotPath: databaseFile, readStoredActors,
+    // Both the archive and the actor fallback may be replaced outside this process.
+    readSourceRevision() {
+      return Promise.all([databaseFileRevision(`${databaseFile}-wal`, true), readActorRevision?.()]);
+    },
+    getLibraryStamp() {
+      // Include edits to local files and probe data, even between library scans.
+      return JSON.stringify([ltx.getLibraryStamp?.(), connectionRevision(ltx.getDb?.())]);
+    },
     loadCatalogSnapshot: () => loadClmCatalogSnapshot(databaseFile, ltx) });
 
   async function routeApi(req, res, url) {
@@ -151,7 +161,7 @@ export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActo
       // Keep the per-visit recheck, but allow the page to render the index first.
       if (read) {
         const view = url.searchParams.get("refresh") === "1" ? null : url.searchParams.get("view");
-        sendJson(res, 200, await catalog.read({ refresh: true, view }));
+        sendCatalog(res, 200, await catalog.read({ refresh: true, view }));
       }
       else sendJson(res, 200, await catalog.readLocalMedia(url.searchParams.get("code"), { allowPartial: url.searchParams.get("partial") === "1" }));
     } catch (error) {
@@ -166,6 +176,10 @@ export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActo
   }
 
   return {
+    prewarm() {
+      // Prepare database metadata only. A missing or busy store is retried on demand.
+      warming ??= catalog.read({ refresh: true, view: "index" }).then(() => {}, () => {});
+    },
     async missingActorKeys(prefix) {
       const keys = new Set();
       try {
@@ -180,6 +194,6 @@ export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActo
     },
     routeApi,
     beginStop() { capture.beginStop(); catalog.beginStop(); },
-    async stop() { await Promise.all([capture.stop(), catalog.stop()]); }
+    async stop() { await Promise.all([capture.stop(), catalog.stop(), warming]); }
   };
 }

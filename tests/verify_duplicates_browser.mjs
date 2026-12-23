@@ -35,6 +35,39 @@ function snapshot(record) {
   if (record.reads >= 2 && !record.holdOpen) return { ...job, status: "complete", progressBytes: job.totalBytes, files: jobFiles(group, "hashed"), matches: [{ fileIds: group.files.slice(0, 2).map((file) => file.id), bytes: size }], finishedAt: new Date().toISOString() };
   return { ...job, progressBytes: size, files: jobFiles(group, "hashing") };
 }
+async function verifyIndexPreview(browser, address) {
+  const tab = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const gate = Promise.withResolvers(), requests = [];
+  try {
+    await tab.route("**/api/fanhao/duplicates?*", async route => {
+      const url = new URL(route.request().url());
+      const view = url.searchParams.get("view");
+      requests.push(view);
+      if (view === "index") {
+        await route.fulfill({ json: { availabilityPending: true, summary, total: 21,
+          groups: [{ code: "TEST-999", title: "待核对".repeat(50), partLabel: "未标分卷" }] } });
+        return;
+      }
+      await gate.promise;
+      await route.fulfill({ json: { offset: 0, summary: { ...summary, candidateGroups: 1 }, total: 1, groups: [sourceGroups[0]] } });
+    });
+    await tab.goto(address);
+    await tab.locator(".index-preview").waitFor();
+    assert.match(await tab.locator("#summary").textContent(), /索引预览/);
+    assert.match(await tab.locator("#status").textContent(), /核对本地文件/);
+    assert.equal(await tab.locator("#groups button, .duplicate-group, .file-card").count(), 0);
+    assert.equal(await tab.locator("#cleanup").isDisabled(), true);
+    assert.equal(await tab.locator("#openReviewExport").isDisabled(), true);
+    assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    gate.resolve();
+    await tab.locator(".duplicate-group").waitFor();
+    assert.deepEqual(requests, ["index", "details"], "every new visit checks current filesystem availability after the preview");
+    assert.equal(await tab.locator(".index-preview").count(), 0);
+    assert.equal(await tab.locator("#cleanup").isDisabled(), false);
+    assert.doesNotMatch(await tab.locator("#summary").textContent(), /索引预览/);
+    assert.equal(await tab.locator("#openReviewExport").isDisabled(), false);
+  } finally { gate.resolve(); await tab.close(); }
+}
 async function verifyCatalogRecovery(browser, address) {
   const tab = await browser.newPage();
   try {
@@ -252,6 +285,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const errors = [], remoteImages = []; page.on("pageerror", (error) => errors.push(error.message)); page.on("request", (request) => { if (request.resourceType() === "image") remoteImages.push(request.url()); });
   const address = `http://127.0.0.1:${server.address().port}/fanhao/duplicates`;
+  await verifyIndexPreview(browser, address);
   await verifyCatalogRecovery(browser, address);
   await verifyProgressRecovery(browser, address);
   const screenshotIndex = process.argv.indexOf("--screenshots"), screenshotDir = screenshotIndex >= 0 ? path.resolve(process.argv[screenshotIndex + 1]) : null;
@@ -690,7 +724,7 @@ try {
   }
   await page.goto(address); await group("g0").waitFor();
   assert(requests.some(({ url }) => url.pathname === "/api/fanhao/duplicates" && url.searchParams.get("offset") === "50"), "global ordering must load metadata beyond the first API batch");
-  assert(requests.some(({ url }) => url.pathname === "/api/fanhao/duplicates" && url.searchParams.get("refresh") === "1"), "initial page loading must request current filesystem availability");
+  assert(requests.some(({ url }) => url.pathname === "/api/fanhao/duplicates" && url.searchParams.get("view") === "index"), "open the index first without forcing a database rebuild");
   await group("g0").getByRole("button", { name: "忽略本组", exact: true }).click();
   const listParams = () => new URL(page.url()).searchParams;
   for (const [number, first] of [[2, "g21"], [3, "g41"], [4, "g0"]]) {

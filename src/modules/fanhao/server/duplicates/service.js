@@ -5,6 +5,7 @@ import { Worker } from "node:worker_threads";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 import { checkDuplicateAvailability } from "./availability.js";
+import { databaseFileRevision } from "../library/database-revision.js";
 
 const failure = (message, statusCode = 409, code = "DUPLICATE_CHANGED") => Object.assign(new Error(message), { statusCode, code });
 const normalized = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
@@ -37,32 +38,45 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
   let missingRevision = 0;
   const unavailable = () => failure("重复文件索引暂时不可用，请重试。", 503, "DUPLICATE_UNAVAILABLE");
   const accepting = () => { if (closing) throw unavailable(); };
-  async function snapshot({ refresh = false } = {}) {
+  // File presence expires independently of the database. Keep the grouped
+  // rows (including missing files) so the next check can find restorations.
+  async function snapshot({ refresh = false, indexOnly = false, verify = false } = {}) {
     accepting();
     // Upgrade a pending cache lookup, but share a worker already rebuilding it.
     if (refresh) cached = null;
-    if (pending) return pending;
+    else if (verify && cached) cached.at = 0;
+    if (pending) {
+      if (indexOnly && pending.preview) return pending.preview;
+      if (indexOnly || !pending.indexOnly) return pending.task;
+      await pending.task;
+      return snapshot({ refresh, verify });
+    }
     // A timed-out worker can still be unwinding native I/O.
     if (workerOwner) throw unavailable();
     const task = (async () => {
-      const stamps = await Promise.all([dbPath, `${dbPath}-wal`].map(async file => {
-        try { const stat = await fs.stat(file); return `${stat.size}:${stat.mtimeMs}`; }
-        catch (error) { if (file !== dbPath && error.code === "ENOENT") return ""; throw error; }
-      }));
+      const stamps = await Promise.all([databaseFileRevision(dbPath), databaseFileRevision(`${dbPath}-wal`, true)]);
       accepting();
       const key = stamps.join("|");
-      if (cached?.key === key && Date.now() - cached.at < cacheMs) return cached.value;
-      const snapshot = snapshotLoader ? await snapshotLoader() : await readWorkerSnapshot();
+      const prior = cached?.key === key ? cached : null;
+      if (indexOnly && prior) return { ...prior.value, previewOnly: true };
+      if (prior?.at && Date.now() - prior.at < cacheMs) return prior.value;
+      if (prior) pending.preview = { ...prior.value, previewOnly: true };
+      const snapshot = snapshotLoader ? await snapshotLoader() : await readWorkerSnapshot(indexOnly, prior?.value);
+      accepting();
+      if (indexOnly) {
+        cached = { key, value: snapshot };
+        return { ...snapshot, previewOnly: true };
+      }
       const value = { ...snapshot, revision: crypto.randomUUID() };
-      accepting(); cached = { key, at: Date.now(), value }; return value;
+      cached = { key, at: Date.now(), value }; return value;
     })();
-    pending = task;
-    try { return await task; } finally { if (pending === task) pending = null; }
+    pending = { task, indexOnly };
+    try { return await task; } finally { if (pending?.task === task) pending = null; }
   }
 
-  function readWorkerSnapshot() {
+  function readWorkerSnapshot(indexOnly, index) {
     return new Promise((resolve, reject) => {
-      const worker = workerFactory({ workerData: { dbPath, roots } });
+      const worker = workerFactory({ workerData: { dbPath, roots, indexOnly, index } });
       let result, terminating = false, resolveExit;
       const exited = new Promise(resolve => { resolveExit = resolve; });
       const owner = { exited, terminate };
@@ -142,10 +156,17 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
       catch (error) { if (error.code !== "ENOENT" || !await rootOnline(record.row)) removeMissing(key); else record.at = Date.now(); }
     }
   }
-  async function list({ q = "", offset = 0, limit = 20, refresh = false } = {}) {
+  async function list({ q = "", offset = 0, limit = 20, refresh = false, preview = false, verify = false } = {}) {
     const query = String(q).normalize("NFKC").trim().toLowerCase();
     if (query.length > 120 || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw failure("搜索或分页参数无效。", 400, "DUPLICATE_QUERY_INVALID");
-    const value = await snapshot({ refresh });
+    const value = await snapshot({ refresh, indexOnly: preview && !refresh && offset === 0, verify: verify && offset === 0 });
+    if (value.previewOnly) {
+      // No file handles, action IDs or definitive totals until the disk pass.
+      const index = buildPageIndex(value, query);
+      return { availabilityPending: true, previouslyChecked: Boolean(value.revision),
+        summary: index.summary, total: index.groups.length,
+        groups: index.groups.slice(0, Math.min(limit, 10)).map(({ code, partLabel, title }) => ({ code, partLabel, title })) };
+    }
     await restoreMissing(value);
     const catalogRevision = `${value.revision}:${missingRevision}`;
     // Keep only the latest query per snapshot. Probes can change without a
@@ -432,9 +453,12 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     beginStop();
     const owner = workerOwner;
     owner?.terminate();
-    const tasks = [owner?.exited, pending, checkOwner?.task, probeTask, recheckTask].filter(Boolean); let timer;
+    const tasks = [owner?.exited, pending?.task, checkOwner?.task, probeTask, recheckTask].filter(Boolean); let timer;
     try { await Promise.race([Promise.allSettled(tasks), new Promise((_, reject) => { timer = setTimeout(() => reject(failure("比对读取尚未结束。", 503, "DUPLICATE_STOP_INCOMPLETE")), stopTimeoutMs); })]); }
     finally { clearTimeout(timer); }
   }
-  return { list, resolve, recheck, cleanup, refresh, probe, startCheck, check, cancel, beginStop, stop };
+  function prewarm() {
+    return snapshot({ indexOnly: true }).then(() => {});
+  }
+  return { list, prewarm, resolve, recheck, cleanup, refresh, probe, startCheck, check, cancel, beginStop, stop };
 }
