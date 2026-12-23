@@ -1,10 +1,10 @@
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-8c8fbe0d7bed";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-2c92feb6e13b";
 import { formatNumber } from "../../../../js/format.js";
-import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-8c8fbe0d7bed";
-import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-8c8fbe0d7bed";
-import { workCollectionPath } from "./collection-request.js?v=assets-8c8fbe0d7bed";
-import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-8c8fbe0d7bed";
+import { openMobileActionSheet } from "../../../../js/mobile-action-sheet.js?v=assets-2c92feb6e13b";
+import { createWorkListState } from "../../../../js/work-filtering.js?v=assets-2c92feb6e13b";
+import { workCollectionPath } from "./collection-request.js?v=assets-2c92feb6e13b";
+import { createFavoriteFolderFeature } from "./favorite-folders.js?v=assets-2c92feb6e13b";
 
 const FAVORITE_BATCH_LIMIT = 500;
 const QUERY_LIMIT = 120;

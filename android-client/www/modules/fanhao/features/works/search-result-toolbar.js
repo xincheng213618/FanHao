@@ -1,6 +1,6 @@
-import { BROWSE_SORTS, browseFilterLabel, browseSettings, isDenseGrid, setDenseGrid } from "../../../../js/work-browse.js?v=assets-8c8fbe0d7bed";
-import { openFanhaoSheet } from "../../sheet.js?v=assets-8c8fbe0d7bed";
-import { openBrowseFilters } from "./browse-filter-sheet.js?v=assets-8c8fbe0d7bed";
+import { BROWSE_SORTS, browseFilterLabel, browseSettings, isDenseGrid, setDenseGrid } from "../../../../js/work-browse.js?v=assets-2c92feb6e13b";
+import { openFanhaoSheet } from "../../sheet.js?v=assets-2c92feb6e13b";
+import { openBrowseFilters } from "./browse-filter-sheet.js?v=assets-2c92feb6e13b";
 
 export function mountSearchResultToolbar({ container, view, params, showView, defaultSort, results }) {
   const settings = browseSettings(view, params, defaultSort);

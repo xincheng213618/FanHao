@@ -1,4 +1,4 @@
-import { normalizeAuthorAccountStatus } from "../shared.js?v=assets-8c8fbe0d7bed";
+import { normalizeAuthorAccountStatus } from "../shared.js?v=assets-2c92feb6e13b";
 
 let authorStatusDescriptionSerial = 0;
 

@@ -1,8 +1,8 @@
-import { postJson } from "../../../../js/api.js?v=assets-8c8fbe0d7bed";
+import { postJson } from "../../../../js/api.js?v=assets-2c92feb6e13b";
 import { updateCachedWorkDetail } from "./detail-cache.js";
 import { accountChangedError, captureAccountOwner, isAccountOwnerCurrent } from "../../../../js/account-owner.js";
-import { openFanhaoSheet } from "../../sheet.js?v=assets-8c8fbe0d7bed";
-import { favoriteToggleBody, syncFavoriteButton } from "./favorite-folders.js?v=assets-8c8fbe0d7bed";
+import { openFanhaoSheet } from "../../sheet.js?v=assets-2c92feb6e13b";
+import { favoriteToggleBody, syncFavoriteButton } from "./favorite-folders.js?v=assets-2c92feb6e13b";
 export function createWorkActions(deps) {
   const {
     detailErrorMessage,
