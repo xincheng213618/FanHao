@@ -65,6 +65,18 @@ function codesIn(value) {
   for (let code of extractWorkCodes(`${codeText} `)) {
     const split = /^(3DSVR|CW3D2D?BD|MCB3D(?:BD)?|S2M(?:BD)?|T28|T38|TH101|KIN8|GACHI|C0930|H0930|H4610|RED|GEDO|CZ|N|K|SE)-([A-Z]?\d+)-0*([1-9]\d?)$/i.exec(code);
     if (split) code = extractWorkCodes(`${split[1]}-${split[2]} `)[0] || code;
+    // A single compiled pattern handles the common alphabetic prefix and
+    // decimal number. Keep the special supplier and composite grammars below.
+    const ordinary = /^([A-Z]+)-(\d+)$/.exec(code);
+    if (ordinary && ordinary[1] !== "HEYZO") {
+      const digits = ordinary[2].replace(/^0+/, "");
+      for (const match of codeText.matchAll(/(?<![A-Z])([A-Z]+)[-_.\s]*(\d+)(?![A-Z0-9])/gi)) {
+        if (match[1].toUpperCase() === ordinary[1] && match[2].replace(/^0+/, "") === digits) {
+          candidates.push({ code, start: match.index, end: match.index + match[0].length });
+        }
+      }
+      continue;
+    }
     const pattern = new RegExp(`(?<![A-Z])${codePattern(code)}(?![A-Z0-9])`, "gi");
     for (const match of codeText.matchAll(pattern)) candidates.push({ code, start: match.index, end: match.index + match[0].length });
   }

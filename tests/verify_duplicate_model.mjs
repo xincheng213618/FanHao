@@ -150,6 +150,12 @@ check("known overlapping aliases do not create multiple codes", () => {
   group("XXX-AV-1234.mp4", "XXX_AV_1234.mkv", "XXX-AV-1234");
   group("Tokyo-Hot-n1234.mp4", "N1234.mkv", "N-1234");
 });
+check("ordinary numbers preserve part positions, padding and token boundaries", () => {
+  group("abc_00123-1.mp4", "ABC-123-01.mkv", "ABC-123", "1");
+  group("ABC-123_aBC-000123-1.mp4", "ABC-123-01.mp4", "ABC-123", "1");
+  group("NO.2_abC-123-1.mp4", "ABC123-01.mp4", "ABC-123", "1");
+  assert.equal(buildDuplicateGroups([row("ABC-123-01_XABC-123-01.mp4"), row("ABC-123-1.mkv")]).groups.length, 0);
+});
 check("FC2 aliases and zero-padding preserve identity", () => {
   group("FC2-PPV-01234567.mp4", "fc2_1234567.mkv", "FC2-PPV-1234567");
   group("FC2-1234567U.mp4", "FC2-PPV-1234567UC.mkv", "FC2-PPV-1234567");
