@@ -1,25 +1,25 @@
-import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-2c92feb6e13b";
-import { fetchJson } from "./js/api.js?v=assets-2c92feb6e13b";
+import { CLIENT_VERSION, DEFAULT_UPDATE_URLS, DEFAULT_URL, LAST_VIEW_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY, STORAGE_KEY, THEME_STORAGE_KEY } from "./js/config.js?v=assets-bb5b49de7182";
+import { fetchJson } from "./js/api.js?v=assets-bb5b49de7182";
 import { installServerAuthentication, loginToServer, registerServerAuthentication } from "./js/server-auth.js";
 import { createAccountSettings } from "./js/account-settings.js";
 import { accountLoginMessage, isServerAuthenticationError, requiresUserAccount } from "./js/account-access.js";
-import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-2c92feb6e13b";
-import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-2c92feb6e13b";
-import { getElements } from "./js/dom.js?v=assets-2c92feb6e13b";
-import { installBottomLayout } from "./js/bottom-layout.js?v=assets-2c92feb6e13b";
-import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-2c92feb6e13b";
+import { cacheAgeText, captureCachedJsonFence, clearCachedData, clearCachedImages, clearCachedResponses, getCacheStats, isCachedJsonFenceCurrent, readCachedJson, writeCachedJson } from "./js/cache.js?v=assets-bb5b49de7182";
+import { androidModuleFallbackCatalog, loadAndroidModules, mergeAndroidModuleCatalog, prepareAndroidModuleImports } from "./js/android-module-registry.js?v=assets-bb5b49de7182";
+import { getElements } from "./js/dom.js?v=assets-bb5b49de7182";
+import { installBottomLayout } from "./js/bottom-layout.js?v=assets-bb5b49de7182";
+import { createSettingsDialogFocus } from "./js/settings-dialog-focus.js?v=assets-bb5b49de7182";
 import { accountPayloadOwner, captureAccountOwner, isAccountOwnerCurrent, prepareAccountOwner } from "./js/account-owner.js";
 import { formatBytes, formatCompact, formatNumber, normalizeUrl } from "./js/format.js";
-import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-2c92feb6e13b";
-import { createMediaViewer } from "./js/media-viewer.js?v=assets-2c92feb6e13b";
-import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-2c92feb6e13b";
-import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-2c92feb6e13b";
+import { absoluteUrl, loadPreviewImage } from "./js/image.js?v=assets-bb5b49de7182";
+import { createMediaViewer } from "./js/media-viewer.js?v=assets-bb5b49de7182";
+import { loadModuleCatalog, renderAndroidModuleNavigation } from "./js/module-navigation.js?v=assets-bb5b49de7182";
+import { clearRecentContent, readRecentContent, recordRecentContent } from "./js/recent-content.js?v=assets-bb5b49de7182";
 import { createSearchHistory } from "./js/search-history.js";
-import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-2c92feb6e13b";
-import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-2c92feb6e13b";
-import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-2c92feb6e13b";
-import { normalizeBrowseFilter, normalizeBrowseSort } from "./js/work-browse.js?v=assets-2c92feb6e13b";
-import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-2c92feb6e13b";
+import { canonicalShortVideoViewParams } from "./js/short-video-route-contract.js?v=assets-bb5b49de7182";
+import { normalizeMediaTrail } from "./js/media-navigation-state.js?v=assets-bb5b49de7182";
+import { createChannelHistoryState } from "./js/channel-history-state.js?v=assets-bb5b49de7182";
+import { normalizeBrowseFilter, normalizeBrowseSort } from "./js/work-browse.js?v=assets-bb5b49de7182";
+import { closeMobileActionSheet } from "./js/mobile-action-sheet.js?v=assets-bb5b49de7182";
 
 const els = getElements();
 const bottomLayout = installBottomLayout({ nav: els.bottomNavBar });
@@ -67,6 +67,7 @@ window.addEventListener("fanhaoAccountOwnerChanged", (event) => {
   accountReloadPending = true;
   // A fresh page also discards module-specific prefetches, playback closures and
   // navigation snapshots. Shared images/media and the current route stay intact.
+  if (window.history?.state?.settingsOpen) replaceCurrentHistory();
   window.location.reload();
 });
 let connectionAttempt = 0;
@@ -125,7 +126,7 @@ const FAST_PHOTO_IMAGE_STEP = 160;
 const FAST_MANGA_IMAGE_LIMIT = 600;
 const FAST_MANGA_IMAGE_STEP = 80;
 const initialViewState = readInitialViewState();
-const initialSettingsRequested = Boolean(initialViewState.settingsRequested);
+const initialSettingsRequested = initialViewState.settingsRequested;
 let library = null;
 let homePeoplePreviewDirty = false;
 let libraryLoadPromise = null;
@@ -201,7 +202,7 @@ const FEED_VIEWS = new Set(["works", "rankings", "categories", "codePrefixes", "
 
 function readInitialViewState() {
   const state = readViewStateFromHash() || readLastViewState();
-  if (state.view === "settings") return { view: "tools", params: {}, settingsRequested: true };
+  if (state.view === "settings") return { view: "tools", params: {}, settingsRequested: state.params.section || "settings" };
   return state.view === "channel" && normalizeChannelMode(state.params?.mode) === "western"
     ? { view: "people", params: { scope: "western" } }
     : state;
@@ -435,12 +436,13 @@ function readViewStateFromHash(hash = window.location.hash) {
 
   const [rawView, rawQuery = ""] = raw.split("?");
   const view = decodeURIComponent(rawView || "");
-  if (view !== "settings" && !RESTORABLE_VIEWS.has(view)) return null;
+  if (["account", "settings", "storage"].includes(view)) return { view: "settings", params: { section: view } };
+  if (!RESTORABLE_VIEWS.has(view)) return null;
 
   const params = Object.fromEntries(new URLSearchParams(rawQuery));
   if (view === "photoDetail") delete params.browseToken;
   const cleanParams = sanitizeViewParams(view, params);
-  if (view !== "settings" && !shouldRememberView(view, cleanParams)) return null;
+  if (!shouldRememberView(view, cleanParams)) return null;
   return { view, params: cleanParams };
 }
 
@@ -676,12 +678,12 @@ async function updateCacheStatus() {
 
 function renderCacheMetrics(stats) {
   const empty = !stats || !stats.count;
-  if (els.cacheBytes) els.cacheBytes.textContent = empty ? "0 B" : formatBytes(stats.bytes);
+  if (els.cacheBytes) els.cacheBytes.textContent = empty ? "0 B" : formatStorageMetricBytes(stats.bytes);
   if (els.cacheResponseCount) {
-    els.cacheResponseCount.textContent = empty ? "0 项" : `${formatNumber(stats.responseCount)} 项 · ${formatBytes(stats.responseBytes)}`;
+    els.cacheResponseCount.textContent = !stats?.responseCount ? "0 项" : `${formatNumber(stats.responseCount)} 项 · ${formatStorageMetricBytes(stats.responseBytes)}`;
   }
   if (els.cacheImageCount) {
-    els.cacheImageCount.textContent = empty ? "0 张" : `${formatNumber(stats.imageCount)} 张 · ${formatBytes(stats.imageBytes)}`;
+    els.cacheImageCount.textContent = !stats?.imageCount ? "0 张" : `${formatNumber(stats.imageCount)} 张 · ${formatStorageMetricBytes(stats.imageBytes)}`;
   }
   if (els.cacheUpdated) els.cacheUpdated.textContent = empty ? "-" : cacheAgeText(stats.latestUpdatedAt);
 }
@@ -1482,7 +1484,6 @@ async function connectToServer(value, password = "") {
   connectionPending = true;
   connectionPendingUrl = requestedUrl;
   els.serverUrl.value = requestedUrl;
-  if (!els.settingsOverlay?.hidden && accountSettingsServer !== requestedUrl) refreshAccountSettings();
   syncConnectionControls();
   try {
     registerServerAuthentication(requestedUrl);
@@ -1528,13 +1529,9 @@ async function connectToServer(value, password = "") {
 
 function showAccountLogin(serverUrl, state) {
   els.serverUrl.value = serverUrl;
-  const alreadyOpen = !els.settingsOverlay?.hidden;
-  showSettings({ section: "account" });
-  if (alreadyOpen) {
-    refreshAccountSettings();
-    document.getElementById("accountSettingsRoot")?.scrollIntoView({ block: "start" });
-  }
-  setStatus(accountLoginMessage(state), "error");
+  const notice = accountLoginMessage(state);
+  showSettings({ section: "account", serverUrl, notice });
+  setStatus(notice, "error");
 }
 
 function openInLibrary(target = {}) {
@@ -1875,8 +1872,7 @@ function loadDashboard(bootReady = null) {
     if (isCurrent()) {
       libraryLoadPromise = null;
       syncConnectionControls();
-      // Opening Settings reads the metrics. Refresh them here only while visible.
-      if (els.settingsOverlay && !els.settingsOverlay.hidden) void updateCacheStatus();
+      if (els.settingsOverlay?.dataset?.page === "storage") void updateCacheStatus();
     }
   });
   libraryLoadPromise = request;
@@ -2080,33 +2076,44 @@ function isSettingsFocusOwnerCurrent(owner) {
 
 function showSettings(options = {}) {
   if (!els.settingsOverlay) return;
-  const accountGroup = els.settingsPanel?.querySelector(".settings-account-group");
-  if (accountGroup && (els.settingsOverlay.hidden || options.section === "account")) accountGroup.open = options.section === "account";
-  if (!els.settingsOverlay.hidden) return;
-  closingSettingsSession = null;
-  els.settingsOverlay.hidden = false;
-  document.body.classList.add("settings-open");
-  settingsDialogFocus.open({ trigger: options.trigger || document.activeElement, focusTarget: () => {
-    const target = options.section === "storage" ? els.settingsPanel?.querySelector(".storage-settings-group")
-      : options.section === "account" ? els.settingsPanel?.querySelector(".settings-account-group") : null;
-    if (!target) return els.settingsCloseButton;
-    target.scrollIntoView({ block: "start" });
-    if (els.settingsPanel) els.settingsPanel.scrollTop = Math.max(0, els.settingsPanel.scrollTop - 66);
-    const heading = target.querySelector(".settings-group-title");
-    heading?.setAttribute("tabindex", "-1");
-    return heading || els.settingsCloseButton;
-  } });
-  refreshAccountSettings();
-  els.profileSettingsButton?.setAttribute("aria-expanded", "true");
-  updateStorageStatus();
-  updateServiceHealth();
-  renderAndroidUpdateState({ version: androidVersionInfo });
-  if (!options.skipHistory && !window.history.state?.settingsOpen) {
+  const section = ["account", "storage"].includes(options.section) ? options.section : "settings";
+  const titles = { account: "用户中心", settings: "设置", storage: "存储与缓存" };
+  const previous = els.settingsOverlay.dataset.page;
+  const serverUrl = options.serverUrl || activeUrl;
+  if (section === "account") {
+    els.accountLoginNotice.textContent = options.notice || "";
+    els.accountLoginNotice.hidden = !options.notice;
+  }
+  if (previous === section && (section !== "account" || accountSettingsServer === serverUrl)) return;
+  if (pendingAppConfirmation) settleAppConfirmation(false);
+  if (!options.skipHistory && previous !== section) {
     rememberCurrentScrollInHistory();
     window.history.pushState({
       ...routeHistoryState(currentView, currentViewParams),
-      settingsOpen: true
-    }, "", viewRouteHash(currentView, currentViewParams));
+      settingsOpen: true, settingsSection: section, settingsParent: previous,
+      ...(section === "account" && options.serverUrl ? { accountServer: serverUrl, accountNotice: options.notice } : {})
+    }, "", currentView === "tools" ? `#${section}` : viewRouteHash(currentView, currentViewParams));
+  }
+
+  closingSettingsSession = null;
+  els.settingsOverlay.dataset.page = section;
+  els.settingsTitle.textContent = titles[section];
+  for (const group of els.settingsPages) group.hidden = group.dataset.settingsPage !== section;
+  els.settingsOverlay.hidden = false;
+  document.body.classList.add("settings-open");
+  els.settingsPanel.scrollTop = 0;
+  const trigger = options.trigger || settingsDialogFocus.current()?.trigger || document.activeElement;
+  settingsDialogFocus.open({ trigger });
+  els.profileSettingsButton?.setAttribute("aria-expanded", String(section === "settings"));
+
+  if (section === "account") refreshAccountSettings(serverUrl);
+  else {
+    destroyAccountSettings();
+    if (section === "storage") void updateStorageStatus();
+    else {
+      updateServiceHealth();
+      renderAndroidUpdateState({ version: androidVersionInfo });
+    }
   }
 }
 
@@ -2115,7 +2122,9 @@ function hideSettingsSurface(options = {}) {
   if (!els.settingsOverlay || els.settingsOverlay.hidden) return null;
   if (pendingAppConfirmation) settleAppConfirmation(false);
   const session = settingsDialogFocus.hide();
+  destroyAccountSettings();
   els.settingsOverlay.hidden = true;
+  delete els.settingsOverlay.dataset.page;
   document.body.classList.remove("settings-open");
   els.profileSettingsButton?.setAttribute("aria-expanded", "false");
   return session;
@@ -2124,8 +2133,10 @@ function hideSettingsSurface(options = {}) {
 function closeSettings(options = {}) {
   if (!els.settingsOverlay || els.settingsOverlay.hidden) return;
   const shouldRestoreHistory = !options.skipHistory && Boolean(window.history.state?.settingsOpen);
-  // Hide immediately so Android Back and the close button never leave the
-  // settings sheet visible while WebView history dispatches asynchronously.
+  if (shouldRestoreHistory && window.history.state.settingsParent) {
+    window.history.back();
+    return;
+  }
   const session = hideSettingsSurface({ preserveSession: true });
   if (shouldRestoreHistory) {
     closingSettingsSession = session;
@@ -2302,7 +2313,7 @@ function routeHistoryState(view, params = {}, scrollY = currentScrollY()) {
 }
 
 function rememberCurrentScrollInHistory() {
-  if (window.history.state?.marker !== HISTORY_MARKER) return;
+  if (window.history.state?.marker !== HISTORY_MARKER || window.history.state.settingsOpen) return;
   const state = { ...window.history.state };
   const view = state.view === "settings" || RESTORABLE_VIEWS.has(state.view) ? state.view : currentView;
   const params = sanitizeViewParams(view, state.params || {});
@@ -2333,7 +2344,8 @@ function restoreFromHistoryState(historyState) {
       showView(settingsBaseView, settingsBaseParams, { skipHistory: true,
         channelRange: historyState?.channelRange, worksRange: historyState?.worksRange });
     }
-    showSettings({ skipHistory: true });
+    showSettings({ skipHistory: true, section: legacySettingsRoute ? hashState?.params?.section : historyState.settingsSection,
+      serverUrl: historyState?.accountServer, notice: historyState?.accountNotice });
     return;
   }
   const settingsSession = settingsDialogFocus.current() || closingSettingsSession;
@@ -2889,7 +2901,7 @@ function setActiveBottom(name = currentView) {
   if (els.profileSettingsButton) {
     const profileActive = currentView === "tools";
     els.profileSettingsButton.hidden = !profileActive;
-    els.profileSettingsButton.setAttribute("aria-expanded", profileActive && !els.settingsOverlay?.hidden ? "true" : "false");
+    els.profileSettingsButton.setAttribute("aria-expanded", profileActive && els.settingsOverlay?.dataset?.page === "settings" ? "true" : "false");
   }
 }
 
@@ -3469,21 +3481,25 @@ applyTheme(themePreference);
 replaceCurrentHistory();
 
 els.profileSettingsButton?.addEventListener("click", (event) => showSettings({ trigger: event.currentTarget }));
-function refreshAccountSettings() {
+function destroyAccountSettings() {
+  accountSettings?.destroy();
+  accountSettings = null;
+  accountSettingsServer = "";
+}
+
+function refreshAccountSettings(serverUrl) {
   const root = document.getElementById("accountSettingsRoot");
   if (!root) return;
-  const serverUrl = normalizeUrl(els.serverUrl.value || activeUrl);
+  destroyAccountSettings();
   accountSettingsServer = serverUrl;
-  accountSettings?.destroy();
+  els.accountServer.textContent = `当前服务 · ${new URL(serverUrl).host}`;
   accountSettings = createAccountSettings(root, {
     serverUrl,
     onSignedIn: () => connectToServer(serverUrl),
     onSignedOut: () => { setStatus("已退出用户账号，可重新登录或注册。"); }
   });
 }
-els.serverUrl?.addEventListener("change", refreshAccountSettings);
 els.settingsCloseButton?.addEventListener("click", () => closeSettings());
-els.settingsBackdrop?.addEventListener("click", () => closeSettings());
 els.settingsOverlay?.addEventListener("keydown", settingsDialogFocus.trap);
 els.appConfirmBackdrop?.addEventListener("click", () => settleAppConfirmation(false));
 els.appConfirmCancelButton?.addEventListener("click", () => settleAppConfirmation(false));
@@ -3935,7 +3951,7 @@ async function bootApp() {
       revealLibrary(true);
       void refreshModuleCatalog(activeUrl, { promptForAccount: !currentViewUsesLibrary() });
       void checkAndroidUpdate({ silent: true });
-      if (initialSettingsRequested && currentView === "tools" && els.settingsOverlay?.hidden) showSettings({ skipHistory: true });
+      if (initialSettingsRequested && currentView === "tools" && els.settingsOverlay?.hidden) showSettings({ section: initialSettingsRequested });
       return;
     }
 

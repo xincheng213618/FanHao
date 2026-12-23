@@ -26,8 +26,7 @@ function element() {
   return { value: "", hidden: false, textContent: "", innerHTML: "", children: [], listeners: {},
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
-    addEventListener(name, handler) { this.listeners[name] = handler; }, setAttribute() {},
-    scrollIntoView() { this.scrolled = true; } };
+    addEventListener(name, handler) { this.listeners[name] = handler; }, setAttribute() {} };
 }
 
 const LIBRARY_CACHE_PATH = "/api/library";
@@ -40,7 +39,6 @@ const libraryRequestPath = (revision = "") => `${LIBRARY_CACHE_PATH}?peopleRevis
 
 function shell(options = {}) {
   const calls = { status: [], connection: [], registered: [], login: [], settings: [], panels: [], rendered: [], written: [], invalidated: [], read: [], fetched: [] };
-  const root = element();
   const snapshot = { people: [{ id: "cached-person" }], totals: { people: 1 } };
   const cacheRecords = new Map(Object.entries(options.cacheRecords || {}));
   if (options.cached) cacheRecords.set(LIBRARY_CACHE_PATH, { payload: snapshot, updatedAt: 1 });
@@ -64,11 +62,11 @@ function shell(options = {}) {
   const fetch = options.fetchJson || (async () => ({ required: true, authenticated: false, accountLoginRequired: true }));
   const c = {
     URL, queueMicrotask, accountLoginMessage, isServerAuthenticationError, requiresUserAccount,
-    activeUrl: "http://current.example", accountSettingsServer: "", connectionAttempt: 0, connectionPending: false, connectionPendingUrl: "",
+    activeUrl: "http://current.example", connectionAttempt: 0, connectionPending: false, connectionPendingUrl: "",
     libraryLoadPromise: null, libraryLoadGeneration: 0, libraryLoadError: null, library: null,
     currentView: "people", androidModuleRegistry: null, LIBRARY_CACHE_PATH, LIBRARY_METADATA_CACHE_PATH, LIBRARY_CACHE_TOUCH_INTERVAL_MS, LIBRARY_CACHE_WRITE_MIN_PEOPLE,
     els: { serverUrl: element(), serverPassword: element(), settingsOverlay: element(), personPreview: element(), viewMeta: element(), viewContent: element() },
-    document: { getElementById: () => root, createElement: element },
+    document: { createElement: element },
     normalizeUrl(value) { return new URL(value.includes("://") ? value : `http://${value}`).origin; },
     setStatus: (...args) => calls.status.push(args), setConnection: (...args) => calls.connection.push(args),
     syncConnectionControls() {},
@@ -100,10 +98,10 @@ function shell(options = {}) {
     scheduleLibraryCacheWrite: options.scheduleLibraryCacheWrite || (write => write()),
     renderDashboard: (data) => calls.rendered.push(data), renderOffline: () => { calls.offline = (calls.offline || 0) + 1; },
     refreshLibraryDependentView: () => { calls.libraryViewRefreshes = (calls.libraryViewRefreshes || 0) + 1; },
-    refreshAccountSettings: () => { calls.panels.push(c.els.serverUrl.value); c.accountSettingsServer = c.els.serverUrl.value; },
     showSettings(settings) {
       calls.settings.push(settings);
-      if (c.els.settingsOverlay.hidden) { c.els.settingsOverlay.hidden = false; c.refreshAccountSettings(); }
+      if (settings.section === "account") calls.panels.push(settings.serverUrl);
+      c.els.settingsOverlay.hidden = false;
     },
     connectionModeLabel: () => "电脑端", cacheAgeText: () => "刚刚",
     loadImageLibrarySummary() {}, loadNovelSummary() {}, loadMusicSummary() {}, loadShortVideoSummary() {},
@@ -114,7 +112,7 @@ function shell(options = {}) {
   c.els.settingsOverlay.hidden = true;
   c.els.serverUrl.value = c.activeUrl;
   vm.runInNewContext(["connectToServer", "showAccountLogin", "loadDashboard", "mergeLibraryMetadata", "isLibrarySnapshot", "renderLibraryAvailability"].map(appFunction).join("\n"), c);
-  return { c, calls, root, snapshot, cacheRecords,
+  return { c, calls, snapshot, cacheRecords,
     setOwner(owner) {
       const current = captureOwner(c.activeUrl);
       accountStates.set(current.origin, { owner, revision: current.revision + 1, tokenKnown: true });
@@ -221,12 +219,12 @@ await test("legacy remote-password connection remains available when the account
 
 await test("401 and strict 403 reconnect errors open the account section even when settings were already open", async () => {
   for (const error of [denied(), denied({ status: 403, statusCode: 403 })]) {
-    const { c, calls, root } = shell({ fetchJson: async () => { throw error; } });
+    const { c, calls } = shell({ fetchJson: async () => { throw error; } });
     c.els.settingsOverlay.hidden = false;
-    c.accountSettingsServer = "http://requested.example";
     await c.connectToServer("http://requested.example");
     assert.equal(calls.panels.at(-1), "http://requested.example");
-    assert.equal(root.scrolled, true);
+    assert.equal(calls.settings.at(-1).section, "account");
+    assert.match(calls.settings.at(-1).notice, /用户中心/);
     assert.doesNotMatch(calls.status.at(-1)[0], /原访问密码/);
   }
 });

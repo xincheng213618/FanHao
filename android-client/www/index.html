@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#f6f7f9" />
     <title>资料库</title>
-    <link rel="stylesheet" href="./styles.css?v=assets-2c92feb6e13b" />
-    <link rel="stylesheet" href="./platform/accounts/account.css?v=assets-2c92feb6e13b" />
+    <link rel="stylesheet" href="./styles.css?v=assets-bb5b49de7182" />
+    <link rel="stylesheet" href="./platform/accounts/account.css?v=assets-bb5b49de7182" />
   </head>
   <body class="app-starting">
     <section id="appStartup" class="app-startup" aria-label="启动状态">
@@ -188,13 +188,19 @@
       </section>
 
       <div id="settingsOverlay" class="settings-overlay" hidden>
-        <button id="settingsBackdrop" class="settings-backdrop" type="button" aria-label="关闭设置"></button>
         <section id="settingsPanel" class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settingsSheetTitle">
-          <header class="settings-sheet-head">
+          <header class="settings-page-head">
+            <button id="settingsCloseButton" class="settings-close-button" type="button" aria-label="返回">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5-7 7 7 7"/></svg>
+            </button>
             <h2 id="settingsSheetTitle">设置</h2>
-            <button id="settingsCloseButton" class="settings-close-button" type="button" aria-label="关闭设置">×</button>
           </header>
-        <section class="settings-group settings-connection-group" aria-label="内容服务地址">
+        <section data-settings-page="account" class="settings-account-group" aria-label="用户中心" hidden>
+          <p id="accountServer" class="settings-meta"></p>
+          <p id="accountLoginNotice" class="status-text" role="status" hidden></p>
+          <div id="accountSettingsRoot" class="account-ui account-embedded"></div>
+        </section>
+        <section data-settings-page="settings" class="settings-group settings-connection-group" aria-label="内容服务地址" hidden>
           <form id="connectForm" autocomplete="off">
             <label for="serverUrl">内容服务地址</label>
             <div class="address-row">
@@ -212,11 +218,7 @@
           </div>
         </section>
 
-        <details class="settings-group settings-account-group" aria-label="用户中心">
-          <summary class="settings-group-title">用户中心<span class="settings-account-summary">登录、个人资料与邀请码</span></summary>
-          <div id="accountSettingsRoot" class="account-ui account-embedded"></div>
-        </details>
-        <section class="settings-group" aria-labelledby="themeTitle">
+        <section data-settings-page="settings" class="settings-group" aria-labelledby="themeTitle" hidden>
           <strong id="themeTitle" class="settings-group-title">主题</strong>
           <div class="segmented-control" aria-label="主题设置">
             <button type="button" data-theme-choice="system">跟随系统</button>
@@ -225,7 +227,7 @@
           </div>
         </section>
 
-        <section class="settings-group" aria-labelledby="appUpdateTitle">
+        <section data-settings-page="settings" class="settings-group" aria-labelledby="appUpdateTitle" hidden>
           <strong id="appUpdateTitle" class="settings-group-title">应用更新</strong>
           <div class="app-update-source-panel">
             <span class="settings-meta">默认更新地址 · 自动切换</span>
@@ -242,9 +244,7 @@
           </div>
         </section>
 
-        <section class="settings-group storage-settings-group" aria-labelledby="cacheTitle">
-          <strong id="cacheTitle" class="settings-group-title">存储与缓存</strong>
-
+        <section data-settings-page="storage" class="storage-settings-group" aria-label="存储与缓存" hidden>
           <article class="storage-card" aria-labelledby="phoneCacheTitle">
             <div class="storage-card-head">
               <strong id="phoneCacheTitle">手机本地缓存</strong>
@@ -362,7 +362,7 @@
       </nav>
     </main>
 
-    <script src="./app.js?v=assets-2c92feb6e13b" type="module"></script>
+    <script src="./app.js?v=assets-bb5b49de7182" type="module"></script>
   </body>
 </html>
 

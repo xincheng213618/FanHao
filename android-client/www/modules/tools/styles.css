@@ -1,6 +1,6 @@
-.tools-native-page {
+.content-panel[data-view="tools"] .tools-native-page {
   display: grid;
-  gap: 22px;
+  gap: 18px;
   padding: 4px 0 12px;
 }
 
@@ -25,40 +25,44 @@
 
 .computer-control-section[hidden] { display: none; }
 
-.computer-control-section .tools-section-head span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 12px;
-}
-
-.computer-control-section .tools-section-head strong {
-  flex: none;
+.computer-control-section .tool-native-row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
 }
 
 .computer-control-section .tool-native-copy small {
   display: block;
   overflow-wrap: anywhere;
-  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
-.computer-control-section .tool-native-row:disabled .tool-native-chevron {
-  visibility: hidden;
+.computer-sleep-action {
+  padding: 7px 14px;
+  border-radius: 16px;
+  background: var(--button-soft);
+  color: var(--blue);
+  font-size: 13px;
+  font-weight: 750;
 }
 
+.computer-control-hint,
+.computer-sleep-status {
+  color: var(--muted);
+  line-height: 1.5;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.computer-control-hint { padding: 0 4px; }
+.computer-sleep-status { color: var(--green); }
+.computer-sleep-status.error { color: var(--orange); }
+.computer-sleep-status:empty { display: none; }
+
+.computer-control-section .tool-native-row:disabled .computer-sleep-action,
 .computer-control-section .tool-native-row:disabled .tool-native-icon {
   opacity: .55;
 }
 
-.computer-control-section .tool-native-icon.is-shutdown {
-  color: var(--danger, #c34242);
-  background: rgba(205, 67, 67, .1);
-}
-
-.tools-settings-section {
-  margin-top: -6px;
-}
+.tools-settings-section { margin-top: -4px; }
 
 .tools-section-head {
   display: flex;
@@ -74,13 +78,6 @@
   font-size: 15px;
   font-weight: 950;
   line-height: 1.25;
-}
-
-.tools-section-head span {
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 800;
-  white-space: nowrap;
 }
 
 .tools-native-list {
@@ -132,7 +129,7 @@
 
 .tool-native-icon.is-storage {
   background: rgba(24, 116, 92, .11);
-  color: #18745c;
+  color: var(--green);
 }
 
 .tool-native-icon svg {
@@ -153,8 +150,8 @@
 
 .tool-native-copy strong {
   overflow: hidden;
-  font-size: 14px;
-  font-weight: 930;
+  font-size: 15px;
+  font-weight: 750;
   line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -164,8 +161,8 @@
   display: -webkit-box;
   overflow: hidden;
   color: var(--muted);
-  font-size: 10.5px;
-  font-weight: 760;
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1.35;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -180,10 +177,6 @@
 }
 
 @media (max-width: 360px) {
-  .tools-native-page {
-    gap: 18px;
-  }
-
   .tool-native-row {
     grid-template-columns: 38px minmax(0, 1fr) 15px;
     min-height: 64px;
@@ -201,7 +194,5 @@
     border-radius: 10px;
   }
 
-  .tool-native-copy strong {
-    font-size: 13.5px;
-  }
+  .tool-native-copy strong { font-size: 14px; }
 }

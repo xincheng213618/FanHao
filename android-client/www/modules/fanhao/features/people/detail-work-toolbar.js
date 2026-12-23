@@ -1,6 +1,6 @@
 import { formatNumber } from "../../../../js/format.js";
-import { openFanhaoSheet } from "../../sheet.js?v=assets-2c92feb6e13b";
-import { openBrowseFilters } from "../works/browse-filter-sheet.js?v=assets-2c92feb6e13b";
+import { openFanhaoSheet } from "../../sheet.js?v=assets-bb5b49de7182";
+import { openBrowseFilters } from "../works/browse-filter-sheet.js?v=assets-bb5b49de7182";
 
 export function createPersonDetailWorkToolbar(options = {}) {
   const filterOptions = normalizeOptions(options.filterOptions);

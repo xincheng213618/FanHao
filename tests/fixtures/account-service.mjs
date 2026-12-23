@@ -47,7 +47,8 @@ export function createAccountFixture({ now = Date.now } = {}) {
         installServerAuthentication(()=>location.origin);
         const root=document.getElementById('accountSettingsRoot') || document.getElementById('root');
         if(document.getElementById('settingsOverlay')) { document.querySelector('main').hidden=false; document.getElementById('appStartup').hidden=true;
-          document.body.classList.remove('app-starting'); document.getElementById('settingsOverlay').hidden=false;document.body.classList.add('settings-open'); }
+          document.body.classList.remove('app-starting'); document.getElementById('settingsOverlay').hidden=false;document.body.classList.add('settings-open');
+          document.getElementById('settingsSheetTitle').textContent='用户中心'; root.closest('[data-settings-page="account"]').hidden=false; }
         createAccountSettings(root,{serverUrl:location.origin,onSignedIn:()=>{window.signedIn=true},onSignedOut:()=>{window.signedIn=false}});`); return;
     }
     const assets = ["js/account-settings.js", "js/server-auth.js", "js/account-owner.js", "js/api.js", "platform/accounts/account-ui.js", "platform/accounts/account.css"];

@@ -107,22 +107,20 @@ try {
     await page.locator(".bottom-nav [data-bottom-key=fanhao]").click();
     await openSearch();
   };
-  const openSettings = async () => {
-    await page.getByRole("button", { name: "打开设置", exact: true }).click();
-    const account = page.locator(".settings-account-group");
-    if (await account.getAttribute("open") === null) await account.locator("summary").first().click();
-  };
+  const openAccount = () => page.getByRole("button", { name: "打开用户中心", exact: true }).click();
   const logout = async () => {
-    const reload = page.waitForNavigation({ waitUntil: "networkidle" });
+    const reload = page.waitForEvent("load");
     await page.getByRole("button", { name: "退出登录", exact: true }).click();
     await reload;
+    await page.locator(".tools-profile-header").waitFor();
   };
   const login = async username => {
     await page.getByLabel("用户名", { exact: true }).fill(username);
     await page.getByLabel("密码", { exact: true }).fill("synthetic-fixture");
-    const reload = page.waitForNavigation({ waitUntil: "networkidle" });
+    const reload = page.waitForEvent("load");
     await page.getByRole("button", { name: "登录", exact: true }).last().click();
     await reload;
+    await page.locator(".tools-profile-header").waitFor();
   };
   const submit = async (query, service, owner) => {
     const cursor = records.length;
@@ -143,24 +141,25 @@ try {
   await openSearch();
   await absent(legacy);
   await submit(alpha, "primary", "alpha");
-  await leaveSearch(); await openTools(); await openSettings(); await logout();
+  await leaveSearch(); await openTools(); await openAccount(); await logout();
   assert.equal(await owner(primary), "guest");
   await fromToolsToSearch(); await absent(alpha, legacy); await submit(guest, "primary", "guest");
-  await leaveSearch(); await openTools(); await openSettings(); await login("beta");
+  await leaveSearch(); await openTools(); await openAccount(); await login("beta");
   assert.equal(await owner(primary), "account:beta");
   await fromToolsToSearch(); await absent(alpha, guest, legacy); await submit(beta, "primary", "beta");
   await page.getByRole("button", { name: "清空", exact: true }).click();
   await absent(beta);
   assert.equal(await page.locator(".fanhao-search-history-chips button").getByText("[A]", { exact: true }).count(), 1);
   await submit(beta, "primary", "beta");
-  await leaveSearch(); await openTools(); await openSettings(); await logout();
+  await leaveSearch(); await openTools(); await openAccount(); await logout();
   await fromToolsToSearch(); await chip(guest).waitFor(); await absent(alpha, beta, legacy);
-  await leaveSearch(); await openTools(); await openSettings(); await login("alpha");
+  await leaveSearch(); await openTools(); await openAccount(); await login("alpha");
   await fromToolsToSearch(); await chip(alpha).waitFor(); await absent(beta, guest, legacy);
   console.log("PASS Android search history keeps Alpha, guest, and Beta separate and clears only the active owner");
 
   const switchService = async service => {
-    await leaveSearch(); await openTools(); await openSettings();
+    await leaveSearch(); await openTools();
+    await page.locator('.tools-settings-section [aria-label="打开设置"]').click();
     await page.locator("#serverUrl").fill(service.url);
     await page.locator("#connectServerButton").click();
     await page.waitForFunction(url => localStorage.getItem("fanhao.serverUrl") === url, service.url);

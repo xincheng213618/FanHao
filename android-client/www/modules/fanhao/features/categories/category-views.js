@@ -1,6 +1,6 @@
-import { cacheAgeText } from "../../../../js/cache.js?v=assets-2c92feb6e13b";
+import { cacheAgeText } from "../../../../js/cache.js?v=assets-bb5b49de7182";
 import { formatNumber } from "../../../../js/format.js";
-import { browseSettings } from "../../../../js/work-browse.js?v=assets-2c92feb6e13b";
+import { browseSettings } from "../../../../js/work-browse.js?v=assets-bb5b49de7182";
 
 export const CATEGORY_OPTIONS = Object.freeze([
   { value: "censored", label: "番号" },

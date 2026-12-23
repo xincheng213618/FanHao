@@ -3,54 +3,43 @@
   inset: 0;
   z-index: 70;
   display: grid;
-  align-items: end;
   justify-items: center;
-  padding-top: calc(28px + var(--fanhao-safe-area-inset-top, env(safe-area-inset-top)));
-}
-
-.settings-overlay[hidden] {
-  display: none;
-}
-
-.settings-backdrop {
-  position: absolute;
-  inset: 0;
-  border: 0;
-  border-radius: 0;
-  background: rgba(8, 12, 18, 0.52);
-  backdrop-filter: blur(3px);
+  background: var(--bg);
+  padding-top: var(--fanhao-safe-area-inset-top, env(safe-area-inset-top));
 }
 
 .settings-panel {
-  position: relative;
-  z-index: 1;
-  display: grid;
-  gap: 10px;
   width: min(100%, 560px);
-  max-height: calc(100dvh - 28px - var(--fanhao-safe-area-inset-top, env(safe-area-inset-top)));
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 14px;
+  padding: 0 14px calc(20px + env(safe-area-inset-bottom));
   overflow-y: auto;
-  margin: 0;
-  padding: 12px 12px calc(16px + env(safe-area-inset-bottom));
-  border: 1px solid var(--line);
-  border-bottom: 0;
-  border-radius: 20px 20px 0 0;
-  background: var(--bg);
-  box-shadow: 0 -18px 46px rgba(8, 12, 18, 0.22);
   overscroll-behavior: contain;
 }
 
-.settings-sheet-head {
+.settings-page-head {
   position: sticky;
-  top: -12px;
+  top: 0;
   z-index: 2;
-  display: flex;
+  display: grid;
+  grid-template-columns: 44px 1fr 44px;
   align-items: center;
-  justify-content: space-between;
   min-height: 54px;
-  margin: -12px -12px 0;
-  padding: 8px 12px;
+  margin: 0 -14px;
+  padding: 0 6px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
+}
+
+.settings-page-head h2 {
+  margin: 0;
+  text-align: center;
+  font-size: 17px;
+  font-weight: 750;
 }
 
 .settings-close-button {
@@ -58,13 +47,23 @@
   width: 44px;
   height: 44px;
   place-items: center;
-  border: 1px solid var(--line);
+  padding: 0;
+  border: 0;
   border-radius: 50%;
-  background: var(--surface-raised);
+  background: transparent;
   color: var(--ink);
-  font-size: 27px;
-  font-weight: 400;
-  line-height: 1;
+}
+
+.settings-close-button:active { background: var(--surface-soft); }
+
+.settings-close-button svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 body.settings-open {
@@ -182,11 +181,12 @@ body.app-confirm-open {
 
 .settings-group {
   display: grid;
-  gap: 8px;
+  min-width: 0;
+  gap: 10px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 14px;
   background: var(--surface);
-  padding: 11px;
+  padding: 14px;
 }
 
 .settings-group-title {
@@ -194,20 +194,16 @@ body.app-confirm-open {
   font-weight: 950;
 }
 
-.settings-account-group { display: block; }
-.settings-account-group > summary {
-  min-height: 44px;
-  align-content: center;
-  cursor: pointer;
+.settings-account-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
 }
-.settings-account-summary {
-  display: block;
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
+
+.settings-account-group > p {
+  margin: 0 4px;
+  overflow-wrap: anywhere;
 }
-.settings-account-group[open] > summary { margin-bottom: 12px; }
 
 .settings-panel .account-ui button {
   min-height: 44px;
@@ -402,15 +398,19 @@ label {
 }
 
 .storage-settings-group {
-  gap: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
 }
 
 .storage-card {
   display: grid;
+  min-width: 0;
   gap: 9px;
-  border-radius: 10px;
-  background: var(--surface-soft);
-  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  padding: 12px;
 }
 
 .storage-card-head {
@@ -1069,13 +1069,6 @@ button:active {
     gap: 8px;
   }
 
-  .settings-sheet-head {
-    margin-right: -12px;
-    margin-left: -12px;
-    padding-right: 12px;
-    padding-left: 12px;
-  }
-
   .settings-group {
     padding: 10px;
   }
@@ -1114,15 +1107,5 @@ button:active {
 @media (max-width: 360px) {
   .settings-connection-group .address-row {
     grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-height: 480px) and (orientation: landscape) {
-  .settings-overlay {
-    padding-top: var(--fanhao-safe-area-inset-top, env(safe-area-inset-top));
-  }
-
-  .settings-panel {
-    max-height: calc(100dvh - var(--fanhao-safe-area-inset-top, env(safe-area-inset-top)));
   }
 }

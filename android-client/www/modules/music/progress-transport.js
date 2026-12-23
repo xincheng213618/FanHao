@@ -1,6 +1,6 @@
-import { fetchJson } from "../../js/api.js?v=assets-2c92feb6e13b";
-import { captureAccountOwner } from "../../js/account-owner.js?v=assets-2c92feb6e13b";
-import { createMusicResumePositions as createPositions, musicProgressBody } from "./progress-session.js?v=assets-2c92feb6e13b";
+import { fetchJson } from "../../js/api.js?v=assets-bb5b49de7182";
+import { captureAccountOwner } from "../../js/account-owner.js?v=assets-bb5b49de7182";
+import { createMusicResumePositions as createPositions, musicProgressBody } from "./progress-session.js?v=assets-bb5b49de7182";
 
 export function captureMusicProgressOwner(activeUrl) {
   const scope = captureAccountOwner(activeUrl);

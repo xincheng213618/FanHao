@@ -144,7 +144,8 @@ try {
   await signIn(android, "android-user");
   const settingsPage = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true }); observe(settingsPage);
   await settingsPage.goto(base + "/android-settings-fixture");
-  await settingsPage.locator(".settings-account-group > summary").click();
+  await settingsPage.getByRole("dialog", { name: "用户中心" }).waitFor();
+  assert.equal(await settingsPage.locator("#serverUrl").isVisible(), false);
   await settingsPage.getByRole("button", { name: "注册", exact: true }).waitFor(); await ready(settingsPage);
   await settingsPage.locator(".settings-account-group").scrollIntoViewIfNeeded();
   assert.deepEqual(errors, []);

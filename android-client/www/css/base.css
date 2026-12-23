@@ -712,7 +712,6 @@ body.search-expanded .search-history {
 .status-card,
 .continue-section,
 .preview-section,
-.settings-panel,
 .content-panel {
   border: 1px solid var(--line);
   border-radius: 8px;

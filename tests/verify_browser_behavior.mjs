@@ -15,6 +15,8 @@ const androidStartupChecks = new Map([
   ["surface", verifyAndroidStartupSurface],
   ["offline", verifyAndroidOfflineStartup],
   ["reconnect", verifyAndroidReconnectFlow],
+  ["profile", verifyAndroidProfile],
+  ["update", verifyAndroidUpdateLifecycle],
   ["cold-restart", verifyAndroidColdRestartBootstrapConvergence],
 ]);
 const androidStartupCase = androidStartupOption === "--android-startup" ? null : androidStartupOption?.slice("--android-startup=".length);
@@ -74,7 +76,7 @@ try {
         await verifyAndroidOfflineStartup(browser);
         await verifyAndroidReconnectFlow(browser);
         await verifyAndroidUpdateLifecycle(browser);
-        await verifyAndroidAppConfirmation(browser);
+        await verifyAndroidProfile(browser);
         await verifyAndroidPersonFirstLibraries(browser);
         await verifyDirectAuthorDeepLink(browser);
         await verifyAndroidNativeActionCardRefresh(browser);
@@ -510,45 +512,112 @@ async function startFixtureServer(serverPort) {
   return server;
 }
 
-async function verifyAndroidAppConfirmation(browser) {
+async function verifyAndroidProfile(browser) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const errors = [], posts = [], reads = [];
+  const secondary = baseUrl.replace("127.0.0.1", "localhost");
+  const remote = { id: "WORK-PC", address: "192.168.1.22", label: "工作电脑" };
+  page.on("pageerror", error => errors.push(error.message));
+  page.setDefaultTimeout(8000);
   try {
-    await page.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
-    await page.locator("#appConfirmOverlay").waitFor({ state: "attached", timeout: 5000 });
-    await page.evaluate(() => {
-      const settings = document.querySelector("#settingsOverlay");
-      if (settings) settings.hidden = false;
+    await page.addInitScript(() => localStorage.setItem("fanhao.serverUrl", location.origin));
+    await page.route(url => url.origin !== baseUrl, route => route.abort());
+    await page.route(url => url.pathname.startsWith("/api/"), async route => {
+      const request = route.request(), url = new URL(request.url());
+      const headers = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
+      if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+      const reply = json => route.fulfill({ headers, json });
+      if (request.method() === "POST") {
+        posts.push({ path: url.pathname, body: request.postDataJSON() });
+        return reply({ ok: true, action: "sleep", targetId: remote.id, sentAt: new Date().toISOString() });
+      }
+      reads.push(url);
+      if (url.pathname === "/api/system/control") return reply({ ok: true, platform: "win32",
+        actions: ["sleep", "shutdown", "cancel", "restart"].map(id => ({ id })), remoteSleepTargets: [remote] });
+      if (url.pathname === "/api/accounts/status") return reply({ user: null, registrationEnabled: true });
+      if (url.pathname === "/api/auth/status") return reply({ required: true, authenticated: false, accountLoginRequired: true });
+      if (url.pathname === "/api/modules") return reply({ modules: [] });
+      if (url.pathname === "/api/manga/storage") return reply({ storage: { exists: true } });
+      return reply({});
     });
+    const open = name => page.locator(".tools-settings-section").getByRole("button", { name: "打开" + name, exact: true });
+    const back = page.locator("#settingsCloseButton");
+    const nativeBack = async () => assert.equal(await page.evaluate(() => window.fanhaoHandleNativeBack()), true);
+    const expectPage = async (section, name) => {
+      await page.getByRole("dialog", { name, exact: true }).waitFor();
+      assert.equal(new URL(page.url()).hash, "#" + section);
+      const visible = await page.locator("[data-settings-page]:visible").evaluateAll(nodes => nodes.map(n => n.dataset.settingsPage));
+      assert.deepEqual([...new Set(visible)], [section]);
+      assert(await page.locator("#settingsPanel").evaluate(panel => panel.scrollWidth <= panel.clientWidth && panel.scrollTop === 0));
+      assert(await page.locator(".bottom-nav").evaluate(node => !!node.closest("[inert]")));
+    };
+    await page.goto(`${baseUrl}/android-client/index.html#tools`, { waitUntil: "domcontentloaded" });
+    const controls = page.locator(".computer-control-section");
+    await controls.waitFor();
+    assert.equal(await controls.getByRole("button").count(), 2);
+    assert.doesNotMatch(await controls.innerText(), /关机|重启/);
+    await page.getByRole("button", { name: /休眠资料库主机/ }).click();
+    await page.locator("#appConfirmOverlay").waitFor();
+    assert.match(await page.locator("#appConfirmMessage").innerText(), /无法连接资料库/);
+    await nativeBack();
+    assert.deepEqual(posts, []);
+    await page.getByRole("button", { name: /休眠工作电脑/ }).click();
+    assert.match(await page.locator("#appConfirmMessage").innerText(), /192\.168\.1\.22.*WORK-PC/);
+    await page.locator("#appConfirmAcceptButton").click();
+    await controls.getByText("已发送休眠指令").waitFor();
+    assert.deepEqual(posts, [{ path: "/api/system/control/remote-sleep", body: { targetId: remote.id } }]);
+
+    await open("用户中心").click();
+    await expectPage("account", "用户中心");
+    await page.locator("#accountSettingsRoot input[name=username]").waitFor();
+    assert(!reads.some(url => url.pathname === "/api/manga/storage"));
+    await nativeBack();
+    await page.waitForURL("**/index.html#tools");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "打开用户中心");
+    assert.equal(await page.locator("#accountSettingsRoot input").count(), 0);
+    await page.goForward();
+    await expectPage("account", "用户中心");
+    await page.keyboard.press("Escape");
+    await page.waitForURL("**/index.html#tools");
+    await page.setViewportSize({ width: 320, height: 640 });
+    await open("设置").click();
+    await expectPage("settings", "设置");
+    await page.locator("#serverUrl").fill(secondary);
+    await page.locator("#connectServerButton").click();
+    await expectPage("account", "用户中心");
+    await page.locator("#accountSettingsRoot input[name=username]").waitFor();
+    assert.match(await page.locator("#accountLoginNotice").innerText(), /登录/);
+    assert.equal(reads.findLast(url => url.pathname === "/api/accounts/status").origin, secondary);
+    await back.click();
+    await expectPage("settings", "设置");
+    assert.equal(await page.locator("#serverUrl").inputValue(), secondary);
+    await back.click();
+    await page.waitForURL("**/index.html#tools");
+    await open("用户中心").click();
+    await page.locator("#accountSettingsRoot input[name=username]").waitFor();
+    assert.equal(reads.findLast(url => url.pathname === "/api/accounts/status").origin, baseUrl,
+      "a rejected address in Settings cannot silently redirect the normal account page");
+    await back.click();
+    await page.waitForURL("**/index.html#tools");
+    assert(!reads.some(url => url.pathname === "/api/manga/storage"));
+    await open("存储与缓存").click();
+    await expectPage("storage", "存储与缓存");
     await page.locator("#clearResponseCacheButton").click();
-    await page.locator("#appConfirmOverlay").waitFor({ state: "visible", timeout: 5000 });
-
-    const opened = await page.evaluate(() => {
-      const overlay = document.querySelector("#appConfirmOverlay");
-      const sheet = document.querySelector("#appConfirmSheet");
-      const siblings = [...(overlay?.parentElement?.children || [])].filter((element) => element !== overlay);
-      return {
-        role: sheet?.getAttribute("role"),
-        bodyLocked: document.body.classList.contains("app-confirm-open"),
-        backgroundInert: siblings.length > 0 && siblings.every((element) => element.inert)
-      };
-    });
-    assert.deepEqual(opened, {
-      role: "dialog",
-      bodyLocked: true,
-      backgroundInert: true
-    });
-
+    await page.locator("#appConfirmOverlay").waitFor();
+    assert(await page.locator("#appConfirmOverlay").evaluate(overlay =>
+      document.body.classList.contains("app-confirm-open") && overlay.querySelector("[role=dialog]")
+      && [...overlay.parentElement.children].every(node => node === overlay || node.inert)));
     await page.locator("#appConfirmCancelButton").click();
-    await page.locator("#appConfirmOverlay").waitFor({ state: "hidden", timeout: 5000 });
-    const closed = await page.evaluate(() => {
-      const overlay = document.querySelector("#appConfirmOverlay");
-      const siblings = [...(overlay?.parentElement?.children || [])].filter((element) => element !== overlay);
-      return {
-        bodyLocked: document.body.classList.contains("app-confirm-open"),
-        backgroundRestored: siblings.every((element) => !element.inert),
-      };
-    });
-    assert.deepEqual(closed, { bodyLocked: false, backgroundRestored: true });
+    assert(await page.locator("#settingsOverlay").evaluate(node => !node.inert && !node.hidden
+      && !document.body.classList.contains("app-confirm-open")));
+    assert(reads.some(url => url.pathname === "/api/manga/storage"));
+    await back.click();
+    await page.waitForURL("**/index.html#tools");
+    assert(await page.locator("#appConfirmOverlay").evaluate(overlay =>
+      [...overlay.parentElement.children].every(node => !node.inert)));
+    assert.equal(posts.length, 1);
+    assert.deepEqual(errors, []);
+    console.log("Android profile pages, focus, history, nested confirmations and targeted sleep passed.");
   } finally {
     await page.close();
   }
@@ -627,7 +696,7 @@ async function verifyAndroidUpdateLifecycle(browser) {
       await route.fulfill({ status: statusCode, headers, contentType: "application/json", body: JSON.stringify(statusCode === 200 ? payload : { error: "fixture manifest failure" }) });
     });
     await page.goto(`${baseUrl}/android-client/index.html`, { waitUntil: "domcontentloaded" });
-    await page.locator(".tools-settings-section button").first().click();
+    await page.locator('.tools-settings-section [aria-label="打开设置"]').click();
     await waitButton("检查更新");
     assert.match(await status.textContent(), /已是最新/);
     assert.deepEqual(await page.locator("#appUpdateSources strong").allTextContents(), ["192.168.31.86:29998", "xc213618.ddns.me:29998"], "settings must show the two configured update addresses, not the saved content-service address");
@@ -926,7 +995,7 @@ async function verifyAndroidOfflineStartup(browser) {
       assert.equal(await page.locator(".bottom-nav").isVisible(), true);
       await page.locator(".bottom-nav [data-module-id='tools']").click();
       await page.locator(".tools-profile-header").waitFor({ state: "visible", timeout: 5000 });
-      await page.locator(".tools-settings-section button").first().click();
+      await page.locator('.tools-settings-section [aria-label="打开设置"]').click();
       await page.locator("#settingsOverlay").waitFor({ state: "visible" });
       await page.locator("[data-theme-choice='dark']").click();
       assert.equal(await page.locator("html").getAttribute("data-theme"), "dark", "local settings must be usable while every API is unavailable");
@@ -1018,7 +1087,7 @@ async function verifyAndroidOfflineStartup(browser) {
     await oldRequested;
     await page.locator(".bottom-nav [data-module-id='tools']").click();
     await page.locator(".tools-profile-header").waitFor({ state: "visible", timeout: 5000 });
-    await page.locator(".tools-settings-section button").first().click();
+    await page.locator('.tools-settings-section [aria-label="打开设置"]').click();
     const nextBase = baseUrl.replace("127.0.0.1", "localhost");
     await page.locator("#serverUrl").fill(nextBase);
     await page.locator("#connectForm").evaluate((form) => form.requestSubmit());

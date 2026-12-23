@@ -1,6 +1,6 @@
-import { fetchJson } from "../../js/api.js?v=assets-2c92feb6e13b";
+import { fetchJson } from "../../js/api.js?v=assets-bb5b49de7182";
 import { captureAccountOwner, isAccountOwnerCurrent } from "../../js/account-owner.js";
-import { createToolViews } from "./tool-views.js?v=assets-2c92feb6e13b";
+import { createToolViews } from "./tool-views.js?v=assets-bb5b49de7182";
 
 export function createAndroidModule({ host }) {
   const toolViews = createToolViews({
@@ -13,14 +13,15 @@ export function createAndroidModule({ host }) {
     isAccountOwnerCurrent,
     getTargetHost: sourceUrl => new URL(sourceUrl).host,
     getComputerControlStatus: (sourceUrl) => fetchJson(sourceUrl, "/api/system/control", { timeoutMs: 6000, cache: "no-store", redirect: "error" }),
-    sendComputerAction(sourceUrl, action, accountScope) {
-      if (!["sleep", "shutdown", "cancel"].includes(action)) throw new Error("不支持此操作");
-      return fetchJson(sourceUrl, "/api/system/control", {
+    sendSleep(sourceUrl, targetId, accountScope) {
+      if (!targetId || typeof targetId !== "string") throw new Error("请选择要休眠的电脑");
+      const local = targetId === "local";
+      return fetchJson(sourceUrl, local ? "/api/system/control" : "/api/system/control/remote-sleep", {
         method: "POST",
         redirect: "error",
         accountScope,
-        body: { action },
-        timeoutMs: 12000
+        body: local ? { action: "sleep" } : { targetId },
+        timeoutMs: 15000
       });
     }
   });

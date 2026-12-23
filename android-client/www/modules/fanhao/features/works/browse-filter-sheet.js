@@ -1,5 +1,5 @@
-import { BROWSE_FILTERS, cycleBrowseFilter } from "../../../../js/work-browse.js?v=assets-2c92feb6e13b";
-import { openFanhaoSheet } from "../../sheet.js?v=assets-2c92feb6e13b";
+import { BROWSE_FILTERS, cycleBrowseFilter } from "../../../../js/work-browse.js?v=assets-bb5b49de7182";
+import { openFanhaoSheet } from "../../sheet.js?v=assets-bb5b49de7182";
 
 export function openBrowseFilters({ trigger, selected, groups = BROWSE_FILTERS, apply }) {
   const { panel, close } = openFanhaoSheet({ title: "筛选作品", trigger });

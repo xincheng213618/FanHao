@@ -390,7 +390,8 @@ async function verifyDeferredLibrary({ requireAccount = false } = {}) {
     await toolsRow.waitFor();
     assert.equal((await catalog).status(), requireAccount ? 401 : 200);
     if (requireAccount) {
-      await page.locator("#settingsOverlay .settings-account-group[open]").waitFor();
+      await page.locator('#settingsOverlay[data-page="account"] .settings-account-group').waitFor();
+      assert.equal(await page.locator("#connectForm").isVisible(), false);
     }
     assert.deepEqual(revisions, [], "Tools startup must not request a people snapshot");
     assert.equal(await page.evaluate(() => __dashboardProbe.pending() === null && __dashboardProbe.library() === null), true,

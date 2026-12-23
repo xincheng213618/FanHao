@@ -18,127 +18,148 @@ function createToolsHarness(source, context) {
   });
 }
 
-const confirmations = [];
-const requests = [];
 const approved = createComputerControlService({ platform: "win32" }).status();
-let confirmed = true;
-let nextResult = receipt("sleep");
-const harness = createToolsHarness(source, {
-  getActiveUrl: () => "http://192.168.1.20:29998",
-  getComputerControlStatus: async () => approved,
-  async confirmAction(options) {
-    confirmations.push(structuredClone(options));
-    return confirmed;
-  },
-  async sendComputerAction(url, action) {
-    requests.push({ action });
-    if (nextResult instanceof Error) throw nextResult;
-    if (nextResult?.promise) return nextResult.promise;
-    return nextResult;
-  }
-});
-
-await harness.render();
-const section = harness.els.viewContent.querySelector(".computer-control-section");
-assert(section, "Android My page must render a computer-control section");
-assert.equal(section.hidden, false, "a server-approved LAN connection may show computer control");
-assert.deepEqual(section.querySelectorAll("button").map(button => button.dataset.action), ["sleep", "shutdown", "cancel"]);
-assert.match(section.textContent, /192\.168\.1\.20:29998/);
-assert.match(section.textContent, /60 秒后关机/);
-assert.doesNotMatch(section.textContent, /锁屏|静音/, "mobile computer control must not expose extra system actions");
-assert.doesNotMatch(harness.els.viewContent.textContent, /小游戏|2048 AI|华容道/, "mobile tools must not show game launchers");
-assert.doesNotMatch(harness.els.viewContent.textContent, /本机工具与实验|证卡扫描|人脸.*验证/, "mobile tools must not show the retired camera features");
-
-const sleepButton = harness.button(/^休眠电脑/, section);
-harness.click(sleepButton);
-await settle();
-assert.equal(confirmations.length, 1, "sleep must require an in-app confirmation");
-assert.match(confirmations[0].message, /手机会暂时无法连接/);
-assert.equal(confirmations[0].confirmLabel, "立即休眠");
-assert.deepEqual(requests, [{ action: "sleep" }]);
-assert.match(section.textContent, /休眠指令已排队/);
-assert.equal(sleepButton.disabled, false);
-
-confirmed = false;
-harness.click(sleepButton);
-await settle();
-assert.equal(requests.length, 1, "canceling confirmation must not send another sleep request");
-assert.equal(sleepButton.disabled, false);
-
-confirmed = true;
-nextResult = new Error("SYNTHETIC SLEEP FAILURE");
-harness.click(sleepButton);
-await settle();
-assert.equal(requests.length, 2);
-assert.match(section.textContent, /SYNTHETIC SLEEP FAILURE/);
-assert.equal(sleepButton.disabled, false, "failed sleep must restore the action for retry");
-
-const pending = deferred();
-nextResult = pending;
-harness.click(sleepButton);
-await settle();
-harness.click(sleepButton);
-await settle();
-assert.equal(requests.length, 3, "sleep must reject double taps while a request is pending");
-assert.equal(sleepButton.disabled, true);
-pending.resolve(receipt("sleep"));
-await settle();
-assert.equal(sleepButton.disabled, false);
-
-assert(moduleSource.includes('fetchJson(sourceUrl, "/api/system/control"'), "Android tools module must use the source captured before confirmation");
-for (const result of [
-  new Error("403 forbidden"), new Error("offline"), {}, { ok: true, actions: [{ id: "shutdown" }] },
-  { ok: true, platform: "win32", actions: [{ id: "shutdown" }] },
-  { ok: false, actions: [{ id: "sleep" }] }
-]) {
-  let dispatches = 0, prompts = 0;
+const other = { id: "WORK-PC", label: "工作电脑", address: "192.168.1.22" };
+const both = { ...approved, remoteSleepTargets: [other] };
+const sent = { ok: true, action: "sleep", targetId: other.id, sentAt: new Date().toISOString() };
+function powerFixture(status = both) {
+  const state = { status, url: lan, owner, confirmed: true, prompts: [], posts: [], pages: [] };
   const h = createToolsHarness(source, {
-    getActiveUrl: () => remote,
-    getComputerControlStatus: async () => { if (result instanceof Error) throw result; return result; },
-    confirmAction: async () => { prompts++; return true; }, sendComputerAction: async () => { dispatches++; }
+    getActiveUrl: () => state.url,
+    captureAccountOwner: () => state.owner,
+    isAccountOwnerCurrent: scope => scope === state.owner,
+    openSettings(page) { state.pages.push(page); },
+    async getComputerControlStatus() {
+      if (state.status instanceof Error) throw state.status;
+      return state.status;
+    },
+    async confirmAction(prompt) { state.prompts.push(prompt); return state.confirmed; },
+    async sendSleep(url, targetId, accountScope) {
+      state.posts.push({ url, targetId, accountScope });
+      if (state.reply instanceof Error) throw state.reply;
+      return state.reply ?? (targetId === "local" ? receipt("sleep") : sent);
+    }
   });
-  await h.render();
-  const group = h.els.viewContent.querySelector(".computer-control-section");
-  assert.equal(group.hidden, true, "public, unsupported and unknown access stays hidden");
-  assert.equal(group.querySelectorAll("button").length, 0);
-  assert.equal(prompts + dispatches, 0, "a hidden control cannot prompt or send sleep");
+  return { ...h, state, section: () => h.els.viewContent.querySelector(".computer-control-section") };
 }
+
 {
-  let current = lan;
-  const oldStatus = deferred();
-  const h = createToolsHarness(source, { getActiveUrl: () => current,
-    getComputerControlStatus: async url => { if (url === lan) return oldStatus.promise; throw Error("403"); } });
+  const h = powerFixture(), s = h.state;
   await h.render();
-  const group = h.els.viewContent.querySelector(".computer-control-section");
-  assert.equal(group.hidden, true, "permission checking never flashes the group");
-  current = remote; await h.api.refreshComputerControlAccess();
-  oldStatus.resolve(approved); await settle();
-  assert.equal(group.hidden, true, "late LAN permission cannot reveal controls on the public connection");
+  const section = h.section();
+  assert.equal(section.hidden, false);
+  assert.deepEqual(section.querySelectorAll("button").map(button => button.dataset.target), [other.id, "local"]);
+  assert(section.querySelectorAll("button").every(button => button.dataset.action === "sleep"));
+  assert.doesNotMatch(section.textContent, /锁屏|静音|关机|重启/);
+  assert.doesNotMatch(h.els.viewContent.textContent, /小游戏|2048 AI|华容道|本机工具与实验|证卡扫描|人脸.*验证/);
+  const menu = h.els.viewContent.querySelector(".tools-settings-section").querySelectorAll("button");
+  for (const button of menu) h.click(button);
+  assert.deepEqual(s.pages.map(page => page.section), ["account", "settings", "storage"]);
+  for (const [index, page] of s.pages.entries()) assert.equal(page.trigger, menu[index]);
+
+  const work = h.button(/^工作电脑/), local = h.button(/^资料库主机/);
+  assert.match(work.textContent, /192\.168\.1\.22/);
+  assert.match(local.textContent, /192\.168\.1\.20:29998/);
+  s.confirmed = false;
+  h.click(work); await settle();
+  assert.equal(s.posts.length, 0);
+  assert.match(s.prompts[0].title, /工作电脑/);
+  assert.match(s.prompts[0].message, /192\.168\.1\.22.*WORK-PC/);
+  assert.equal(s.prompts[0].confirmLabel, "立即休眠");
+  assert.equal(work.disabled, false);
+  s.confirmed = true;
+  const pending = deferred();
+  s.reply = pending.promise;
+  h.click(work); h.click(work); h.click(local); await settle();
+  assert.deepEqual(s.posts, [{ url: lan, targetId: other.id, accountScope: owner }]);
+  assert(work.disabled && local.disabled);
+  pending.resolve(sent); await settle();
+  assert.match(work.textContent, /已发送休眠指令/);
+  assert.doesNotMatch(local.textContent, /已发送/);
+  assert(!local.disabled && !work.disabled);
+  s.reply = null;
+  h.click(local); await settle();
+  assert.match(s.prompts.at(-1).message, /192\.168\.1\.20:29998.*手机会暂时无法连接.*其他电脑/);
+  assert.deepEqual(s.posts.at(-1), { url: lan, targetId: "local", accountScope: owner });
+  assert.match(local.textContent, /休眠指令已排队/);
 }
-for (const roundTrip of [false, true]) {
-  let current = lan, posts = 0;
-  const approval = deferred();
-  const h = createToolsHarness(source, { getActiveUrl: () => current,
-    getComputerControlStatus: async url => { if (url !== lan) throw Error("403"); return approved; },
-    confirmAction: () => approval.promise, sendComputerAction: async () => { posts++; } });
-  await h.render(); h.click(h.button(/^关闭电脑/)); await settle();
-  const group = h.els.viewContent.querySelector(".computer-control-section");
-  current = remote;
-  const refresh = h.api.refreshComputerControlAccess();
-  assert.equal(group.hidden, true, "source changes synchronously hide the whole group");
-  await refresh;
-  if (roundTrip) { current = lan; await h.api.refreshComputerControlAccess(); }
+
+for (const platform of ["win32", "darwin", "linux"]) {
+  const h = powerFixture(createComputerControlService({ platform }).status());
+  await h.render();
+  assert.deepEqual(h.section().querySelectorAll("button").map(button => button.dataset.action), ["sleep"],
+    "legacy servers retain single-host sleep only");
+  assert(h.section().querySelector(".computer-control-hint").hidden);
+  h.click(h.button(/^资料库主机/)); await settle();
+  assert.equal(h.state.posts[0].targetId, "local");
+  assert.doesNotMatch(h.state.prompts[0].message, /其他电脑/);
+}
+for (const status of [
+  new Error("403 forbidden"), new Error("offline"), {}, { ok: true, actions: [{ id: "shutdown" }] },
+  { ok: true, actions: [{ id: "cancel" }], remoteSleepTargets: [{ ...other, id: "local" }, null, { ...other, id: "" }] },
+  { ...both, ok: false }
+]) {
+  const h = powerFixture(status);
+  await h.render();
+  assert.equal(h.section().hidden, true);
+  assert.equal(h.section().querySelectorAll("button").length, 0);
+  assert.equal(h.state.prompts.length + h.state.posts.length, 0);
+}
+for (const [local, reply] of [
+  [false, new Error("offline")], [true, new Error("timeout")], [false, receipt("sleep")], [true, sent],
+  [false, { ...sent, targetId: "OTHER" }], [false, { ...sent, sentAt: "bad" }], [true, receipt("shutdown")],
+  [false, { ...sent, ok: false }], [true, {}]
+]) {
+  const h = powerFixture();
+  await h.render();
+  h.state.reply = reply;
+  const button = h.button(local ? /^资料库主机/ : /^工作电脑/);
+  h.click(button); await settle();
+  assert.match(button.textContent, /休眠未确认/);
+  assert.doesNotMatch(button.textContent, /已发送|已排队/);
+  assert.equal(button.disabled, false);
+  assert.equal(h.state.posts.length, 1, "a lost or mismatched receipt never retries or targets another device");
+}
+for (const change of ["account", "route", "replace", "server", "round-trip"]) {
+  const h = powerFixture(), approval = deferred();
+  h.state.confirmed = approval.promise;
+  await h.render();
+  h.click(h.button(/^工作电脑/)); await settle();
+  if (change === "account") h.state.owner = { owner: "account:other", revision: 2 };
+  if (change === "route") h.api.deactivate();
+  if (change === "replace") await h.render();
+  if (change === "server" || change === "round-trip") {
+    h.state.url = remote; h.state.status = new Error("403");
+    const refresh = h.api.refreshComputerControlAccess();
+    assert(h.section().hidden, "changing servers immediately hides prior permissions");
+    await refresh;
+    if (change === "round-trip") {
+      h.state.url = lan; h.state.status = both;
+      await h.api.refreshComputerControlAccess();
+    }
+  }
   approval.resolve(true); await settle();
-  assert.equal(posts, 0, "changing servers cancels the old confirmation, even after a round trip");
+  assert.equal(h.state.posts.length, 0, "a retired confirmation cannot request sleep: " + change);
+}
+for (const sameSource of [true, false]) {
+  const old = deferred(), h = powerFixture(old.promise);
+  await h.render();
+  assert(h.section().hidden);
+  if (!sameSource) h.state.url = remote;
+  h.state.status = new Error("403");
+  await h.api.refreshComputerControlAccess();
+  old.resolve(both); await settle();
+  assert(h.section().hidden, "stale status cannot undo a newer denial");
 }
 {
-  const reads = [deferred(), deferred()]; let index = 0;
-  const h = createToolsHarness(source, { getActiveUrl: () => lan, getComputerControlStatus: () => reads[index++].promise });
+  const pending = deferred(), h = powerFixture();
   await h.render();
-  const fresh = h.api.refreshComputerControlAccess();
-  reads[1].reject(Error("403")); await fresh;
-  reads[0].resolve(approved); await settle();
-  assert.equal(h.els.viewContent.querySelector(".computer-control-section").hidden, true, "old access cannot replace a newer denial on the same source");
+  h.state.reply = pending.promise;
+  h.click(h.button(/^工作电脑/)); await settle();
+  await h.render();
+  pending.resolve(sent); await settle();
+  assert.doesNotMatch(h.section().textContent, /已发送/);
+  assert.equal(h.button(/^工作电脑/).disabled, false);
 }
 {
   let options; const calls = [];
@@ -148,162 +169,20 @@ for (const roundTrip of [false, true]) {
   context.createAndroidModule({ host: { els: {}, ui: {}, getActiveUrl: () => remote } });
   assert.equal(options.getTargetHost(lan), "192.168.1.20:29998");
   await options.getComputerControlStatus(lan);
-  for (const action of ["sleep", "shutdown", "cancel"]) {
-    await options.sendComputerAction(lan, action, owner);
-    const request = calls.at(-1)[2];
-    assert.equal(request.method, "POST");
-    assert.equal(request.accountScope, owner);
-    assert.deepEqual(structuredClone(request.body), { action });
-  }
-  assert.throws(() => options.sendComputerAction(lan, "restart", owner), /不支持此操作/);
-  assert.equal(calls.length, 4);
-  assert(calls.every(call => call[0] === lan && call[1] === "/api/system/control"));
-  assert.equal(calls[0][2].cache, "no-store", "permissions cannot come from HTTP cache");
-  assert(calls.every(call => call[2].redirect === "error"), "control requests cannot follow redirects to another origin");
-}
-function powerFixture(status = approved) {
-  let now = Date.now(), id = 0;
-  const timers = new Map();
-  const state = {
-    status: { ...status }, prompts: [], posts: [], confirmed: true, owner, timers,
-    async advance(ms) {
-      now += ms;
-      for (const [key, timer] of [...timers]) {
-        if (timer.at <= now && timers.delete(key)) timer.fn();
-      }
-      await settle();
-    }
-  };
-  const h = createToolsHarness(source, {
-    now: () => now, timers: {
-      setTimeout(fn, delay) { timers.set(++id, { fn, at: now + delay }); return id; },
-      clearTimeout(key) { timers.delete(key); }
-    },
-    getActiveUrl: () => lan,
-    getComputerControlStatus: async () => state.status,
-    captureAccountOwner: () => state.owner, isAccountOwnerCurrent: scope => scope === state.owner,
-    async confirmAction(prompt) { state.prompts.push(prompt); return state.confirmed; },
-    async sendComputerAction(url, action, accountScope) {
-      state.posts.push({ url, action, accountScope });
-      if (state.error) throw state.error;
-      if (state.reply) return state.reply;
-      const response = receipt(action, now);
-      state.status.lastDispatch = { ...response, status: "queued" };
-      return response;
-    }
-  });
-  return { ...h, state };
-}
-{
-  const h = powerFixture(), s = h.state;
-  await h.render();
-  const shutdown = h.button(/^关闭电脑/), cancel = h.button(/^取消关机或重启/);
-  s.confirmed = false;
-  h.click(shutdown); await settle();
-  assert.equal(s.posts.length, 0);
-  const prompt = s.prompts[0];
-  assert.equal(prompt.danger, true);
-  assert.match(prompt.message, /192\.168\.1\.20:29998.*60 秒.*未保存.*取消/);
-  assert.equal(prompt.confirmLabel, "60 秒后关机");
-  s.confirmed = true;
-  h.click(shutdown); h.click(shutdown); h.click(cancel); await settle();
-  assert.deepEqual(s.posts, [{ url: lan, action: "shutdown", accountScope: owner }]);
-  assert.match(shutdown.textContent, /预计剩余 60 秒/);
-  assert.equal(shutdown.disabled, true);
-  assert.equal(h.button(/^休眠电脑/).disabled, true);
-  assert.equal(cancel.disabled, false, "the undo action stays available during countdown");
-  s.status.lastDispatch.status = "completed";
-  await s.advance(23000);
-  assert.match(shutdown.textContent, /预计剩余 37 秒/, "delayed WebView timers must follow elapsed time");
-  s.confirmed = false;
-  h.click(cancel); await settle();
-  assert.match(s.prompts.at(-1).message, /192\.168\.1\.20:29998.*其他设备/);
-  assert.equal(s.posts.length, 1);
-  s.confirmed = true;
-  h.click(cancel); await settle();
-  assert.equal(s.posts.at(-1).action, "cancel");
-  assert.match(cancel.textContent, /等待电脑确认/);
-  assert.equal(shutdown.disabled, true, "the queue receipt is not a successful cancellation");
-  await s.advance(1000);
-  s.status.lastDispatch.status = "completed";
-  await s.advance(1000);
-  assert.match(cancel.textContent, /电脑已确认取消/);
-  assert.equal(shutdown.disabled, false);
-  assert.equal(s.timers.size, 0);
-  assert.equal(s.posts.length, 2, "polling must never replay a command");
-}
-for (const mode of ["failed", "unmatched", "timeout", "malformed", "stale"]) {
-  const h = powerFixture(), s = h.state;
-  await h.render();
-  const shutdown = h.button(/^关闭电脑/);
-  if (mode === "timeout") s.error = Error("TIMEOUT");
-  if (mode === "malformed") s.reply = receipt("sleep");
-  h.click(shutdown); await settle();
-  if (mode === "failed") {
-    s.status.lastDispatch.status = "failed";
-    await s.advance(1000);
-    assert.match(shutdown.textContent, /执行失败/);
-    assert.equal(shutdown.disabled, false);
-  } else if (mode === "unmatched") {
-    const cancel = h.button(/^取消关机或重启/);
-    h.click(cancel); await settle();
-    s.status.lastDispatch = { ...receipt("cancel", 0), status: "completed" };
-    await s.advance(1000);
-    assert.match(cancel.textContent, /取消结果未确认/);
-    assert.equal(shutdown.disabled, true);
-    await s.advance(60000);
-    assert.match(shutdown.textContent, /预计时间已到/);
-    assert.doesNotMatch(shutdown.textContent, /已关机/);
-  } else if (mode === "stale") {
-    const check = deferred();
-    s.status = check.promise;
-    await s.advance(1000);
-    const before = shutdown.textContent;
-    h.api.deactivate();
-    check.resolve(approved); await settle();
-    assert.equal(shutdown.textContent, before);
-  } else {
-    assert.match(shutdown.textContent, /指令未确认/);
-    assert.doesNotMatch(shutdown.textContent, /已接收|剩余/);
-    assert.equal(h.button(/^取消关机或重启/).disabled, false);
-  }
-  assert.equal(s.timers.size, 0);
-  assert.equal(s.posts.length, mode === "unmatched" ? 2 : 1);
-}
-for (const change of ["account", "route", "replace"]) {
-  const h = powerFixture(), approval = deferred();
-  h.state.confirmed = approval.promise;
-  await h.render();
-  h.click(h.button(/^关闭电脑/)); await settle();
-  if (change === "account") h.state.owner = { owner: "account:other", revision: 2 };
-  if (change === "route") h.api.deactivate();
-  if (change === "replace") await h.render();
-  approval.resolve(true); await settle();
-  assert.equal(h.state.posts.length, 0, "a retired confirmation cannot shut down the host");
-}
-{
-  const h = powerFixture();
-  await h.render();
-  h.click(h.button(/^关闭电脑/)); await settle();
-  h.api.deactivate();
-  assert.equal(h.state.timers.size, 0);
-  await h.state.advance(11000);
-  await h.render();
-  assert.match(h.button(/^关闭电脑/).textContent, /预计剩余 49 秒/);
-  h.api.deactivate();
-}
-{
-  const h = powerFixture(createComputerControlService({ platform: "darwin" }).status());
-  await h.render();
-  assert.equal(h.button(/^取消关机/), null);
-  h.state.confirmed = false;
-  h.click(h.button(/^关闭电脑/)); await settle();
-  assert.match(h.state.prompts[0].message, /立即关机.*无法撤销/);
-  assert.doesNotMatch(h.state.prompts[0].message, /60 秒/);
+  await options.sendSleep(lan, "local", owner);
+  await options.sendSleep(lan, other.id, owner);
+  assert.equal(calls[0][2].cache, "no-store");
+  assert.deepEqual(calls.map(call => call[1]), ["/api/system/control", "/api/system/control", "/api/system/control/remote-sleep"]);
+  assert(calls.every(call => call[0] === lan && call[2].redirect === "error"));
+  assert(calls.slice(1).every(call => call[2].method === "POST" && call[2].accountScope === owner));
+  assert.deepEqual(structuredClone(calls[1][2].body), { action: "sleep" });
+  assert.deepEqual(structuredClone(calls[2][2].body), { targetId: other.id });
+  assert.throws(() => options.sendSleep(lan, "", owner));
+  assert.equal(calls.length, 3);
 }
 // The isolated controls do not mount the host. Keep the server change and hidden power-action guards.
 const appSource = fs.readFileSync(new URL("../android-client/www/app.js", import.meta.url), "utf8");
 const css = fs.readFileSync(new URL("../android-client/www/modules/tools/styles.css", import.meta.url), "utf8");
 assert.match(appSource.match(/function updateServer\([^]*?\n\}/)[0], /toolViews\?\.refreshComputerControlAccess\?\.\(\)/, "changing the connected server must refresh the local controls");
 assert.match(css, /\.computer-control-section\[hidden\]\s*\{\s*display:\s*none/, "author display:grid must not override hidden");
-console.log("Android sleep, shutdown and cancellation verified with mocked network, clock and OS actions.");
+console.log("Android multi-computer sleep, legacy compatibility, account/source changes and receipt checks passed (mocked actions).");
