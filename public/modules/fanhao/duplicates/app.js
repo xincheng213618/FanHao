@@ -509,10 +509,14 @@ async function readCatalog(request, force) {
     }
   };
   addPage(first, 0);
-  if (listRequest === request) displayLibraryRefresh(first.libraryRefresh);
+  if (listRequest === request) {
+    displayLibraryRefresh(first.libraryRefresh);
+    if (first.summary && unique.size < count) renderSummary(first.summary);
+  }
   // Load only indexed metadata, in bounded batches, so browser-local review
   // choices can be sorted across the entire result before UI pagination.
   for (let start = INDEX_BATCH_SIZE; start < count; start += INDEX_BATCH_SIZE * 4) {
+    if (listRequest === request) $("resultCount").textContent = `已读取 ${unique.size} / ${count} 组，正在核对索引…`;
     const offsets = Array.from({ length: 4 }, (_, index) => start + index * INDEX_BATCH_SIZE).filter(value => value < count);
     const pages = await Promise.all(offsets.map(readPage));
     pages.forEach((page, index) => addPage(page, offsets[index]));
@@ -633,6 +637,7 @@ async function load({ force = false } = {}) {
     if (version !== view || !active) return;
     request.abort(); // A failed batch may have other page reads in flight.
     if (catalog?.query === query) catalog = null;
+    $("summary").hidden = true;
     orderedGroups = [];
     total = 0; hasMore = false; $("status").textContent = error.message || "候选读取失败，请重试。"; $("status").classList.add("error"); $("retry").hidden = false; $("resultCount").textContent = "候选读取失败";
   } finally {

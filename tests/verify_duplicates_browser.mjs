@@ -55,7 +55,7 @@ async function verifyCatalogRecovery(browser, address) {
         }));
         return { ok: true, status: 200, headers: new Headers(), async json() {
           if (reads.length === 1 || offset > 0) await new Promise(resolve => { read.release = resolve; });
-          return { total, offset, groups };
+          return { total, offset, groups, summary: { candidateGroups: total } };
         } };
       };
     }, sourceGroups[0]);
@@ -63,7 +63,14 @@ async function verifyCatalogRecovery(browser, address) {
     const retry = tab.locator("#retry");
     for (const expected of [[0], [0, 0, 50, 100, 150, 200]]) {
       await tab.waitForFunction(count => window.reads.length === count && Boolean(window.reads.at(-1)?.release), expected.length);
+      if (expected.length > 1) {
+        assert.equal(await tab.locator("#summary").isVisible(), true, "show the first page's totals while other batches are pending");
+        assert.match(await tab.locator("#resultCount").textContent(), /50 \/ 301/);
+        assert.equal(await tab.locator(".duplicate-group").count(), 0, "never offer actions on an unverified partial catalog");
+        assert.equal(await tab.locator("#openReviewExport").isDisabled(), true);
+      }
       await tab.clock.fastForward(60_001);
+      assert.equal(await tab.locator("#summary").isVisible(), false, "discard totals from an incomplete read");
       assert.equal(await retry.isVisible(), true, "a stalled candidate batch must release the search controls");
       assert.match(await tab.locator("#status").textContent(), /超时/);
       assert.equal(await tab.locator("#search").isEnabled(), true);
