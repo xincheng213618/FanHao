@@ -59,6 +59,14 @@ async function verifyIndexPreview(browser, address) {
     assert.equal(await tab.locator("#cleanup").isDisabled(), true);
     assert.equal(await tab.locator("#openReviewExport").isDisabled(), true);
     assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal(await tab.locator(".index-preview").evaluate(row => row.getBoundingClientRect().bottom <= innerHeight), true,
+      "the first candidate must be visible before scrolling on a phone");
+    await tab.setViewportSize({ width: 360, height: 740 });
+    assert.equal(await tab.locator(".index-preview").evaluate(row => row.getBoundingClientRect().bottom <= innerHeight), true);
+    const scope = tab.locator(".scope-note");
+    await scope.locator("summary").click();
+    assert.equal(await scope.locator("p").first().isVisible(), true);
+    await scope.locator("summary").click();
     gate.resolve();
     await tab.locator(".duplicate-group").waitFor();
     assert.deepEqual(requests, ["index", "details"], "every new visit checks current filesystem availability after the preview");
