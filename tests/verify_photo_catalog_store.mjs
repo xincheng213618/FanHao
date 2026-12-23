@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createImageGalleryDbService } from "../src/modules/content-index/server/image-gallery-db-service.js";
 import { createImageLibraryIndexService } from "../src/modules/content-index/server/image-library-index-service.js";
 import { createPhotoCatalogService } from "../src/modules/photos/server/photo-catalog-service.js";
+import { createPhotoCatalogReads } from "../src/modules/photos/server/photo-catalog-reads.js";
 import { routePhotosApi } from "../src/modules/photos/server/routes.js";
 import { ARCHIVE_IMAGE_INDEXER_VERSION, archiveDiskSignature } from "../src/platform/server/archive-image-service.js";
 import { createVerifiedTempDir } from "./verified-temp-cleanup.mjs";
@@ -335,6 +336,25 @@ try {
   assert.deepEqual(commit(freshMerge, "merge-pair", reopened), { work: mergeResult.work, replayed: true });
   assert.equal(reopened.detail(id).title, "Should roll back");
   assert.deepEqual(reopened.stats(), seedStats);
+  const reads = createPhotoCatalogReads(reopened);
+  try {
+    await reads.start();
+    assert(reopened.readSource()?.path, "exercise the file-backed read-only workers");
+    const stats = reads.read(null, true);
+    const facets = reads.read({ limit: 1 }, true);
+    assert.deepEqual(reads.read({ limit: 40 }, false), reopened.list({ limit: 40 }, { includeFacets: false }));
+    assert.deepEqual(await stats, seedStats);
+    assert.deepEqual(await facets, reopened.list({ limit: 1 }));
+    await assert.rejects(reads.read({ q: "x".repeat(301) }, true), { statusCode: 400 });
+    const abort = new AbortController();
+    const pending = reads.read(null, true, abort.signal);
+    abort.abort();
+    await assert.rejects(pending, { statusCode: 503 });
+    reads.beginStop();
+    assert.throws(() => reads.read({}, false), { statusCode: 503 });
+  } finally {
+    await reads.stop();
+  }
   console.log("photo catalog store verification passed");
 } finally {
   gallery.close();

@@ -17,6 +17,7 @@ export function createCollectionQueryService({
   getLibrary,
   maxWorkLimit,
   playbackProgressService,
+  primeWorkInfoFacets,
   prewarmCoreWorkCovers,
   prewarmRemoteImagesForWorks,
   prewarmVideoProbesForWorks,
@@ -63,6 +64,7 @@ export function createCollectionQueryService({
 
     const queried = preparedQuery(["favorites", selectedFolderId, filter, query], () => {
       const favorites = favoriteStateService.favoriteWorks(selectedFolderId);
+      if (query) primeWorkInfoFacets?.(favorites);
       const matches = query ? favorites.filter(createWorkTitleMatcher(query, work => workInfoFacetRow(work.id)?.code)) : favorites;
       return queryWorks(matches, filter);
     }, sort);
@@ -159,6 +161,7 @@ export function createCollectionQueryService({
       if (!progress || progress.position <= 0) return false;
       return watch === "finished" ? progress.percent >= 100 : progress.percent < 100;
     });
+    if (query) primeWorkInfoFacets?.(works);
     return query ? works.filter(createWorkTitleMatcher(query, work => workInfoFacetRow(work.id)?.code)) : works;
   }
 

@@ -78,6 +78,7 @@ export function createWorkQueryService({
   workHasCoreCover,
   workHasLocalMarker,
   workInfoFacetRow = () => null,
+  primeWorkInfoFacets,
   withWorkInfoReadStatus = (callback) => ({ value: callback(), cacheable: true }),
   workInfoReadCacheable = () => true,
   withWorkSearchReadStatus = (callback) => ({ value: callback(), cacheable: true }),
@@ -408,15 +409,19 @@ export function createWorkQueryService({
         prewarmWorkInfoDetails(missing);
       }
     }
+    options.mark?.("covers");
     // Use the same trait projection as the list facets instead of building a
     // separate version in the card presenter and immediately replacing it.
     const cardOptions = { ...options, includeTraits: false };
     const traitStamp = missing.length ? currentStamp() : undefined;
     const page = pageSource.map((work) => preparedPublicWork(work, cardOptions, traitStamp));
+    options.mark?.("cards");
     prewarmRemoteImagesForWorks(page);
+    options.mark?.("imageQueue");
     const traitFacets = options.traitFacetSource
       ? workTraitFacets(options.traitFacetSource, url)
       : workTraitFacets(works);
+    options.mark?.("traitFacets");
     const payload = { ...extra, count: page.length, total, limit, offset, sort, traitFacets, works: page };
     if (recordPerformanceSpan) recordPerformanceSpan("page-hydrate", performance.now() - pageStarted);
     return payload;
@@ -482,7 +487,16 @@ export function createWorkQueryService({
     return withWorkInfoReadStatus(() => loadListFromWorksPayload(sourceWorks, url, extra, options, filterContext)).value;
   }
 
+  function primeFacetRows(works) {
+    if (!primeWorkInfoFacets || !works.length) return;
+    ensureDerivedCacheStamp();
+    const stamp = currentStamp();
+    if (works.some(work => compactFacetCache.get(work)?.stamp !== stamp)) primeWorkInfoFacets(works);
+  }
+
   function loadListFromWorksPayload(sourceWorks, url, extra, options, filterContext) {
+    primeFacetRows(options.traitFacetSource || sourceWorks);
+    options.mark?.("facetRows");
     const filter = extra.filter || url.searchParams.get("filter") || "all";
     const sort = url.searchParams.get("sort") || "releaseDesc";
     const cached = filterContext ? derivedBudget.read(filterContext.cache, filterContext.key) : null;
@@ -502,7 +516,9 @@ export function createWorkQueryService({
         : visibleWorks;
       cacheable = Boolean(filterContext) && prepared.cacheable;
     }
+    options.mark?.("filtered");
     const works = sortWorkList(matchedWorks, sort, options);
+    options.mark?.("sorted");
     const payload = pagedWorksPayload(works, url, {
       ...extra,
       filter,
@@ -561,6 +577,7 @@ export function createWorkQueryService({
     const stamp = currentStamp();
     const source = cachedListSourceResult(scope, filter, stamp, category, excludeWestern);
     const filtered = source.works;
+    if (!peopleCounts) primeFacetRows(filtered);
     const works = sortWorkList(filtered, sort);
     if (peopleCounts) return peopleCountPage(works, url);
     const payload = pagedWorksPayload(works, url, {
@@ -825,6 +842,7 @@ export function createWorkQueryService({
     mark("source");
     const categoryWorks = cachedSearchCategory(source, category);
     mark("category");
+    if (!peopleCounts) primeFacetRows(categoryWorks);
     const facets = peopleCounts ? null : cachedSearchFacets(source, category, categoryWorks);
     mark("facets");
     const filteredWorks = cachedSearchFilter(source, category, categoryWorks, filter);

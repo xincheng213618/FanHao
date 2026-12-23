@@ -456,10 +456,13 @@ export function createMusicActions({ state, api, player, view, router, showError
       }
       view.setMusicListLoadingState(true, { append });
     }
-    const listsPromise = append ? Promise.resolve() : Promise.all([
+    const readSideLists = () => Promise.all([
       sideListCacheFresh(music().playlistsLoadedAt) ? Promise.resolve() : loadPlaylists(signal, request),
       sideListCacheFresh(music().smartPlaylistsLoadedAt) ? Promise.resolve() : loadSmartPlaylists(signal, request)
     ]);
+    // The local server also computes smart playlist totals synchronously.
+    // Starting it before the catalog can block the tracks response itself.
+    const listsPromise = append || deferSideLists ? null : readSideLists();
     let data, readPage, rebased = false;
     try {
       const catalogue = musicCataloguePages(request);
@@ -494,7 +497,7 @@ export function createMusicActions({ state, api, player, view, router, showError
             || (data.offset != null && data.offset !== request.offset))) {
           throw new Error("音乐列表数据不完整，请重试");
         }
-        if (!deferSideLists) await listsPromise;
+        if (listsPromise) await listsPromise;
         if (!request.recheckSelection || !readPage || !isMusicLoadCurrent(request)) break;
         if (!isTrackAccountCurrent(request.account)) { finishMusicLoad(request); return; }
         // Reuse this selection's signal, route and loading state. A field patch
@@ -620,6 +623,7 @@ export function createMusicActions({ state, api, player, view, router, showError
     lastAcceptedListRead = { generation: request.generation, navigation: request.navigation,
       selection: request.selection, account: request.account };
     finishMusicLoad(request, deferSideLists);
+    if (deferSideLists) void readSideLists();
     if (background) return;
     if (!isForegroundCurrent(request)) {
       // Picking a song changes playback ownership, but this request still owns

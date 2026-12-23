@@ -441,6 +441,9 @@ async function selectPerson(personId, options = {}) {
       formatLibraryPaths(indexedPerson.sourcePaths || [indexedPerson.relativePath])
     );
     renderPersonProfile(state.selectedPerson);
+  } else {
+    state.selectedPerson = null;
+    setMainHeader("人物作品", "正在读取作品…");
   }
 
   const finishWorkRead = onWorkRead(query, isCurrent);

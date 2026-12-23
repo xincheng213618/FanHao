@@ -1,6 +1,7 @@
 import { routePhotosApi } from "./routes.js";
 import { createPhotosSettingsProvider } from "./settings.js";
 import { createPhotoCatalogService } from "./photo-catalog-service.js";
+import { createPhotoCatalogReads } from "./photo-catalog-reads.js";
 import { createPhotoCatalogIntake } from "./photo-catalog-intake.js";
 import { createPhotoCoverWarmJob } from "./photo-cover-warm-job.js";
 
@@ -23,7 +24,8 @@ export function createPhotosRuntime(deps) {
     buildPlan: deps.getPhotoCoverWarmPlan,
     warmCover: deps.photoSetService.warmImageCover
   });
-  const routeDeps = { ...deps, catalog, catalogIntake, coverWarmJob };
+  const catalogReads = catalog && createPhotoCatalogReads(catalog);
+  const routeDeps = { ...deps, catalog, catalogReads, catalogIntake, coverWarmJob };
 
   async function routeApi(req, res, url) {
     return routePhotosApi(req, res, url, routeDeps);
@@ -91,11 +93,13 @@ export function createPhotosRuntime(deps) {
 
   return { routeApi, routeMedia, settings,
     start: async () => {
+      await catalogReads?.start();
       await deps.photoSetService.start?.();
       await deps.mangaService?.startChapterReads?.();
       coverWarmJob?.start();
     },
     beginStop: () => {
+      catalogReads?.beginStop();
       coverWarmJob?.beginStop();
       deps.mangaService?.beginStopChapterReads?.();
       deps.photoSetService.beginStop?.();
@@ -112,7 +116,7 @@ export function createPhotosRuntime(deps) {
         await coverWarmJob?.stop();
         deps.releasePhotoSetLookup?.();
       };
-      const stopped = await Promise.allSettled([stopMangaReaders(), stopPhotoReaders()]);
+      const stopped = await Promise.allSettled([stopMangaReaders(), stopPhotoReaders(), catalogReads?.stop()]);
       const errors = stopped.filter(result => result.status === "rejected").map(result => result.reason);
       if (errors.length === 1) throw errors[0];
       if (errors.length) throw new AggregateError(errors, "Reader services have not finished stopping");

@@ -1,5 +1,4 @@
 import { createApiClient } from "./api.js?v=20260701-gallery-merge-01";
-import { readWithTimeout } from "./read-timeout.js";
 import { adminUrl } from "./admin-navigation.js?v=20260727-admin-merge-01";
 import { installAndroidClientReturn, isLocalHostName, prepareClientShell } from "./client-shell.js?v=20260712-project-refactor-03";
 import { normalizeRoute, routeFromUrl, routeUrl } from "./router.js?v=20261113-novel-reading-filter-01";
@@ -19,21 +18,13 @@ export async function bootStandaloneApp() {
   const api = createApiClient({ isAndroidClient });
   const state = createStandaloneState(initialRoute.view);
   const els = createElementIndex();
-  const overview = initialRoute.view === "gallery" && initialRoute.galleryMode === "photo" && !initialRoute.galleryAlbumId
-    ? beginPhotoOverview(api) : null;
-  const pages = await loadCurrentModule(initialRoute.view).catch(error => {
-    overview?.controller.abort();
-    throw error;
-  });
+  const pages = await loadCurrentModule(initialRoute.view);
   const startupRoute = normalizeRoute(routeFromUrl());
   if (startupRoute.view !== initialRoute.view) {
-    overview?.controller.abort();
     window.location.replace(window.location.href);
     return;
   }
-  const startupOverview = startupRoute.view === "gallery" && startupRoute.galleryMode === "photo" ? overview : null;
-  if (!startupOverview) overview?.controller.abort();
-  const host = createHost({ api, els, initialParams, pages, state, startupOverview });
+  const host = createHost({ api, els, initialParams, pages, state });
 
   prepareClientShell();
   document.documentElement.classList.toggle("android-client", isAndroidClient);
@@ -43,19 +34,10 @@ export async function bootStandaloneApp() {
   host.installHistory();
   host.initializeHistory(startupRoute);
   host.applyRoute(startupRoute);
-  await host.waitForRoute();
+  // Each module has mounted its navigation and owns its loading/error state.
+  // Keep the route promise for startup recovery, but let the first paint through.
   document.documentElement.classList.remove("app-module-loading");
-}
-
-function beginPhotoOverview(api) {
-  const endpoint = "/api/image-library/summary?mode=photo";
-  const controller = new AbortController();
-  const read = readWithTimeout(new AbortController(), signal => api(endpoint, { method: "GET", signal }), {
-    parentSignal: controller.signal, timeoutMessage: "图库读取超时，请重试"
-  });
-  // The gallery owns the outcome once its module is ready.
-  void read.catch(() => {});
-  return { endpoint, controller, read };
+  await host.waitForRoute();
 }
 
 async function loadCurrentModule(view) {
@@ -86,7 +68,7 @@ async function loadCurrentModule(view) {
   }
 }
 
-function createHost({ api, els, initialParams, pages, state, startupOverview }) {
+function createHost({ api, els, initialParams, pages, state }) {
   let page = null;
   let galleryRenderer = null;
   let routeApplication = Promise.resolve();
@@ -126,7 +108,6 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
     });
     page = pages.createPage({
       ...shared,
-      startupOverview,
       galleryListRoute: () => routeUrl(currentRouteSnapshot({ galleryMediaId: "" }), { initialParams }),
       clearPersonSelection: () => {
         state.selectedPersonId = null;
@@ -330,7 +311,7 @@ function createHost({ api, els, initialParams, pages, state, startupOverview }) 
         const position = next.galleryMode === "photo" ? owner.photoListPosition : null;
         page.applyRouteState(next, position);
         syncBodyClasses();
-        page.enter({ skipRoute: true });
+        page.enter({ skipRoute: true, openingReader: Boolean(next.galleryAlbumId || next.galleryMediaId || next.galleryComicId) });
         if (position && !next.galleryAlbumId) {
           photoListRestore = new AbortController();
           galleryRenderer.restorePhotoHistoryPosition(position, photoListRestore, owner.focusPhotoListCard);

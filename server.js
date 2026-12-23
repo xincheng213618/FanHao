@@ -553,6 +553,7 @@ const manualCoverStateService = createManualCoverStateService({
   workInfoRow
 });
 const workFilterService = createWorkFilterService({
+  primeWorkInfoFacets: workInfoService.primeFacetRows,
   favoriteStateService,
   isVrWork,
   playbackProgressService,
@@ -1316,6 +1317,7 @@ const moduleRegistry = await discoverFanHaoModules({
         workHasCoreCover,
         workHasLocalMarker,
         workInfoFacetRow,
+        primeWorkInfoFacets: workInfoService.primeFacetRows,
         workInfoRow,
         withWorkInfoReadStatus,
         workInfoReadCacheable,
@@ -1925,6 +1927,7 @@ function workInfoDetailRow(workId, options) {
 }
 
 function prewarmWorkInfoDetails(works) {
+  workInfoService.primeFacetRows(works);
   return workInfoService.prewarmDetailRows((Array.isArray(works) ? works : []).map((work) => work?.id), { includeMetadata: false });
 }
 

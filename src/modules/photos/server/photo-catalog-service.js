@@ -798,5 +798,14 @@ export function createPhotoCatalogService({
     } };
   }
 
-  return { preview, confirm, detail, list, seedScannedArchives, stats };
+  // Initialize the schema on the owning connection before a read-only worker
+  // opens it. In-memory databases and outer transactions must stay local.
+  function readSource() {
+    const db = database();
+    if (db.isTransaction || !db.location) return null;
+    const path = db.location("main");
+    return path ? { path, stamp: catalogCountStamp(db) } : null;
+  }
+
+  return { preview, confirm, detail, list, seedScannedArchives, stats, readSource };
 }

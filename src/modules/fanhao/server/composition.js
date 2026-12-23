@@ -50,7 +50,7 @@ export function createFanhaoDependencies(deps) {
       "workFacets",
       "workInfoFacetRow",
       "workQueryStamp"
-    ]), withWorkInfoReadStatus: deps.withWorkInfoReadStatus, workInfoReadCacheable: deps.workInfoReadCacheable },
+    ]), primeWorkInfoFacets: deps.primeWorkInfoFacets, withWorkInfoReadStatus: deps.withWorkInfoReadStatus, workInfoReadCacheable: deps.workInfoReadCacheable },
     works: { ...pick(deps, [
       "actorMovieInfoStamp",
       "adminCoreMutationService",
@@ -133,6 +133,7 @@ export function createFanhaoDependencies(deps) {
       actorMissingSearchResultForPeople: deps.actorMissingSearchResultForPeople,
       enrichLocalWorksWithActorMovieIndexResult: deps.enrichLocalWorksWithActorMovieIndexResult,
       mergedActorMovieRowsResult: deps.mergedActorMovieRowsResult,
+      primeWorkInfoFacets: deps.primeWorkInfoFacets,
       withWorkInfoReadStatus: deps.withWorkInfoReadStatus,
       workInfoReadCacheable: deps.workInfoReadCacheable,
       withWorkSearchReadStatus: deps.withWorkSearchReadStatus,

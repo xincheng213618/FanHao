@@ -17,6 +17,7 @@ const localCollectionKey = new URLSearchParams(location.search).get("localCollec
 const number = new Intl.NumberFormat("zh-CN");
 const fields = ["q", "category", "collection", "person", "scope", "sort"];
 let controller;
+let facetController;
 let statsController;
 let filterKey;
 let nextOffset = null;
@@ -255,17 +256,35 @@ function updateCounts(serverCounts) {
   counts.hidden = false;
 }
 
+function showFacets(facets) {
+  showFacet("category", facets?.categories, "全部分类");
+  showFacet("collection", facets?.collections, "全部合集");
+  showFacet("person", facets?.people, "全部人物");
+}
+
+async function loadDirectoryFacets() {
+  const request = facetController = new AbortController();
+  try {
+    const data = await api(`${endpoint}?limit=1`, { signal: request.signal });
+    if (!request.signal.aborted) showFacets(data.facets);
+  } catch {
+    if (!request.signal.aborted) setStatus(status, "分类统计暂不可用，仍可浏览或搜索目录。", true);
+  } finally {
+    if (facetController === request) facetController = null;
+  }
+}
+
 async function loadDirectory(offset = 0) {
   controller?.abort();
   const request = new AbortController();
   controller = request;
   const params = new URLSearchParams(filterKey);
   params.set("limit", "40");
-  if (offset) {
-    params.set("offset", String(offset));
-    params.set("facets", "0");
-  }
+  const deferFacets = !offset && !filterKey;
+  if (offset) params.set("offset", String(offset));
+  if (offset || deferFacets) params.set("facets", "0");
   if (!offset) {
+    facetController?.abort();
     results.replaceChildren();
     visibleLocal = visibleSource = 0;
     nextOffset = null;
@@ -279,11 +298,7 @@ async function loadDirectory(offset = 0) {
     const data = await api(`${endpoint}?${params}`, { signal: request.signal });
     if (request.signal.aborted) return;
     const items = data.items || [];
-    if (!offset) {
-      showFacet("category", data.facets?.categories, "全部分类");
-      showFacet("collection", data.facets?.collections, "全部合集");
-      showFacet("person", data.facets?.people, "全部人物");
-    }
+    if (!offset && !deferFacets) showFacets(data.facets);
     results.append(...items.map(directoryItem));
     visibleLocal += items.filter((item) => item.archives?.length).length;
     visibleSource += items.filter((item) => item.sources?.length).length;
@@ -292,6 +307,7 @@ async function loadDirectory(offset = 0) {
     nextOffset = items.length && loaded < data.total ? loaded : null;
     more.hidden = nextOffset === null;
     setStatus(status, loaded ? `已显示 ${number.format(loaded)} / ${number.format(data.total)} 部作品` : "没有符合条件的套图。");
+    if (deferFacets) void loadDirectoryFacets();
   } catch (error) {
     if (!request.signal.aborted) setStatus(status, `读取目录失败。可以重新搜索或加载更多。 ${error.message}`, true);
   } finally {

@@ -80,7 +80,8 @@ const state = {
 };
 
 installEvents();
-await Promise.allSettled([loadNavigation(), loadSummary()]);
+// The page shell is ready. A slow directory tree must not hide the drive cards.
+void Promise.allSettled([loadNavigation(), loadSummary()]);
 
 async function loadNavigation() {
   const modules = await loadModuleCatalog(() => readCache(signal => api("/api/modules", { signal })));

@@ -314,6 +314,14 @@ assert.deepEqual(service.itemsPayload(url({ mode: "photo", person: "Lena Raz" })
 assert.equal(parseWesternPhotoAlbum({ ...westernRows[0], category: "[COS]" }), null);
 assert.equal(parseWesternPhotoAlbum({ ...westernRows[1], title: "Aksiniasem" }), null);
 
+imageIndex = { ...imageIndex, photoSets };
+const analysisRead = service.photoLibraryAnalysisPayload();
+assert.equal(service.photoLibraryAnalysisPayload(), analysisRead, "concurrent analysis shares one index read");
+const analysis = await analysisRead;
+assert.equal(analysis.scannedAt, imageIndex.scannedAt);
+assert.equal(analysis.totals.albums, analysis.collections.reduce((sum, item) => sum + item.count, 0));
+imageIndex = { ...imageIndex, photoSets: [] };
+assert.notEqual(await service.photoLibraryAnalysisPayload(), analysis, "a replaced index invalidates the analysis");
 console.log("image-library-service: ok");
 
 function photo(id, category, subCategory, personName, relativePath, size, updatedAt) {

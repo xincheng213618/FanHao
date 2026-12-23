@@ -384,8 +384,15 @@ async function bootShortVideoApp() {
   markShortVideoPerformance("initial-route-start", {
     videoId: initialRoute.shortVideoId || ""
   });
-  await applyShortVideoRoute(initialRoute);
+  const initialLocation = window.location.href;
+  const initialRead = applyShortVideoRoute(initialRoute);
+  if (!initialRoute.shortVideoId) {
+    state.routeReady = true;
+    document.documentElement.classList.remove("app-module-loading");
+  }
+  await initialRead;
   state.routeReady = true;
+  if (window.location.href !== initialLocation) return;
   // A failed deep link still owns the viewer until the user leaves it.
   const keepTarget = !state.shortVideo.current && initialRoute.shortVideoId
     && (shortVideoPage.hasViewer() || state.shortVideo.mode === "collection")

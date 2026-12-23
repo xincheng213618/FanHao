@@ -1995,6 +1995,8 @@ export function createImageLibraryService({
   let cachedPhotoAnalysis = null;
 
   function photoLibraryAnalysisPayload(options = {}) {
+    const source = options.readSnapshot && photoLibraryStore?.analysisSource?.();
+    if (source) return options.readSnapshot({ ...source, photoCollectionRootValue });
     const index = getPhotoIndex(options);
     if (cachedPhotoAnalysis?.index === index) return cachedPhotoAnalysis.payload;
     const groups = new Map();

@@ -9,6 +9,7 @@ import { createImageLibraryIndexService } from "../src/modules/content-index/ser
 import { createImageLibraryService, PHOTO_COLLECTION_SORTS } from "../src/modules/content-index/server/image-library-service.js";
 import { createPhotoLibraryStore } from "../src/modules/content-index/server/photo-library-store.js";
 import { routeContentIndexApi } from "../src/modules/content-index/server/routes.js";
+import { createContentIndexRuntime } from "../src/modules/content-index/server/runtime.js";
 import { createPhotoSetService } from "../src/modules/photos/server/photo-set-service.js";
 import { routePhotosApi } from "../src/modules/photos/server/routes.js";
 import { readJsonBody, safeChildPath } from "../src/platform/server/request-io.js";
@@ -142,6 +143,29 @@ try {
   fs.writeFileSync(jsonPath, "invalid JSON must never be read or overwritten");
   assert.equal(owner.photoSetById("album-501"), null, "empty SQLite stays empty until a scan or explicit import");
   store.publish(snapshot, { photo: true, media: true, expectedRevision: "", expectedMediaRevision: "" });
+  const runtime = createContentIndexRuntime({
+    imageLibraryService: sql,
+    sendJson(res, status, body) { assert.equal(status, 200); res.body = body; }
+  });
+  try {
+    await runtime.start();
+    const url = new URL("http://fixture/api/image-library/photo-analysis");
+    const request = async () => {
+      const res = {};
+      await runtime.routeApi({ method: "GET" }, res, url);
+      return res.body;
+    };
+    assert.equal(store.analysisSource().path, dbPath);
+    const [first, second] = await Promise.all([request(), request()]);
+    assert.equal(first, second, "concurrent reads share the same analysis");
+    assert.deepEqual(first, legacy.photoLibraryAnalysisPayload(), "worker uses the same grouping and numbering as the full snapshot");
+    assert.equal(first, await request(), "a completed analysis is reused until the index changes");
+    store.publish(snapshot, { expectedRevision: store.revision() });
+    assert.notEqual(first, await request(), "a new publication invalidates the analysis");
+  } finally {
+    runtime.beginStop();
+    await runtime.stop();
+  }
   const warmPlan = store.coverWarmPlan();
   const warmIds = warmPlan.flatMap(group => group.albums);
   assert.ok(warmPlan.every(group => group.title && group.albums.length));

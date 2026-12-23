@@ -192,7 +192,7 @@
     "verify:collection-query-cache": "node tests/verify_collection_query_reuse.mjs && npm run verify:collection-history-window",
     "verify:collection-history-window": "node tests/verify_collection_history_window.mjs",
     "verify:work-detail-cache": "node tests/verify_work_detail_cache.mjs",
-    "verify:person-page-cache": "node tests/verify_person_page_cache_keys.mjs && node tests/verify_person_page_cache_budget.mjs",
+    "verify:person-page-cache": "node tests/verify_person_page_cache_keys.mjs && node tests/verify_person_page_cache_budget.mjs && node tests/verify_work_facet_subset.mjs",
     "verify:work-page-cache": "node tests/verify_work_page_cache_keys.mjs",
     "verify:work-info-cache": "node tests/verify_work_info_detail_cache.mjs && node tests/verify_work_info_summary_projection.mjs && npm run verify:work-detail-facets && npm run verify:work-facet-tags && npm run verify:work-info-recovery",
     "verify:work-detail-facets": "node tests/verify_work_detail_facet_read.mjs",

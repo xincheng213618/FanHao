@@ -99,7 +99,7 @@ export async function routeContentIndexApi(req, res, url, deps) {
 
   if (url.pathname === "/api/image-library/photo-analysis" && req.method === "GET") {
     try {
-      sendJson(res, 200, imageLibraryService.photoLibraryAnalysisPayload());
+      sendJson(res, 200, await imageLibraryService.photoLibraryAnalysisPayload({ readSnapshot: deps.readAnalysis }));
     } catch (error) {
       sendJson(res, error.statusCode || 500, { error: error.message || "套图分析读取失败" });
     }

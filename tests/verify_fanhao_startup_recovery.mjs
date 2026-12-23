@@ -26,6 +26,11 @@ export async function runStartupRecovery({ casePattern = "" } = {}) {
         const scope = url.searchParams.get("scope") || "main";
         json(res, { people: [0, 1, 2].map(index => ({ id: `person-${index}`, name: `Synthetic ${scope} person ${index}`, workCount: 3 })), works: [], totals: {}, user: {}, access: { mode: "local" }, scope }); return;
       }
+      if (url.pathname === "/api/people/person-1") {
+        json(res, { person: { id: "person-1", name: "Direct actor" },
+          works: [{ id: "direct", title: "Direct work", videoCount: 1 }], total: 1, count: 1 });
+        return;
+      }
       if (["/api/favorites", "/api/history", "/api/works", "/api/search"].includes(url.pathname)) {
         if (current.invalidPage === url.pathname) {
           current.invalidPage = "";
@@ -200,13 +205,37 @@ export async function runStartupRecovery({ casePattern = "" } = {}) {
         assert.equal(await page.locator(".work-card").count(), 3);
       } finally { await page.close(); }
     });
-    await run("startup retry refreshes a collection that also failed while offline", async () => {
+    for (const path of ["/fanhao?personId=person-1", "/fanhao/favorites", "/fanhao/history", "/fanhao/vr"]) {
+      await run(`${path} shows cards before library metadata and keeps the mounted list`, async () => {
+        const pending = gate();
+        const page = await open(path, [pending], false, "", { waitUntil: "domcontentloaded" });
+        try {
+          page.setDefaultTimeout(5000);
+          const card = page.locator(".work-card").first();
+          await card.waitFor();
+          const mounted = await card.elementHandle();
+          assert.equal(await page.evaluate(() => getComputedStyle(document.body).visibility), "visible");
+          const response = page.waitForResponse(r => new URL(r.url()).pathname === "/api/library");
+          pending.release();
+          await response;
+          await frames(page);
+          assert.ok(await mounted.evaluate(node => node.isConnected), "late metadata must not rebuild the work cards");
+          assert.equal(runtime.reads.length, 1);
+          if (path.includes("personId=")) {
+            assert.equal(await page.locator("#currentTitle").textContent(), "Direct actor");
+            assert.equal(new URL(page.url()).searchParams.get("personId"), "person-1");
+          }
+        } finally { pending.release(); await page.close(); }
+      });
+    }
+    await run("offline collection recovery is independent of background metadata", async () => {
       const page = await open("/fanhao/favorites", [{ error: "Synthetic offline metadata failure" }], false, "Synthetic offline collection failure");
       try {
-        await errorVisible(page, "Synthetic offline metadata failure"); await page.waitForLoadState("networkidle");
+        await errorVisible(page, "Synthetic offline collection failure"); await page.waitForLoadState("networkidle");
+        assert.equal(await page.locator(".library-retry-button").count(), 0);
         runtime.plans = [{}]; runtime.collectionError = "";
-        await page.locator(".library-retry-button").focus(); await page.keyboard.press("Enter");
-        await page.waitForFunction(() => document.querySelector(".work-card") || document.querySelector(".collection-retry-button"));
+        await page.locator(".collection-retry-button").focus(); await page.keyboard.press("Enter");
+        await page.locator(".work-card").first().waitFor();
         assert.equal(await page.locator(".work-card").count(), 3, "explicit startup recovery must refresh an earlier offline collection failure instead of requiring another retry");
         assert.equal(await page.locator(".collection-retry-button").count(), 0);
       } finally { await page.close(); }

@@ -120,6 +120,13 @@ export function createPhotoLibraryStore({ getDb, archiveExts, photoSetRoots, dir
     return readRevision(getDb()) || "";
   }
 
+  function analysisSource() {
+    const db = getDb();
+    const path = !db.isTransaction && db.location?.("main");
+    const revision = path && readRevision(db);
+    return revision ? { path, revision, archiveExts, photoSetRoots } : null;
+  }
+
   function mediaRevision() {
     return getDb().prepare("SELECT revision FROM gallery_media_library_snapshot WHERE id=1 AND identity=?").get(mediaIdentity)?.revision || "";
   }
@@ -573,6 +580,6 @@ export function createPhotoLibraryStore({ getDb, archiveExts, photoSetRoots, dir
     return counts;
   }
 
-  return { archiveMarks, byId, collectionPage, contentImageCounts, coverWarmPlan, hasSnapshot, index, indexForCategory, indexForPerson,
+  return { analysisSource, archiveMarks, byId, collectionPage, contentImageCounts, coverWarmPlan, hasSnapshot, index, indexForCategory, indexForPerson,
     indexedMediaRoots, indexedPhotoRoots, mediaIndex, mediaRevision, publish, publishedMediaById, rescanBaseline, revision, setArchiveMarkedA, summary };
 }

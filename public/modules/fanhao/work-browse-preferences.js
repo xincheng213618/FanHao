@@ -21,6 +21,10 @@ export function createWorkBrowsePreferences({ isAndroidClient, state }) {
 
   function canRestore() {
     if (isAndroidClient || !/^\/fanhao\/?$/.test(location.pathname) || location.search || location.hash) return false;
+    return hasSaved();
+  }
+
+  function hasSaved() {
     // Legacy entries had no owner and cannot be attributed to the current user.
     try { return Object.keys(localStorage).some(key => key.startsWith(prefix)); }
     catch { return false; }
@@ -60,5 +64,5 @@ export function createWorkBrowsePreferences({ isAndroidClient, state }) {
     } catch { /* Browsing works when browser storage is unavailable. */ }
   }
 
-  return { canRestore, read, remember };
+  return { canRestore, hasSaved, read, remember };
 }

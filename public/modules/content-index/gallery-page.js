@@ -39,7 +39,6 @@ export function createGalleryPage(deps) {
   let librarySummaryRequest = null;
   let librarySummaryFailure = null;
   let loadedSummaryEndpoint = "";
-  let startupOverview = deps.startupOverview || null;
   let readerGeneration = 0;
   let readerOwner = null;
   let readerStatusRequest = null;
@@ -67,7 +66,15 @@ export function createGalleryPage(deps) {
     renderGalleryView();
     window.clearTimeout(librarySummaryTimer);
     if (imageModule) {
-      void loadImageLibrary();
+      // The list and reader own their own queries. Don't put a catalog-wide
+      // summary ahead of the first page on the same local server.
+      if (!options.openingReader && imageLibraryListNeedsLoad() && !isImageLibraryListLoading()) {
+        void loadImageLibraryItems({ renderStart: false });
+      }
+      librarySummaryTimer = window.setTimeout(() => {
+        librarySummaryTimer = 0;
+        void loadImageLibrary();
+      }, 100);
     } else {
       librarySummaryTimer = window.setTimeout(() => {
         librarySummaryTimer = 0;
@@ -219,25 +226,22 @@ export function createGalleryPage(deps) {
       refreshGalleryAfterLibraryChange({ preserveScroll: true });
       return;
     }
-    const early = startupOverview?.endpoint === endpoint ? startupOverview : null;
-    if (!early) startupOverview?.controller.abort();
-    startupOverview = null;
-    const request = { endpoint, controller: early?.controller || new AbortController(), promise: null };
+    const request = { endpoint, controller: new AbortController(), promise: null };
     librarySummaryRequest = request;
     state.gallery.loading = true;
     setLibraryStatus(options.refresh ? "正在刷新图像资料库索引" : "正在读取图像资料库");
-    request.promise = readLibrarySummary(request, options, early?.read);
+    request.promise = readLibrarySummary(request, options);
     refreshGalleryAfterLibraryChange({ preserveScroll: true, summaryChanged: true });
     return request.promise;
   }
 
-  async function readLibrarySummary(request, options, earlyRead) {
+  async function readLibrarySummary(request, options) {
     const isCurrent = () => librarySummaryRequest === request && !request.controller.signal.aborted;
     try {
       const signal = request.controller.signal;
-      const data = await (earlyRead || (options.refresh
+      const data = await (options.refresh
         ? api(request.endpoint, { method: "POST", signal })
-        : readGallery(request.endpoint, { method: "GET", signal })));
+        : readGallery(request.endpoint, { method: "GET", signal }));
       if (!isCurrent()) return null;
       state.gallery.data = data;
       loadedSummaryEndpoint = request.endpoint;

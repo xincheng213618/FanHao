@@ -118,7 +118,7 @@ if (els.classificationLink) {
   els.classificationLink.href = routeUrl({ q: classificationQuery("all") }, { initialParams, hash: "" });
 }
 const isAndroidClient = initialParams.get("client") === "android";
-const { canRestore: canRestoreBrowse, read: readWorkBrowsePreference, remember: rememberWorkBrowse } =
+const { canRestore: canRestoreBrowse, hasSaved: hasWorkBrowsePreference, read: readWorkBrowsePreference, remember: rememberWorkBrowse } =
   createWorkBrowsePreferences({ isAndroidClient, state });
 const api = createWorkLocalMarkerApi(createApiClient({ isAndroidClient }));
 const playbackPrefetch = createPlaybackPrefetch({ api });
@@ -999,10 +999,6 @@ async function applyRoute(route, options = {}) {
   const restore = options.workListPosition?.view === next.view
     ? beginWorkListRestore(options.workListPosition, navigationIntent) : null;
   try {
-    // The people branch loads the scope specified by the route.
-    if (next.view !== "people" && next.view !== "search") {
-      await ensureLibraryLoaded({ deferMainRender: true });
-    }
     if (!isCurrent()) return false;
     state.restoringRoute = true;
     const position = restore === workListRestore ? restore?.position : null;
@@ -1019,9 +1015,8 @@ async function applyRoute(route, options = {}) {
     } else if (next.view === "codes") {
       await codePrefixPage.applyRoute(next, { navigationIntent, preserveSearchDraft: options.preserveSearchDraft });
     } else if (next.view === "people") {
-      if (!await setPeopleScope(next.peopleScope || "main") || !isCurrent()) return;
-      // On a direct link the library can establish the account before the module catalog does.
-      if (!state.routeReady && !position && !isAndroidClient && isWorkBrowseRoute(next)) {
+      if (!await setPeopleScope(next.peopleScope || "main", { detailOnly: Boolean(next.personId) }) || !isCurrent()) return;
+      if (options.initial && !position && !isAndroidClient && isWorkBrowseRoute(next)) {
         state.sortMode = readWorkBrowsePreference()?.sort || DEFAULT_FANHAO_WORK_SORT;
       }
       if (workListRestore?.position) state.filterMode = workListRestore.position.filterMode;
@@ -1193,15 +1188,19 @@ async function loadLibrary(options = {}) {
     if (els.missingLocalToggle) els.missingLocalToggle.checked = showMissingLocalForCurrentView();
     if (els.collectionToggle) els.collectionToggle.checked = showCompilationsForCurrentView();
     const defaultWorkPageSize = WORK_PAGE_SIZE_BY_ACCESS[state.accessMode] || WORK_PAGE_SIZE_BY_ACCESS.remote;
-    state.workPageSize = preferredWorkPageSize(Math.min(defaultWorkPageSize, Number(state.accessHints.workPageSize) || defaultWorkPageSize));
+    // A late metadata read must not change an in-flight request URL or
+    // reset paging, the selected actor or a mounted code-prefix index.
+    if (!options.background) {
+      state.workPageSize = preferredWorkPageSize(Math.min(defaultWorkPageSize, Number(state.accessHints.workPageSize) || defaultWorkPageSize));
+      resetWorkPaging();
+      codePrefixPage.invalidateIndex();
+    }
     state.personPageSize = peoplePage.personIndexPageSize();
-    resetWorkPaging();
     state.people = sorted;
     if (indexChange === state.peopleIndexChange) state.peopleIndexChange = null;
-    codePrefixPage.invalidateIndex();
     if (!options.keepPersonPaging) resetPersonPaging();
 
-    if (state.selectedPersonId && !state.people.some((person) => person.id === state.selectedPersonId)) {
+    if (!options.background && state.selectedPersonId && !state.people.some((person) => person.id === state.selectedPersonId)) {
       state.selectedPersonId = null;
     }
 
@@ -1274,6 +1273,7 @@ async function setPeopleScope(scope, options = {}) {
     state.personWorksFacets = null;
     state.filterMode = "all";
   }
+  if (options.detailOnly && !options.force && !state.library) return true;
   const data = options.force
     ? await loadLibrary({ deferMainRender: true, force: true })
     : await ensureLibraryLoaded({ deferMainRender: true });
@@ -1639,6 +1639,10 @@ function returnToPeopleIndex() {
     return;
   }
   clearWorkSearch();
+  if (!state.library) {
+    void navigatePeopleScope(state.peopleScope);
+    return;
+  }
   showPeopleIndex({ restoreScroll: true });
 }
 
@@ -4519,27 +4523,32 @@ installAndroidClientReturn({ isAndroidClient, initialParams });
 async function bootApp() {
   const moduleNavigationPromise = initializeModuleNavigation();
   const restoring = canRestoreBrowse();
-  if (restoring) await moduleNavigationPromise;
+  // Use the account header to recover saved sorting without fetching the
+  // complete people index on a direct link.
+  const direct = normalizeRoute(routeFromUrl());
+  const needsOwner = direct.personId && !isAndroidClient && !captureWebAccount().owner && hasWorkBrowsePreference();
+  if (restoring || needsOwner) await moduleNavigationPromise;
   const saved = readWorkBrowsePreference();
   const restoreBrowse = restoring && saved && canRestoreBrowse();
   if (restoreBrowse && saved.url !== window.location.pathname) window.history.replaceState(window.history.state, "", saved.url);
-  const initialRoute = restoreBrowse ? saved.route : normalizeRoute(routeFromUrl());
+  const initialRoute = restoreBrowse ? saved.route : direct;
+  state.workPageSize = preferredWorkPageSize();
   if (!isAndroidClient && isWorkBrowseRoute(initialRoute)) state.sortMode = saved?.sort || DEFAULT_FANHAO_WORK_SORT;
   if (restoreBrowse) state.filterMode = saved.filterMode;
   applyCollectionRoute(initialRoute);
   collectionPage.prefetch(initialRoute.view, { retainFailureForActivation: true });
+  initializeRouteHistory({ preserveUrl: true });
   const routePromise = applyRoute(initialRoute, {
+    initial: true,
     workListPosition: restoreBrowse ? saved.workListPosition : window.history.state?.workListPosition
   });
-  const cancelRankingEntry = initialRoute.view === "rankings" ? rankingPage.prefetchEntry() : null;
-  const applied = await routePromise.finally(() => cancelRankingEntry?.());
+  if (!els.workGrid.childElementCount) els.workGrid.innerHTML = '<div class="empty-state" role="status">正在读取资料库…</div>';
   document.documentElement.classList.remove("app-module-loading");
-  initializeRouteHistory({ preserveUrl: !applied });
-  if (applied && !state.library) {
-    ensureLibraryLoaded({ deferMainRender: true }).catch((error) => {
-      console.error("[library]", error);
-    });
-  }
+  const applied = await routePromise;
+  if (applied) replaceRoute();
+  if (applied && !state.library) requestAnimationFrame(() => {
+    ensureLibraryLoaded({ deferMainRender: true, background: true }).catch(error => console.error("[library]", error));
+  });
   await moduleNavigationPromise;
 }
 

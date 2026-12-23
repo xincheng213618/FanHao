@@ -217,6 +217,7 @@ export function createPersonDetailService({
           facets
         }, {
           lightweightInfo: true,
+          mark,
           includeCoreCovers: scope === "western",
           ...(query ? { titleQuery: query } : {}),
           ...(url.searchParams.get("traitScope") === "person" ? { traitFacetSource: source.works } : {})

@@ -39,6 +39,7 @@ export function prepareWorkFilters(filters, matchField, getTraits, { stamp, coll
 }
 
 export function createWorkFilterService({
+  primeWorkInfoFacets,
   favoriteStateService = { isFavoriteWork: () => false },
   isVrWork = () => false,
   playbackProgressService = { getWorkProgress: () => null },
@@ -84,6 +85,7 @@ export function createWorkFilterService({
   }
 
   function filter(works = [], value = "all", { onTraitFacets } = {}) {
+    primeWorkInfoFacets?.(works);
     const requested = filters(value);
     if (!requested.length) return works;
     const { matches, summary } = prepareWorkFilters(requested, matchesField, traits, { collectFacets: Boolean(onTraitFacets) });
@@ -93,6 +95,7 @@ export function createWorkFilterService({
   }
 
   function facets(works = []) {
+    primeWorkInfoFacets?.(works);
     const counts = {
       all: works.length, playable: 0, favorite: 0, progress: 0, info: 0,
       localOnly: 0, missingLocal: 0, rated: 0, highRating: 0, vr: 0,
@@ -122,6 +125,7 @@ export function createWorkFilterService({
   }
 
   function traitFacets(works) {
+    primeWorkInfoFacets?.(works);
     return summarizeWorkTraits(works, traits);
   }
 

@@ -50,15 +50,22 @@ export async function routePhotosApi(req, res, url, deps) {
     return true;
   }
 
-  if (catalog && url.pathname === "/api/photo-catalog" && req.method === "GET") {
-    const filters = Object.fromEntries(["q", "category", "collection", "person", "scope", "sort", "limit", "offset"]
-      .map((key) => [key, url.searchParams.get(key)]));
-    sendJson(res, 200, catalog.list(filters, { includeFacets: url.searchParams.get("facets") !== "0" }));
-    return true;
-  }
-
-  if (catalog && url.pathname === "/api/photo-catalog/stats" && req.method === "GET") {
-    sendJson(res, 200, catalog.stats());
+  if (catalog && req.method === "GET" && ["/api/photo-catalog", "/api/photo-catalog/stats"].includes(url.pathname)) {
+    const filters = url.pathname.endsWith("/stats") ? null : Object.fromEntries(
+      ["q", "category", "collection", "person", "scope", "sort", "limit", "offset"].map(key => [key, url.searchParams.get(key)]));
+    const includeFacets = url.searchParams.get("facets") !== "0";
+    const controller = new AbortController();
+    const close = () => controller.abort();
+    res.once?.("close", close);
+    try {
+      const value = deps.catalogReads ? await deps.catalogReads.read(filters, includeFacets, controller.signal)
+        : filters ? catalog.list(filters, { includeFacets }) : catalog.stats();
+      if (!controller.signal.aborted) sendJson(res, 200, value);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      res.off?.("close", close);
+    }
     return true;
   }
 

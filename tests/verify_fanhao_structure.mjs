@@ -1662,7 +1662,9 @@ const cachedPersonDetailService = createPersonDetailService({
 });
 const personDetailUrl = new URL("http://127.0.0.1/api/people/person-1?filter=all&limit=48&offset=0");
 const firstPersonDetail = cachedPersonDetailService.detailPayload("person-1", personDetailUrl);
-assert.deepEqual(personDetailPayloadOptions, { lightweightInfo: true, includeCoreCovers: false }, "main person detail first pages use lightweight metadata and prefer indexed covers");
+const { mark: markPersonStage, ...personCardOptions } = personDetailPayloadOptions;
+assert.equal(typeof markPersonStage, "function", "person detail can measure individual stages of list assembly");
+assert.deepEqual(personCardOptions, { lightweightInfo: true, includeCoreCovers: false }, "main person detail first pages use lightweight metadata and prefer indexed covers");
 const cachedFirstPersonDetail = cachedPersonDetailService.detailPayload("person-1", new URL(personDetailUrl));
 assert.equal(personDetailFacetReadCount, 1, "identical person pages must reuse prepared facets while user state is unchanged");
 assert.equal(personDetailPayloadReadCount, 1, "identical person pages must reuse their complete prepared response");

@@ -165,6 +165,11 @@ export function createRankingPage(deps) {
       key = state.selectedRankingKey || "";
       // A removed board must not delay or fail the first page of its replacement.
       if (key !== anticipatedKey) entry.anticipated.abort();
+      if (state.rankingLists.length) {
+        state.rankingPageUrl = "";
+        const board = state.rankingLists.find(item => item.key === key);
+        renderPanel({ label: board?.label, pending: true });
+      }
       const data = await request.read(() => key === anticipatedKey
         ? entry.page : fetchRankingPage(key, 0, { signal: request.signal, scope }));
       if (!isCurrentRead(request, key, scope)) return;
@@ -295,7 +300,13 @@ export function createRankingPage(deps) {
     }
     renderRankingSelection();
     panel.title.textContent = data.label || "TOP250";
-    panel.meta.textContent = data.updatedAt ? `更新于 ${formatDate(data.updatedAt) || data.updatedAt}` : "未缓存";
+    if (data.pending) {
+      panel.meta.textContent = "正在读取榜单作品…";
+      for (const count of panel.scopeCounts.values()) count.textContent = "—";
+      panel.sort.value = state.sortMode;
+    } else {
+      panel.meta.textContent = data.updatedAt ? `更新于 ${formatDate(data.updatedAt) || data.updatedAt}` : "未缓存";
+    }
     panel.sourceLink.hidden = !state.rankingPageUrl;
     panel.refreshButton.hidden = !canManageWebLibrary();
     if (state.rankingPageUrl) panel.sourceLink.href = state.rankingPageUrl;

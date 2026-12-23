@@ -2766,4 +2766,7 @@ const pagination = new IntersectionObserver((entries) => {
 renderSort();
 if (checksLocalCatalog()) loadLocalCatalog();
 if (includesLocalFilter("ltx-local")) renderResults();
-void load({ initialUrl: $("catalogPreload")?.getAttribute("href") });
+// Let styles and controls load before the large index competes for the same server.
+const startWithRecent = !clmSource && sourceParams.get("sort") === "recent"
+  && !["q", "actor", "status", "local", "subtitle", "jasna", "order"].some(key => sourceParams.has(key));
+void load({ initialUrl: `${catalogEndpoint}?${startWithRecent ? "preview=recent&" : ""}view=index` });

@@ -10,6 +10,7 @@ const DETAIL_CACHE_MAX_ENTRIES = 2048;
 const DETAIL_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const DETAIL_FACET_MAX_ENTRIES = 64;
 const DETAIL_FACET_MAX_BYTES = 2 * 1024 * 1024;
+const FACET_SUBSET_LIMIT = 4096;
 
 function detailRowWeight(row) {
   // Bound retained payloads, including raw metadata text, with a conservative
@@ -43,7 +44,7 @@ export function createWorkInfoService({
     // Synchronous consumers share failed index reads only for this operation.
     // Each child tracks its own dependencies before propagating failures up.
     const previous = readScope;
-    const scope = { cacheable: true, failures: previous?.failures || new Map() };
+    const scope = { cacheable: true, failures: previous?.failures || new Map(), subset: previous?.subset };
     readScope = scope;
     try {
       const value = callback();
@@ -292,7 +293,7 @@ export function createWorkInfoService({
     return rows;
   }
 
-  function facetStatement(owner, point = false) {
+  function facetStatement(owner, count = 0) {
     // Older catalogs and isolated consumers may omit these optional metadata
     // columns. Only a confirmed missing-column error permits a projection
     // downgrade; busy, closed or missing-table failures still reach read status.
@@ -318,7 +319,7 @@ export function createWorkInfoService({
               FROM local_works lw
               WHERE lw.work_id = w.id
             )
-            ${point ? "AND w.id = ?" : ""}
+            ${count === 1 ? "AND w.id = ?" : count ? "AND w.id IN (" + Array(count).fill("?").join(",") + ")" : ""}
           `);
       } catch (error) {
         const missing = /no such column:\s+(?:w\.)?(fields_json|javdb_tags_json|local_edition)\b/i.exec(String(error?.message || ""))?.[1];
@@ -348,7 +349,56 @@ export function createWorkInfoService({
   }
 
   function facetRow(workId) {
-    return facetRowsById().get(String(workId || "")) || null;
+    const id = String(workId || "");
+    const subset = readScope?.subset;
+    if (subset?.rows.has(id) && subset.stamp === getStamp()) return subset.rows.get(id);
+    return facetRowsById().get(id) || null;
+  }
+
+  // Nested filters, sorters and card presenters share this one request's
+  // snapshot. Never publish a partial result as the full catalog index.
+  function primeFacetRows(works) {
+    if (!readScope || !works?.length || works.length > FACET_SUBSET_LIMIT) return;
+    const stamp = getStamp();
+    if (workInfoFacetCache?.stamp === stamp) return;
+    const existing = readScope.subset?.stamp === stamp ? readScope.subset.rows : null;
+    const missing = new Set();
+    for (const work of works) {
+      const id = String(work.id || "");
+      if (!existing?.has(id)) missing.add(id);
+    }
+    if (!missing.size || missing.size + (existing?.size || 0) > FACET_SUBSET_LIMIT) return;
+    const rows = facetSubset([...missing]);
+    if (!rows) return;
+    for (const id of missing) if (!rows.has(id)) rows.set(id, null);
+    if (existing) for (const [id, row] of existing) rows.set(id, row);
+    readScope.subset = { stamp, rows };
+  }
+
+  function facetSubset(workIds) {
+    let db, ownsSnapshot = false;
+    try {
+      db = getCoreDb();
+      if (isProxy(db) || Object.getPrototypeOf(db) !== DatabaseSync.prototype || db.isTransaction) return null;
+      db.exec("BEGIN");
+      ownsSnapshot = true;
+      const eligible = supportsDetailFacet(db);
+      const rows = new Map();
+      const ids = workIds.filter(id => /^(?:0|-?[1-9]\d{0,18})$/.test(id));
+      if (eligible && ids.length) {
+        for (const row of facetStatement(db, ids.length).all(...ids)) {
+          const compact = compactFacetRow(row);
+          rows.set(compact.work_id, compact);
+        }
+      }
+      db.exec("COMMIT");
+      return eligible ? rows : null;
+    } catch {
+      if (ownsSnapshot && db.isTransaction) db.exec("ROLLBACK");
+      // Legacy limits and transient read errors use the normal retry and
+      // cacheability rules of the complete reader.
+      return null;
+    }
   }
 
   function supportsDetailFacet(owner) {
@@ -417,7 +467,7 @@ export function createWorkInfoService({
         ownsSnapshot = true;
       }
       const eligible = supportsDetailFacet(owner);
-      const row = eligible ? facetStatement(owner, true).all(id)[0] : null;
+      const row = eligible ? facetStatement(owner, 1).all(id)[0] : null;
       if (ownsSnapshot) {
         owner.exec("RELEASE SAVEPOINT fanhao_detail_facet");
         ownsSnapshot = false;
@@ -574,6 +624,7 @@ export function createWorkInfoService({
     detailRow,
     detailFacetRow,
     facetRow,
+    primeFacetRows,
     facetRowsById,
     publicMetadata,
     publicSummary,

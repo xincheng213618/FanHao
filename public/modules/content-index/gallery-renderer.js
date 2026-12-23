@@ -3082,14 +3082,14 @@ function renderPagedImageLibrary(container) {
   const collectionOpen = state.gallery.mode === "photo" && Boolean(state.gallery.photoCollection || list?.categoryDirect);
   const categoryOpen = state.gallery.mode === "photo" && state.gallery.photoView === "collections"
     && state.gallery.category !== "all" && !state.gallery.query;
+  const key = page.imageLibraryListKey?.() || "";
+  const currentError = state.gallery.listErrorKey === key ? state.gallery.listError : "";
   if (!state.gallery.data && !collectionOpen && !categoryOpen) {
-    gallerySummaryRegistration = { content: container, key: page.imageLibraryListKey?.() || "", generation: gallerySummaryGeneration, panel: null, complete: false };
-    renderGallerySummaryState(gallerySummaryRegistration);
-    return;
+    gallerySummaryRegistration = { content: container, key, generation: gallerySummaryGeneration, panel: null, complete: false, hasList: Boolean(list) };
+    if ((!list && !currentError) || page.getSummaryReadFailure?.()) renderGallerySummaryState(gallerySummaryRegistration);
+    if (!list && !currentError) return;
   }
   if (!list) {
-    const key = page.imageLibraryListKey?.() || "";
-    const currentError = state.gallery.listErrorKey === key ? state.gallery.listError : "";
     if (collectionOpen) {
       renderPagedPhotoCollectionPage(container, null, currentError);
     } else if (currentError) {
@@ -3128,7 +3128,17 @@ function renderPagedImageLibrary(container) {
 function refreshGallerySummaryContent(options) {
   const registration = gallerySummaryRegistration;
   if (!registration?.content.isConnected || registration.key !== getGalleryPage().imageLibraryListKey?.()) return false;
-  if (!state.gallery.data) {
+  if (registration.hasList) {
+    if (!options.summaryChanged) return false;
+    if (state.gallery.data) {
+      registration.panel?.remove();
+      registration.complete = true;
+      gallerySummaryRegistration = null;
+    } else if (getGalleryPage().getSummaryReadFailure?.()) renderGallerySummaryState(registration);
+    refreshGalleryControls();
+    return true;
+  }
+  if (!state.gallery.data && !currentImageLibraryList() && state.gallery.listErrorKey !== registration.key) {
     renderGallerySummaryState(registration);
     if (options.summaryChanged) refreshGalleryControls();
     return true;
@@ -3139,7 +3149,7 @@ function refreshGallerySummaryContent(options) {
   if (options.summaryChanged) refreshGalleryControls();
   // Keep the initial list response on the same browse shell as the summary:
   // an input composition must not be detached by either asynchronous receipt.
-  if (currentImageLibraryList()) {
+  if (currentImageLibraryList() && state.gallery.data) {
     registration.complete = true;
     gallerySummaryRegistration = null;
   }

@@ -199,8 +199,17 @@ export async function runNovelReaderFixture({ casePattern = "" } = {}) {
         const endpoint = base + "/api/novels/A/guide";
         const headers = { "X-FanHao-Account-Owner": "guest", "X-FanHao-Library-Admin": "1" };
         const button = page.locator(".novel-detail-actions .novel-detail-proof");
-        await page.route(endpoint, route => route.fulfill({ headers, json: { job: { scope: "proofreadBook", running: true, id: "whole", message: "精校中" } } }));
-        await page.route(endpoint + "?*", route => route.fulfill({ headers, json: { job: { id: "whole", running: false, scope: "proofreadBook" }, proofCount: 3 } }));
+        // The shell may be visible before the initial status GET. Only the
+        // confirmed POST can make a subsequent status read report completion.
+        let proofStarted = false;
+        await page.route(endpoint, route => {
+          if (route.request().method() !== "POST") return route.continue();
+          proofStarted = true;
+          return route.fulfill({ headers, json: { job: { scope: "proofreadBook", running: true, id: "whole", message: "精校中" } } });
+        });
+        await page.route(endpoint + "?*", route => route.fulfill({ headers, json: proofStarted
+          ? { job: { id: "whole", running: false, scope: "proofreadBook" }, proofCount: 3 }
+          : { job: null, proofCount: 0 } }));
         await page.route(/\/api\/novels\/A\/chapters\/\d+/, route => {
           const i = Number(new URL(route.request().url()).pathname.split("/").at(-1));
           return route.fulfill({ headers, json: { ...chapterResponse("A", i), proof: { chapterId: "A-" + i,
