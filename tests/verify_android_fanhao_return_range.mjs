@@ -106,7 +106,9 @@ for (const change of [
 }
 
 const c = shell();
-assert.deepEqual({ ...c.sanitizeViewParams("categories", { ...query, sort: "unknown", worksLimit: 999999 }) }, { category: "censored" });
+assert.deepEqual({ ...c.sanitizeViewParams("categories", { ...query, sort: "unknown", worksLimit: 999999 }) },
+  { category: "censored", filter: "not:vr" }, "category history retains valid exclusions, never list depth or unknown sorts");
+assert.deepEqual({ ...c.sanitizeViewParams("categories", { filter: "not:unknown" }) }, { category: "censored" });
 c.showView("search", query);
 c.worksLimit = 144;
 c.scrollY = 3500;
