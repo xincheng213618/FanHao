@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import io from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -77,10 +78,198 @@ try {
   await verifyReliableSeedCodes();
   await verifyReleaseSuffixes();
   await verifyPersistentLocalMatching();
-  console.log("CLM seed archive, preview isolation, exact lookup, offline report and persistent local matching passed");
+  await verifyClmChanges();
+  console.log("CLM seed archive, preview isolation, exact lookup, persistent matching, incremental files, download markers and forced refresh passed");
 } finally {
   for (const name of await readdir(outputDir)) await rm(path.join(outputDir, name), { force: true });
   await rmdir(outputDir);
+}
+
+async function verifyClmChanges() {
+  const temp = createVerifiedTempDir("fanhao-clm-changes-");
+  const library = path.join(temp.tempDir, "library"), other = path.join(temp.tempDir, "other");
+  const folder = path.join(library, "album"), inbox = path.join(temp.tempDir, "inbox"), sub = path.join(inbox, "new");
+  const databaseFile = path.join(temp.tempDir, "clm.sqlite"), db = new DatabaseSync(":memory:");
+  const codes = ["FIX-101", "FIX-102", "FIX-103", "FIX-104", "FIX-105"];
+  const a = path.join(folder, "FIX-101.mp4"), b = path.join(other, "FIX-102.mp4"), subtitle = path.join(folder, "FIX-101.zh.srt");
+  const download = path.join(sub, "FIX-103.mp4"), sibling = path.join(sub, "FIX-104.mp4");
+  const marker = download + ".aria2", added = path.join(inbox, "FIX-105.mp4");
+  const subscriptions = new Map(), files = [], listings = [];
+  const { lstat, readdir, stat } = io;
+  let runtime, readHook, offlineRoot;
+  const change = (root, file, event = "rename") => subscriptions.get(root).notify(event, file && path.relative(root, file));
+  async function read(query = "") {
+    const response = { setHeader() {} };
+    await runtime.routeApi({ method: "GET" }, response, new URL("/api/fanhao/clm" + query, "http://fixture"));
+    assert.equal(response.status, 200);
+    return response.payload;
+  }
+  const match = (payload, code) => payload.items.find(item => item.code === code).local;
+  const expectFiles = (...expected) => {
+    assert.deepEqual(files.splice(0).sort(), expected.sort(), "actual file reads must match the invalidated paths");
+  };
+  try {
+    for (const dir of [library, other, folder, inbox, sub]) await mkdir(dir);
+    for (const file of [a, b, subtitle, download, sibling]) await writeFile(file, "test");
+    const archive = openClmCatalogStore(databaseFile);
+    try {
+      archive.recordSearch(exampleSearch, { resources: codes.map((code, i) => seed(String(i), code, true)), complete: true });
+    } finally { archive.close(); }
+    db.exec(`CREATE TABLE works (id INTEGER PRIMARY KEY, code_search TEXT, title TEXT, release_date TEXT, rating REAL, rating_count INTEGER);
+      CREATE TABLE local_works (id INTEGER PRIMARY KEY, local_path TEXT);
+      CREATE TABLE local_files (file_path TEXT, file_id TEXT, size INTEGER, modified_at TEXT,
+        work_id INTEGER, local_work_id INTEGER, file_type TEXT, ext TEXT);
+      INSERT INTO works(id,code_search) VALUES (1,'fix101'),(2,'fix102');`);
+    const insert = db.prepare("INSERT INTO local_files VALUES (?, ?, 4, NULL, ?, ?, ?, ?)");
+    insert.run(a, "a", 1, 1, "video", ".mp4");
+    insert.run(b, "b", 2, 2, "video", ".mp4");
+    insert.run(subtitle, "sub", 1, 1, "info", ".srt");
+    runtime = createClmRuntime({ databaseFile, ltx: {
+      getDb: () => db, requireLocalAdmin: () => true, coverUrl: () => "",
+      libraryRoots: [library, other, folder], incomingRoots: [inbox],
+      watchRoot(root, notify, lost) {
+        const name = [library, other, inbox].find(dir => path.relative(root, dir) === "");
+        assert(name && !subscriptions.has(name));
+        subscriptions.set(name, { notify, lost });
+        return { close: () => subscriptions.delete(name) };
+      }
+    }, sendJson(response, status, payload) { Object.assign(response, { status, payload }); } });
+    io.lstat = async (file, ...args) => {
+      files.push(file);
+      await readHook?.(file);
+      return lstat(file, ...args);
+    };
+    io.readdir = (dir, ...args) => {
+      listings.push(dir);
+      return readdir(dir, ...args);
+    };
+    io.stat = async (dir, ...args) => {
+      if (dir === offlineRoot) throw Object.assign(new Error("offline"), { code: "ENOENT" });
+      return stat(dir, ...args);
+    };
+    runtime.prewarm();
+    assert.equal((await read("?view=index")).localPending, true);
+    assert.equal(subscriptions.size, 0);
+    expectFiles();
+    assert.deepEqual(listings, []);
+    const first = await read();
+    assert.equal(subscriptions.size, 3);
+    assert.equal(match(first, codes[0]).copies[0].hasChineseSidecar, true);
+    expectFiles(a, b, subtitle, download, sibling);
+    listings.length = 0;
+    change(library, path.join(folder, "notes.txt"));
+    assert.equal((await read("?view=index")).localPending, undefined);
+    assert.equal((await read("?view=details")).availability.checkedFiles, 0);
+    db.exec("UPDATE works SET title='Updated' WHERE id=1");
+    const metadata = await read();
+    assert.equal(metadata.items.find(item => item.code === codes[0]).title, "Updated");
+    expectFiles();
+    assert.deepEqual(listings, [], "metadata changes need no download traversal");
+    db.exec("UPDATE local_files SET size=8 WHERE file_id='b'");
+    await read(); expectFiles(b);
+    await unlink(subtitle);
+    change(library, folder, "change");
+    change(library, subtitle); change(library, subtitle, "change");
+    assert.equal((await read("?view=index")).localPending, true);
+    expectFiles();
+    assert.equal(match(await read(), codes[0]).copies[0].hasSidecar, false);
+    expectFiles(subtitle);
+    await writeFile(subtitle, "test");
+    change(library, folder);
+    assert.equal(match(await read(), codes[0]).copies[0].hasChineseSidecar, true);
+    expectFiles(a, subtitle);
+    assert.deepEqual(listings, []);
+    await writeFile(marker, "in progress");
+    change(inbox, sub, "change");
+    change(inbox, marker);
+    const partial = await read();
+    assert.equal(match(partial, codes[2]).downloads, 0);
+    assert.equal(match(partial, codes[3]).downloads, 1);
+    expectFiles();
+    assert.deepEqual(listings.splice(0), [sub, sub], "only the changed directory and its final markers are read");
+    await unlink(marker);
+    change(inbox, marker);
+    assert.equal(match(await read(), codes[2]).downloads, 1);
+    expectFiles();
+    await writeFile(added, "test");
+    change(inbox, added);
+    assert.equal(match(await read(), codes[4]).downloads, 1);
+    expectFiles(added);
+    const disconnected = subscriptions.get(other);
+    subscriptions.delete(other); disconnected.lost();
+    await read(); expectFiles(b);
+    change(library, null);
+    await read(); expectFiles(a, subtitle);
+    offlineRoot = other;
+    db.exec("UPDATE works SET rating=4.0 WHERE id=2");
+    const offlineLibrary = await read();
+    assert.equal(offlineLibrary.libraryChecked, false);
+    assert.equal(offlineLibrary.downloadsChecked, true);
+    assert.equal(match(offlineLibrary, codes[1]).library, 0);
+    assert.equal(match(offlineLibrary, codes[0]).library, 1);
+    expectFiles();
+    assert.equal((await read("?view=index")).localPending, undefined);
+    offlineRoot = null;
+    assert.equal((await read("?view=index")).localPending, true);
+    assert.equal(match(await read(), codes[1]).library, 1);
+    expectFiles(b);
+    offlineRoot = inbox;
+    const offlineInbox = await read();
+    assert.equal(offlineInbox.libraryChecked, true);
+    assert.equal(offlineInbox.downloadsChecked, false);
+    assert.equal(match(offlineInbox, codes[2]).downloads, 0);
+    expectFiles();
+    offlineRoot = null;
+    assert.equal((await read()).downloadsChecked, true);
+    expectFiles(download, sibling, added);
+    change(library, a);
+    readHook = () => { throw Object.assign(new Error("busy"), { code: "EACCES" }); };
+    assert.equal((await read()).libraryChecked, false);
+    expectFiles(a);
+    readHook = null;
+    assert.equal((await read()).libraryChecked, true);
+    expectFiles(a);
+    const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+    change(library, a);
+    readHook = async file => { if (file === a) { paused.resolve(); await resume.promise; } };
+    const delta = read();
+    await paused.promise;
+    change(other, b);
+    resume.resolve();
+    assert.equal((await delta).availability.checkedFiles, 1);
+    expectFiles(a);
+    await read(); expectFiles(b);
+    change(library, a);
+    const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+    readHook = async file => { if (file === a) { arrived.resolve(); await release.promise; } };
+    const inFlight = read("?view=details");
+    await arrived.promise;
+    const manual = read("?refresh=1");
+    release.resolve();
+    assert.equal((await inFlight).availability.checkedFiles, 1);
+    assert.deepEqual((await manual).availability, { checkedFiles: 6, reusedFiles: 0, checkedDirectories: 2, reusedDirectories: 0 });
+    expectFiles(a, a, b, subtitle, download, sibling, added);
+    await unlink(b);
+    assert.equal(match(await read(), codes[1]).library, 1, "simulate a missed notification");
+    assert.equal(match(await read("?refresh=1"), codes[1]).library, 0, "manual refresh reconciles missed changes");
+    expectFiles(a, b, subtitle, download, sibling, added);
+    const alternate = path.join(folder, "FIX-101-alt.mp4");
+    await writeFile(alternate, "larger");
+    insert.run(alternate, "alt", 1, 1, "video", ".mp4");
+    const copies = match(await read(), codes[0]).copies;
+    assert.equal(copies.length, 2);
+    expectFiles(alternate);
+    change(library, a);
+    assert.deepEqual(match(await read(), codes[0]).copies, copies, "a freshly checked copy must not move behind cached copies");
+    expectFiles(a);
+  } finally {
+    Object.assign(io, { lstat, readdir, stat });
+    runtime?.beginStop();
+    await runtime?.stop();
+    db.close();
+    temp.cleanup();
+  }
+  assert.equal(subscriptions.size, 0, "shutdown releases all CLM listeners");
 }
 
 async function verifyReliableSeedCodes() {
@@ -268,7 +457,8 @@ async function verifyPersistentLocalMatching() {
   const library = path.join(temporary.tempDir, "library");
   const inbox = path.join(temporary.tempDir, "inbox");
   const codes = ["FIX-101", "FIX-102", "FIX-103", "FIX-104", "FIX-105"];
-  const files = codes.map((code, index) => path.join([1, 3].includes(index) ? inbox : library, `${code}.mp4`));
+  const downloads = path.join(inbox, "album");
+  const files = codes.map((code, index) => path.join([1, 3].includes(index) ? downloads : library, `${code}.mp4`));
   const dimensions = new Map();
   const probes = [];
   let db = new DatabaseSync(corePath);
@@ -320,7 +510,7 @@ async function verifyPersistentLocalMatching() {
 
   const sizes = (copies, index) => copies.get(codes[index]).map(({ source, width, height }) => [source, width, height]);
   try {
-    await Promise.all([mkdir(library), mkdir(inbox)]);
+    await Promise.all([mkdir(library), mkdir(downloads, { recursive: true })]);
     const archive = openClmCatalogStore(databaseFile);
     try {
       archive.recordSearch(exampleSearch, { resources: codes.map((code, index) => seed(index.toString(16), code, true)),
@@ -384,10 +574,30 @@ async function verifyPersistentLocalMatching() {
     assert.equal(verified.details.find((entry) => entry.code === codes[2]).local, null);
     assert.equal(verified.details.find((entry) => entry.code === codes[0]).local.copies[0].width, undefined);
     assert.equal(verified.details.find((entry) => entry.code === codes[1]).local.downloads, 1);
-    assert.equal(await application.readCatalog("?view=index"), preview, "reopening an unchanged archive reuses the prepared index after details");
+    const warm = await application.readCatalog("?view=index");
+    assert.equal(warm.localPending, undefined, "reopening returns the verified catalog in one response");
+    assert.equal(warm.items.find((entry) => entry.code === codes[2]).local.library, 0);
+    assert.equal(warm.items.find((entry) => entry.code === codes[1]).local.downloads, 1);
+    assert.deepEqual(warm.availability, { checkedFiles: 0, reusedFiles: 5, checkedDirectories: 0, reusedDirectories: 2 });
+    assert.equal(await application.readCatalog("?view=index"), warm, "reuse the encoded body on unchanged visits");
+    async function waitForDownloadChange() {
+      const deadline = Date.now() + 3000;
+      while (!(await application.readCatalog("?view=index")).localPending) {
+        if (Date.now() >= deadline) assert.fail("download notification timed out");
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      return application.readCatalog("?view=details");
+    }
+    await writeFile(files[1] + ".aria2", "in progress");
+    const marked = await waitForDownloadChange();
+    assert.equal(marked.details.find(entry => entry.code === codes[1]).local, null);
+    assert.equal(marked.availability.checkedFiles, 0, "writing a marker must not invalidate sibling videos");
+    await unlink(files[1] + ".aria2");
+    assert.equal((await waitForDownloadChange()).details.find(entry => entry.code === codes[1]).local.downloads, 1);
     await unlink(files[3]);
-    const revisited = await application.readCatalog("?view=details");
-    assert.equal(revisited.details.find((entry) => entry.code === codes[3]).local, null, "a cached index never skips checking downloads on the next visit");
+    const revisited = await waitForDownloadChange();
+    assert.equal(revisited.details.find((entry) => entry.code === codes[3]).local, null, "a removed download is no longer matched");
+    assert.deepEqual(revisited.availability, { checkedFiles: 0, reusedFiles: 4, checkedDirectories: 1, reusedDirectories: 1 });
     await setFile(3, 10, 1920, 1080);
     db.exec("UPDATE local_files SET size=size+1 WHERE file_id='video-4'");
     const edited = await application.readCatalog("?view=index");

@@ -525,7 +525,9 @@ async function openBatchLinks() {
   batchReady = false;
   batchLoading = true;
   renderBatch();
-  batchReady = await load({ refresh: true });
+  // Wait for confirmed copies before offering batch links. The CLM endpoint
+  // can verify pending changes without starting a forced full scan.
+  batchReady = await (clmSource ? readClmChanges({ verified: true }) : load({ refresh: true }));
   batchLoading = false;
   renderBatch();
 }
@@ -1606,6 +1608,13 @@ function toggleActors(open) {
   if (open) $("actorSearch").focus();
 }
 
+function showClmChecks({ availability, localPending }) {
+  if (!clmSource) return;
+  const { checkedFiles, reusedFiles } = availability ?? {};
+  $("results").title = !localPending && isCatalogCount(checkedFiles) && isCatalogCount(reusedFiles)
+    ? `本次核对 ${checkedFiles} 个文件，复用 ${reusedFiles} 个文件的核对结果。` : "";
+}
+
 function applyCatalogMetadata(payload) {
   detailsController?.abort();
   detailsError = "";
@@ -1631,7 +1640,8 @@ function applyCatalogMetadata(payload) {
     $("empty").firstElementChild.textContent = info.totalStored === 0
       ? "种子库暂无记录。输入关键词或搜索链接即可抓取。" : "没有符合条件的作品。";
   }
-  $("reload").title = snapshot.textContent;
+  $("reload").title = clmSource ? `${snapshot.textContent}。点击后全量核对视频、字幕和下载目录。` : snapshot.textContent;
+  showClmChecks(payload);
 }
 
 function showRecentPreview(payload) {
@@ -1703,6 +1713,7 @@ async function completeCatalog(items) {
   state.libraryChecked = payload.libraryChecked;
   state.downloadsChecked = payload.downloadsChecked;
   state.localPending = false;
+  showClmChecks(payload);
   if (!state.libraryChecked || !state.downloadsChecked) detailsError = "部分本地目录或索引暂不可读，结果可能不完整。";
   growthCatalog = { items: updated, fetchedAt: state.fetchedAt };
   seriesCards.update();
@@ -1841,6 +1852,11 @@ function updateCatalogControls() {
   const finishCheck = $("finishCatalogSyncCheck");
   finishCheck.hidden = !pending;
   finishCheck.disabled = recentSync.disabled;
+}
+
+async function readClmChanges({ verified = false } = {}) {
+  if (catalogLoad) await catalogLoad.promise;
+  return load({ initialUrl: verified ? catalogEndpoint : `${catalogEndpoint}?view=index` });
 }
 
 function reloadLocalState() {
@@ -2276,7 +2292,7 @@ if (clmSource) {
     }
   });
   void import("./clm-source.js?v=20261209-clm-history").then(({ installClmCapture }) => {
-    installClmCapture({ onStored: () => load({ refresh: true }) });
+    installClmCapture({ onStored: () => readClmChanges() });
   }).catch(() => { $("feedback").textContent = "抓取控件加载失败，请刷新页面。"; });
 }
 const renderLocalFilterControls = installLocalFilterControls($("localFilters"), {
@@ -2325,6 +2341,9 @@ window.addEventListener("popstate", () => {
   if (resourceCode) focusResourceLinksButton(resourceCode);
 });
 window.addEventListener("pagehide", rememberPosition);
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && clmSource && !catalogLoad) void readClmChanges();
+});
 window.addEventListener("scroll", cancelRestoreAfterScroll, { passive: true });
 $("openActors").append(icon("people", 20));
 $("openActors").addEventListener("click", () => toggleActors(true));

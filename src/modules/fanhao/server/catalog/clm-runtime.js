@@ -158,10 +158,9 @@ export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActo
       return true;
     }
     try {
-      // Keep the per-visit recheck, but allow the page to render the index first.
       if (read) {
-        const view = url.searchParams.get("refresh") === "1" ? null : url.searchParams.get("view");
-        sendCatalog(res, 200, await catalog.read({ refresh: true, view }));
+        const refresh = url.searchParams.get("refresh") === "1";
+        sendCatalog(res, 200, await catalog.read({ refresh, view: refresh ? null : url.searchParams.get("view") }));
       }
       else sendJson(res, 200, await catalog.readLocalMedia(url.searchParams.get("code"), { allowPartial: url.searchParams.get("partial") === "1" }));
     } catch (error) {
@@ -178,12 +177,12 @@ export function createClmRuntime({ databaseFile, profileDir, ltx, readStoredActo
   return {
     prewarm() {
       // Prepare database metadata only. A missing or busy store is retried on demand.
-      warming ??= catalog.read({ refresh: true, view: "index" }).then(() => {}, () => {});
+      warming ??= catalog.read({ view: "index" }).then(() => {}, () => {});
     },
     async missingActorKeys(prefix) {
       const keys = new Set();
       try {
-        const { items } = await catalog.read({ refresh: true });
+        const { items } = await catalog.read({ view: "index" });
         for (const item of items) {
           if (!item.actors.length && workCodePrefix(item.code) === prefix) keys.add(workCodeKey(item.code));
         }

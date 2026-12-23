@@ -10,6 +10,7 @@ import { LTX_MAGNET_LINK, parseLtxEd2kLink } from "../../../../../public/modules
 import { intakeCode } from "../workflows/intake-catalog.js";
 import { inside, PARTIAL, pathKey, VIDEO } from "../workflows/intake-files.js";
 import { resolveLtxActorPersonIds, resolveLtxLibraryWorkIds } from "./ltx-library-links.js";
+import { createClmLocalCache } from "./clm-local-cache.js";
 import { ltxSyncError, importLtxSnapshot, mergeLtxNewItems, readCommittedLtxSyncReceipts } from "./ltx-snapshot-import.js";
 
 const SIDECAR_SUFFIX = /\.(?:(zh(?:-(?:cn|tw|hans|hant))?|en|ja|und)\.)?(?:srt|ass|ssa|vtt)$/i;
@@ -235,11 +236,17 @@ function localStemKey(row, suffix) {
   return JSON.stringify([row.workId, row.localWorkId, process.platform === "win32" ? stem.toLowerCase() : stem]);
 }
 
-async function availableSidecars(sidecars = []) {
+function readIndexedFile(row, scan) {
+  if (!scan) return getLocalFile(row.file);
+  const identity = JSON.stringify([row.workId, row.localWorkId, row.id, row.size, row.modifiedAt]);
+  return scan.file(row.file, identity, getLocalFile);
+}
+
+async function availableSidecars(sidecars = [], scan) {
   let hasSidecar = false;
-  for (const { file, chinese } of sidecars) {
-    if (!await getLocalFile(file).catch(() => null)) continue;
-    if (chinese) return { hasSidecar: true, hasChineseSidecar: true };
+  for (const row of sidecars) {
+    if (!await readIndexedFile(row, scan).catch(() => null)) continue;
+    if (row.chinese) return { hasSidecar: true, hasChineseSidecar: true };
     hasSidecar = true;
   }
   return { hasSidecar, hasChineseSidecar: false };
@@ -285,16 +292,16 @@ async function readLibraryIndex(keys, db, libraryRoots) {
   function indexRow(row) {
     if (row.fileType === "video") {
       const stem = localStemKey(row, path.extname(row.file));
-      videos.push({ ...row, stem });
-      if (stem) videoStems.set(stem, (videoStems.get(stem) || 0) + 1);
       const root = libraryRoots.find((root) => inside(row.file, root));
+      videos.push({ ...row, stem, root });
+      if (stem) videoStems.set(stem, (videoStems.get(stem) || 0) + 1);
       if (root) indexedRoots.add(root);
     } else {
       const suffix = SIDECAR_SUFFIX.exec(row.file);
       const stem = localStemKey(row, suffix?.[0]);
       if (!stem) return;
       if (!sidecars.has(stem)) sidecars.set(stem, []);
-      sidecars.get(stem).push({ file: row.file, chinese: /^zh(?:-|$)/i.test(suffix[1] || "") });
+      sidecars.get(stem).push({ ...row, chinese: /^zh(?:-|$)/i.test(suffix[1] || "") });
     }
   }
   for (const row of videos) {
@@ -311,9 +318,9 @@ function addLibraryVideo(files, row, stat, getLibraryWork, subtitleFlags) {
   });
 }
 
-async function collectLibrary(files, index, getLibraryWork, indexOnly) {
-  if (!index) return { complete: false, rootAvailability: new Map() };
-  const { videos, indexedRoots } = index;
+async function collectLibrary(files, index, getLibraryWork, indexOnly, scan, online) {
+  if (!index) return false;
+  const { videos } = index;
   if (indexOnly) {
     for (const [i, row] of videos.entries()) {
       if (i && i % 500 === 0) await yieldToServer();
@@ -323,23 +330,29 @@ async function collectLibrary(files, index, getLibraryWork, indexOnly) {
         hasSidecar: indexedSidecars.length > 0, hasChineseSidecar: indexedSidecars.some(({ chinese }) => chinese)
       });
     }
-    return { complete: false, rootAvailability: null };
+    return false;
   }
-  const before = await readLibraryRootAvailability(indexedRoots);
   let complete = true;
   for (let offset = 0; offset < videos.length; offset += LOCAL_STAT_BATCH_SIZE) {
-    await Promise.all(videos.slice(offset, offset + LOCAL_STAT_BATCH_SIZE).map(async (row) => {
+    const batch = videos.slice(offset, offset + LOCAL_STAT_BATCH_SIZE);
+    const checked = await Promise.all(batch.map(async (row) => {
+      if (scan && online.get(row.root) === false) return;
       try {
-        const stat = await getLocalFile(row.file);
+        const stat = await readIndexedFile(row, scan);
         if (!stat) return;
-        addLibraryVideo(files, row, stat, getLibraryWork, await availableSidecars(row.indexedSidecars));
+        return { row, stat, flags: await availableSidecars(row.indexedSidecars, scan) };
       } catch { complete = false; }
+      finally { if (row.indexedSidecars) scan?.retainSidecars(row.indexedSidecars); }
     }));
+    // Cached siblings finish before freshly inspected copies. Preserve the
+    // index order regardless of disk latency or which copy changed.
+    for (const copy of checked) {
+      if (!copy) continue;
+      try { addLibraryVideo(files, copy.row, copy.stat, getLibraryWork, copy.flags); }
+      catch { complete = false; }
+    }
   }
-  const rootAvailability = await readLibraryRootAvailability(indexedRoots);
-  // Individual file misses are inconclusive if their root changed during the scan.
-  if (!sameLibraryRootAvailability(before, rootAvailability)) return { complete: false, rootAvailability: null };
-  return { complete: complete && [...rootAvailability.values()].every(Boolean), rootAvailability };
+  return complete;
 }
 
 function downloadMarkerOwners(names) {
@@ -355,14 +368,17 @@ function downloadMarkerOwners(names) {
   return owners;
 }
 
-async function collectDownloads(files, keys, incomingRoots, libraryRoots) {
+const readEntries = directory => fs.readdir(directory, { withFileTypes: true });
+const readMarkers = async directory => downloadMarkerOwners(await fs.readdir(directory));
+
+async function collectDownloads(files, keys, incomingRoots, libraryRoots, scan) {
   if (!incomingRoots.length) return false;
   let complete = true;
   const checkedFiles = [];
   async function collect(directory, visitChildren) {
     let entries;
     try {
-      entries = await fs.readdir(directory, { withFileTypes: true });
+      entries = await (scan ? scan.entries(directory, readEntries) : readEntries(directory));
     } catch {
       complete = false;
       return;
@@ -373,7 +389,7 @@ async function collectDownloads(files, keys, incomingRoots, libraryRoots) {
     async function flush() {
       const checked = await Promise.all(candidates.map(async ({ key, file, name }) => {
         try {
-          const stat = await getLocalFile(file);
+          const stat = await (scan ? scan.file(file, "download", getLocalFile) : getLocalFile(file));
           if (stat && !PARTIAL.test(name)) return { key, file, name, stat, directoryCheck };
         } catch { complete = false; }
         return null;
@@ -401,7 +417,7 @@ async function collectDownloads(files, keys, incomingRoots, libraryRoots) {
     if (candidates.length) await flush();
     // A download can start while the file stats are being read. Recheck all markers together.
     if (hasCheckedFiles) {
-      try { directoryCheck.markerOwners = downloadMarkerOwners(await fs.readdir(directory)); }
+      try { directoryCheck.markerOwners = await (scan ? scan.markers(directory, readMarkers) : readMarkers(directory)); }
       catch { complete = false; }
     }
   }
@@ -425,9 +441,11 @@ async function projectInBatches(items, project) {
   return projected;
 }
 
-export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, getLibraryWork, incomingRoots, libraryRoots = [], coverUrl, resolveCovers,
+export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, getLibraryWork, incomingRoots = [], libraryRoots = [], watchRoot, coverUrl, resolveCovers,
   videoProbeService, loadCatalogSnapshot, readSourceRevision, remoteMetadata, hasLibraryWork, normalizePersonName, createPersonLinkCheck, readStoredActors }) {
   const libraryRootsBySpecificity = libraryRoots.map((root) => path.resolve(root)).sort((a, b) => b.length - a.length);
+  const downloadRoots = incomingRoots.filter(root => !libraryRoots.some(library => inside(root, library)));
+  const localCache = loadCatalogSnapshot ? createClmLocalCache({ libraryRoots, incomingRoots: downloadRoots, watchRoot }) : null;
   let cached;
   let loading;
   let staged;
@@ -633,20 +651,34 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       fetchedAt: snapshot.fetched_at, clm: snapshot.clm, snapshotVersion: snapshotToken(version) };
   }
 
-  async function projectCatalog(prepared, indexOnly) {
+  async function projectCatalog(prepared, indexOnly, scan, cachedCovers) {
     const { keys, index, items, workMetadata, prior, remote, libraryWorkIds, avatars, actorPersonIds, details,
       fetchedAt, clm, snapshotVersion } = prepared;
     const files = new Map();
-    const [covers, { complete: libraryChecked, rootAvailability }] = await Promise.all([
-      catalogCovers(getDb(), keys, resolveCovers, indexOnly),
-      collectLibrary(files, index, getLibraryWork, indexOnly)
+    const indexed = [...(index?.indexedRoots ?? [])];
+    const roots = scan ? [...indexed, ...downloadRoots] : indexed;
+    const before = indexOnly ? null : await readLibraryRootAvailability(roots);
+    const [covers, libraryComplete] = await Promise.all([
+      cachedCovers ?? catalogCovers(getDb(), keys, resolveCovers, indexOnly),
+      collectLibrary(files, index, getLibraryWork, indexOnly, scan, before)
     ]);
-    const downloadsChecked = !indexOnly && await collectDownloads(files, keys, incomingRoots, libraryRoots);
+    const incoming = scan ? downloadRoots.filter(root => before.get(root)) : incomingRoots;
+    const downloadsComplete = !indexOnly && await collectDownloads(files, keys, incoming, libraryRoots, scan);
+    const after = indexOnly ? null : await readLibraryRootAvailability(roots);
+    const libraryChecked = libraryComplete && indexed.every(root => before.get(root) && after.get(root));
+    const downloadsChecked = downloadsComplete && (!scan || downloadRoots.every(root => before.get(root) && after.get(root)));
+    // Do not publish a mixture of two mount states. Only affected roots need
+    // a new pass, even when the SQLite version changed at the same time.
+    const rootAvailability = after && sameLibraryRootAvailability(before, after) ? after : null;
+    if (scan && !rootAvailability) {
+      for (const root of roots) if (before.get(root) !== after.get(root)) localCache.invalidate(root);
+    }
     const payload = {
       fetchedAt,
       ...(clm ? { clm } : {}),
       snapshotVersion,
       ...(indexOnly ? { localPending: true } : {}),
+      ...(scan ? { availability: scan.availability } : {}),
       libraryChecked,
       downloadsChecked,
       avatars,
@@ -703,7 +735,18 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
         };
       })
     };
-    return { payload, files, rootAvailability };
+    return { payload, files, rootAvailability, covers };
+  }
+
+  function reuseVerified(previous) {
+    const { catalog } = previous;
+    if (!localCache) return catalog;
+    // Preserve payload identity so the HTTP sender can reuse its encoded body.
+    const { checkedFiles, reusedFiles, checkedDirectories, reusedDirectories } = catalog.payload.availability;
+    return previous.reused ??= { ...catalog, payload: { ...catalog.payload, availability: {
+      checkedFiles: 0, reusedFiles: checkedFiles + reusedFiles,
+      checkedDirectories: 0, reusedDirectories: checkedDirectories + reusedDirectories
+    } } };
   }
 
   async function readCatalog({ refresh = false, checkLibraryAvailability = false, view } = {}) {
@@ -713,12 +756,19 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
     const remoteRevision = remoteMetadata?.revision();
     const version = fileVersion && JSON.stringify([fileVersion, libraryStamp, remoteRevision]);
     const indexOnly = view === "index";
+    if (localCache) shutdown.signal.throwIfAborted();
     if (refresh && !indexOnly && view !== "details") staged = null;
-    if (indexOnly && version && staged?.version === version) return staged.request;
-    if (!indexOnly && loading?.version === version) return loading.request;
+    if (!indexOnly && loading?.version === version) {
+      if (!localCache || !refresh || loading.refresh) return loading.request;
+      // The explicit reload must not silently join an incremental scan.
+      await loading.request.catch(() => {});
+      return readCatalog({ refresh, checkLibraryAvailability, view });
+    }
     if (!refresh && version && cached?.version === version && !loading) {
       const previous = cached;
       const { catalog } = previous;
+      let rootsChanged = false;
+      if (checkLibraryAvailability) localCache?.listen();
       if (checkLibraryAvailability && catalog.rootAvailability.size) {
         const current = await readLibraryRootAvailability(catalog.rootAvailability.keys());
         const currentFileVersion = await currentSnapshotVersion().catch(() => null);
@@ -726,17 +776,27 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
           || remoteMetadata?.revision() !== remoteRevision) {
           return readCatalog({ checkLibraryAvailability, view });
         }
-        if (!sameLibraryRootAvailability(catalog.rootAvailability, current)) return readCatalog({ refresh: true, view });
+        if (!sameLibraryRootAvailability(catalog.rootAvailability, current)) {
+          if (!localCache) return readCatalog({ refresh: true, view });
+          rootsChanged = true;
+          for (const [root, online] of current) {
+            if (catalog.rootAvailability.get(root) !== online) localCache.invalidate(root);
+          }
+        }
       }
-      return catalog;
+      if (!rootsChanged && !localCache?.pending) return reuseVerified(previous);
+      if (indexOnly) return { payload: { ...catalog.payload, availability: undefined, localPending: true } };
     }
 
     // Share the database reads across the two page requests. An index preview
     // must never serve local-media, batch actions or explicit full refreshes.
-    const draft = view === "details" && version && staged?.version === version ? staged : null;
-    const prepared = draft?.prepared ?? readSnapshot(fileVersion);
+    if (indexOnly && version && staged?.version === version) return staged.request;
+    const draft = (view === "details" || (localCache && !refresh)) && version && staged?.version === version ? staged : null;
+    const previous = localCache && !refresh && !indexOnly && version && cached?.version === version ? cached : null;
+    const prepared = draft?.prepared ?? previous?.prepared ?? readSnapshot(fileVersion);
+    const scan = !indexOnly && localCache ? localCache.begin(refresh) : null;
     const projection = prepared.then(async (data) => {
-      try { return await projectCatalog(data, indexOnly); }
+      try { return await projectCatalog(data, indexOnly, scan, previous?.catalog.covers); }
       catch (error) { error.snapshotVersion = data.snapshotVersion; throw error; }
     });
     if (indexOnly) {
@@ -747,16 +807,19 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       staged = { version, prepared, request };
       return request;
     }
+    let publish = false;
     const request = projection.then((catalog) => {
-      if (loading?.request === request) cached = catalog.rootAvailability ? { version, catalog } : null;
+      if (loading?.request === request && !shutdown.signal.aborted) {
+        publish = Boolean(catalog.rootAvailability);
+        cached = publish ? { version, catalog, prepared: localCache ? prepared : null } : null;
+      }
       return catalog;
     }).finally(() => {
+      scan?.finish(publish);
       if (loading?.request === request) loading = null;
-      // CLM checks the disks on every visit. Keep its versioned index separate
-      // from those results, so a new visit never needs to regroup unchanged seeds.
-      if (!loadCatalogSnapshot && staged?.version === version) staged = null;
+      if (staged?.version === version && (!localCache || publish)) staged = null;
     });
-    loading = { version, request };
+    loading = { version, request, refresh };
     return request;
   }
 
@@ -847,14 +910,14 @@ export function createLtxCatalogService({ snapshotPath, getDb, getLibraryStamp, 
       syncing = syncSnapshot(catalog, recent, baseVersion, operationId).finally(() => { syncing = null; });
       return syncing;
     },
-    beginStop() { shutdown.abort(ltxSyncError("FanHao 正在停止，目录同步已取消。")); },
-    async stop() { await syncing?.catch(() => {}); },
+    beginStop() { shutdown.abort(ltxSyncError("FanHao 正在停止，目录同步已取消。")); localCache?.close(); },
+    async stop() { localCache?.close(); await syncing?.catch(() => {}); },
     readLocalMedia,
     async read(options) {
       const { payload } = await readCatalog({ ...options, checkLibraryAvailability: true });
       if (options?.view !== "details") return payload;
       const { snapshotVersion, libraryChecked, downloadsChecked, items } = payload;
-      return { snapshotVersion, libraryChecked, downloadsChecked,
+      return { snapshotVersion, libraryChecked, downloadsChecked, ...(payload.availability ? { availability: payload.availability } : {}),
         details: items.map(({ code, coverUrl, coverFallbacks, local }) => ({
           code, coverUrl, coverFallbacks, local: local.copies.length ? local : null
         })) };

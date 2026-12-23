@@ -19,6 +19,13 @@ sources:
   - src/modules/fanhao/server/duplicates/availability.js
   - src/modules/fanhao/server/duplicates/changes.js
   - src/modules/fanhao/server/library/root-watch.js
+  - src/modules/fanhao/server/library/path-changes.js
+  - src/modules/fanhao/server/catalog/clm-runtime.js
+  - src/modules/fanhao/server/catalog/clm-local-cache.js
+  - src/modules/fanhao/server/catalog/ltx-catalog-service.js
+  - public/modules/fanhao/ltx/page.js
+  - tests/verify_clm_catalog.mjs
+  - tests/verify_clm_capture_browser.mjs
   - src/modules/fanhao/server/duplicates/index-cleanup.js
   - tests/verify_duplicates.mjs
   - tests/verify_duplicate_index_cleanup.mjs
@@ -82,6 +89,14 @@ rg -n 'operationId|retryable|statusCode' src/modules/short-videos/server
 - 删除/移动接口使用临时目录与临时数据库验证，不拿真实媒体试验。
 - Android 和 Web 请求应共同核对；服务端接受幂等键不代表客户端已正确采用。
 - 错误是否暴露给客户端需要看当前响应实现，不能只凭内部 `statusCode` 推断。
+
+## 磁力种子库的本地匹配
+
+打开种子库时，浏览器先请求 `GET /api/fanhao/clm?view=index`。服务启动时仅预读索引。首次访问或有待核对的变化时，页面先显示现有记录，收到 `localPending: true` 后再请求 `?view=details`。浏览器核对 `snapshotVersion`，只合并同一份种子目录的封面与本地匹配。无变化时首个响应直接包含已核对的结果。
+
+服务跟踪视频、字幕、下载目录及下载中的临时标记。一个文件发生变化时，其他文件仍可复用上次的结果。目录改名、磁盘掉线或恢复时只更新受影响的范围。种子抓取完成会重读目录，批量操作等待最新匹配。单部作品的 `/local-media` 请求仍实时检查目标文件和下载标记。
+
+完整响应的 `availability` 包含本次核对及复用的文件数 `checkedFiles`、`reusedFiles`，以及下载目录数 `checkedDirectories`、`reusedDirectories`。结果栏的悬浮提示显示文件数。网络共享可能漏报变化，点击“重读本地状态”会向目录接口发送 `refresh=1`，重新核对全部匹配文件和下载目录。该操作不会抓取新种子。
 
 ## 重复文件比对
 

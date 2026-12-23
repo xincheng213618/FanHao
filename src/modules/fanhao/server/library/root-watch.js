@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-// The LTX indexer and duplicate list subscribe to the same recursive OS watch.
+// The LTX indexer, duplicate list and seed catalog share one recursive OS watch.
 // Keep it alive only while a consumer needs it, including during shutdown.
 const watches = new Map();
 

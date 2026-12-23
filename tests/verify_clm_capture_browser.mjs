@@ -87,7 +87,7 @@ const staticFiles = createStaticFileServer({
 async function handleRequest(request, response) {
   const url = new URL(request.url, "http://fixture");
   const code = url.searchParams.get("code");
-  requests.push({ path: url.pathname, method: request.method, refresh: url.searchParams.get("refresh"), code });
+  requests.push({ path: url.pathname, method: request.method, refresh: url.searchParams.get("refresh"), view: url.searchParams.get("view"), code });
   if (url.pathname === ltx || url.pathname === clm) {
     const items = url.pathname === ltx ? [ltxItem, unmatchedLtxItem, ...popularityItems] : archiveStored
       ? [clmItem, ...resolutionItems, ...ratingItems, ...navigationItems] : [];
@@ -280,7 +280,9 @@ try {
   assert.equal(clmWorkUrl.searchParams.get("workId"), fixtureClmWorkId);
   assert.equal(clmWorkUrl.searchParams.get("returnTo"), entry + new URL(page.url()).search);
   assert.equal(await card.getByRole("link", { name: "查看磁力猫来源", exact: true }).getAttribute("href"), firstDetail);
-  assert.ok(requests.some(({ path, refresh }) => path === clm && refresh === "1"), "capture must refresh the archived results");
+  const afterCapture = requests.filter(({ path }) => path === clm).at(-1);
+  assert.equal(afterCapture.view, "index", "capture reloads the archive without discarding unrelated file checks");
+  assert.equal(afterCapture.refresh, null);
   await card.getByText(/1920×1080/).waitFor();
   const primaryOpen = card.getByRole("link", { name: /^打开 磁力/ });
   assert.equal(await primaryOpen.getAttribute("href"), firstMagnet);
@@ -475,7 +477,7 @@ try {
     const indexed = { ...clmItem, coverUrl: "/media/work/1/cover" };
     const stale = { ...storedResolutionItem, coverUrl: "" };
     const calls = [];
-    let rejectDetails = false;
+    let rejectDetails = false, verifiedCatalog = false;
     await staged.route("**/*", async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
@@ -484,7 +486,11 @@ try {
       if (url.pathname === endpoint + "/local-media") calls.push("probe");
       if (url.pathname !== endpoint) return route.continue();
       const view = url.searchParams.get("view");
-      calls.push(view);
+      calls.push(url.searchParams.get("refresh") === "1" ? "full" : view);
+      if (verifiedCatalog && !url.searchParams.has("refresh")) return route.fulfill({ json: {
+        items: [indexed], snapshotVersion: version, libraryChecked: true, downloadsChecked: true,
+        availability: { checkedFiles: 0, reusedFiles: 2 }
+      } });
       if (view === "index") return route.fulfill({ json: {
         items: [indexed, stale], snapshotVersion: version, localPending: true, libraryChecked: false, downloadsChecked: false
       } });
@@ -497,7 +503,8 @@ try {
         ] } });
       }
       if (url.searchParams.get("refresh") === "1") return route.fulfill({ json: {
-        items: [indexed], snapshotVersion: version, libraryChecked: true, downloadsChecked: true
+        items: [indexed], snapshotVersion: version, libraryChecked: true, downloadsChecked: true,
+        availability: { checkedFiles: 2, reusedFiles: 0 }
       } });
       return route.fulfill({ status: 500 });
     });
@@ -528,6 +535,19 @@ try {
       await staged.locator("#reload").click();
       await staged.waitForFunction(() => document.querySelectorAll("#grid .card").length === 1
         && !document.querySelector("#results").textContent.includes("核对未完成"));
+      if (endpoint === clm) {
+        assert.match(await staged.locator("#results").getAttribute("title"), /核对 2 个文件/);
+        assert.match(await staged.locator("#reload").getAttribute("title"), /全量核对/);
+        verifiedCatalog = true;
+        const start = calls.length;
+        await staged.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+        await staged.waitForFunction(() => document.querySelector("#results").title.includes("核对 0 个文件"));
+        assert.deepEqual(calls.slice(start), ["index"], "returning to a verified seed catalog skips the details pass");
+        await staged.locator("#batchLinks").click();
+        await staged.waitForFunction(() => !document.querySelector("#batchMode").disabled);
+        assert.deepEqual(calls.slice(start), ["index", null], "batch preview waits for current matches without forcing a scan");
+        assert.equal(calls.filter(call => call === "full").length, 1, "only manual reload requests a full scan");
+      }
     } finally {
       gate.resolve();
       await staged.close();
