@@ -39,6 +39,15 @@ async function wait(service, id, predicate = job => job.status !== "running") {
   while (Date.now() < deadline) { const { job } = service.check(id); if (predicate(job)) return job; if (job.status !== "running") throw new Error(`fixture ended before expected progress: ${JSON.stringify(job.files)}`); await new Promise(resolve => setTimeout(resolve, 1)); }
   throw new Error("fixture duplicate check timed out");
 }
+async function waitForChange(service) {
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const page = await service.list({ preview: true });
+    if (page.availabilityPending) return page;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error("fixture filesystem notification timed out");
+}
 let checks = 0;
 try {
   add(1, "TEST-100-original.mp4", original); add(2, "TEST-100-copy.mp4", original); add(3, "TEST-100-different.mp4", different);
@@ -60,9 +69,10 @@ try {
   assert.equal(snapshot.summary.indexedFiles, 5, "VR metadata must not enter the list or its summary"); checks++;
   assert.equal(snapshot.groups[0].files.find(file => file.id === "1").probe.duration, 120);
   assert.equal(snapshot.groups[0].files.find(file => file.id === "2").probe, null); checks += 2;
-  const phases = [];
+  const phases = [], batches = [];
   const staged = serviceFor({ cacheMs: 0, workerFactory(options) {
     phases.push(options.workerData.indexOnly ? "index" : options.workerData.index ? "verify" : "full");
+    if (options.workerData.index) batches.push(options.workerData.index.groups.flatMap(group => group.files.map(row => row.path)));
     return new Worker(new URL("../src/modules/fanhao/server/duplicates/worker.js", import.meta.url), options);
   } });
   const [, indexPreview] = await Promise.all([staged.prewarm(), staged.list({ preview: true })]);
@@ -71,13 +81,16 @@ try {
   assert.deepEqual(indexPreview.groups, [{ code: "TEST-100", title: "中性测试作品", partLabel: "未标分卷" }]);
   assert.equal(indexPreview.summary.indexedFiles, 5);
   assert.deepEqual(phases, ["index"], "startup and a concurrent visit share a database-only worker");
-  assert.equal((await staged.list()).summary.indexedFiles, 4);
+  const baseline = await staged.list();
+  assert.equal(baseline.summary.indexedFiles, 4);
+  assert.deepEqual(baseline.availability, { checkedFiles: 5, reusedFiles: 0 });
   const previous = await staged.list({ preview: true });
-  assert.equal(previous.previouslyChecked, true);
+  assert.deepEqual(previous.availability, { checkedFiles: 0, reusedFiles: 5 });
+  assert.equal(previous.catalogRevision, baseline.catalogRevision);
   assert.equal(previous.summary.indexedFiles, 4);
   assert.equal((await staged.list({ preview: true, q: "missing" })).total, 0);
-  assert.deepEqual(phases, ["index", "verify"], "expired previews must not trigger I/O on video files");
-  checks += 10;
+  assert.deepEqual(phases, ["index", "verify"], "even a zero TTL must not trigger another scan of watched files");
+  checks += 12;
   const automatic = serviceFor();
   const automaticPage = await automatic.list();
   assert.equal(automaticPage.groups[0].files.length, 4, "normal list loading automatically removes confirmed missing files");
@@ -85,22 +98,33 @@ try {
   assert.equal((await automatic.list({ q: "missing" })).total, 0); checks += 3;
   fs.writeFileSync(missing.path, Buffer.from("offline fixture"));
   fs.utimesSync(missing.path, new Date(missing.modifiedAt), new Date(missing.modifiedAt));
-  assert.equal((await automatic.list({ preview: true })).previouslyChecked, true);
-  assert.equal((await automatic.list({ verify: true })).groups[0].files.length, 5, "a visit rechecks even a fresh availability cache");
-  checks += 2;
+  assert.equal((await waitForChange(automatic)).pendingFiles, 1);
+  const restored = await automatic.list();
+  assert.equal(restored.groups[0].files.length, 5, "restoring a file invalidates even a fresh snapshot");
+  assert.deepEqual(restored.availability, { checkedFiles: 1, reusedFiles: 4 });
+  assert.equal((await waitForChange(staged)).previouslyChecked, true);
   assert.equal((await staged.list()).groups[0].files.length, 5, "a new availability pass must recover a previously missing file");
+  assert.deepEqual(batches[1], [missing.path], "only the restored path goes to the worker");
+  checks += 6;
   assert.deepEqual(phases, ["index", "verify", "verify"]);
   fs.utimesSync(dbPath, new Date(), new Date(Date.now() - 10_000));
-  assert.equal((await staged.list({ preview: true })).previouslyChecked, false);
-  assert.equal((await staged.list({ preview: true, refresh: true })).availabilityPending, undefined);
+  const beforeRegroup = await staged.list({ preview: true });
+  assert.equal(beforeRegroup.indexChanged, true);
+  assert.deepEqual(beforeRegroup.groups, indexPreview.groups, "show last titles without action IDs before regrouping");
+  assert.deepEqual(phases, ["index", "verify", "verify"]);
+  assert.deepEqual((await staged.list()).availability, { checkedFiles: 0, reusedFiles: 5 }, "regrouping unchanged database rows preserves file checks");
+  const forced = await staged.list({ preview: true, refresh: true });
+  assert.equal(forced.availabilityPending, undefined);
+  assert.deepEqual(forced.availability, { checkedFiles: 5, reusedFiles: 0 });
   assert.deepEqual(phases, ["index", "verify", "verify", "index", "full"], "database changes invalidate grouping and manual refresh rebuilds both phases");
-  checks += 5;
+  checks += 8;
   assert.equal((await automatic.list({ refresh: true })).groups[0].files.length, 5, "explicit refresh bypasses availability cache and sees restored files");
   fs.unlinkSync(missing.path);
   assert.equal((await automatic.list({ refresh: true })).groups[0].files.length, 4);
   const freshAutomatic = serviceFor();
   assert.equal((await freshAutomatic.list()).groups[0].files.length, 4, "a new service still excludes missing paths without a saved manual check"); checks += 3;
   await verifyRefreshOwnership(snapshot);
+  await verifyIncrementalAvailability();
   await verifySnapshotDeadline(snapshot); checks += 5;
   const service = serviceFor({ snapshotLoader: async () => snapshot });
   const page = await service.list(); const group = page.groups[0];
@@ -251,6 +275,105 @@ try {
   await Promise.allSettled(services.map(service => service.stop()));
   await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
   temporary.cleanup();
+}
+
+async function verifyIncrementalAvailability() {
+  const left = path.join(directory, "left"), right = path.join(directory, "right"), album = path.join(left, "album");
+  const file = path.join(directory, "delta.sqlite");
+  fs.mkdirSync(left); fs.mkdirSync(right); fs.mkdirSync(album);
+  const db = new DatabaseSync(file), subscriptions = new Map(), batches = [];
+  let during, failNext = false, watchOffline = false, version = 0;
+  const changed = (root, name) => subscriptions.get(root).notify("rename", name);
+  const bump = () => fs.utimesSync(file, new Date(), new Date(Date.now() - ++version * 10_000));
+  function watchRoot(root, notify, lost) {
+    const folder = [left, right].find(candidate => path.relative(candidate, root) === "");
+    assert(folder && !subscriptions.has(folder));
+    if (folder === right && watchOffline) throw new Error("fixture share disconnected");
+    subscriptions.set(folder, { notify, lost });
+    return { close: () => subscriptions.delete(folder) };
+  }
+  const service = serviceFor({ dbPath: file, roots: [left, album, right], watchRoot, cacheMs: 0,
+    cleanupMissing: () => ({ removedFileIds: [], warnings: [] }),
+    workerFactory(options) {
+      const { index, indexOnly } = options.workerData;
+      batches.push(indexOnly ? "index" : index ? index.groups.flatMap(group => group.files.map(row => row.path)) : "full");
+      if (during) { const callback = during; during = null; callback(); }
+      if (failNext) {
+        failNext = false;
+        const worker = new EventEmitter();
+        queueMicrotask(() => worker.emit("exit", 1));
+        return worker;
+      }
+      return new Worker(new URL("../src/modules/fanhao/server/duplicates/worker.js", import.meta.url), options);
+    }
+  });
+  try {
+    db.exec(`CREATE TABLE works(id INTEGER PRIMARY KEY, code TEXT, title TEXT);
+      CREATE TABLE local_files(id INTEGER PRIMARY KEY, work_id INTEGER, file_id TEXT, file_path TEXT, name TEXT, size INTEGER, modified_at TEXT, file_type TEXT);
+      INSERT INTO works VALUES(1,'TEST-222','fixture');`);
+    const add = (id, folder) => {
+      const name = `TEST-222-copy-${String.fromCharCode(96 + id)}-copy.mp4`, video = path.join(folder, name);
+      fs.writeFileSync(video, "test");
+      db.prepare("INSERT INTO local_files VALUES(?,1,?,?,?,4,?,'video')").run(id, `fixture-${id}`, video, name, fs.statSync(video).mtime.toISOString());
+      return video;
+    };
+    const a = add(1, album), b = add(2, album), c = add(3, right);
+    await service.prewarm();
+    assert.equal(subscriptions.size, 0, "prewarming does not touch media roots");
+    const first = await service.list();
+    assert.equal(subscriptions.size, 2, "nested roots share a watch");
+    assert.deepEqual(first.availability, { checkedFiles: 3, reusedFiles: 0 });
+    changed(left, "neighbor");
+    assert.equal((await service.list({ preview: true })).catalogRevision, first.catalogRevision);
+    changed(left, "album");
+    changed(left, path.relative(left, a));
+    assert.equal((await service.list({ preview: true })).pendingFiles, 2);
+    assert.equal((await service.list({ offset: 1 })).catalogRevision, first.catalogRevision);
+    during = () => changed(right, path.basename(c));
+    assert.deepEqual((await service.list()).availability, { checkedFiles: 2, reusedFiles: 1 });
+    assert.deepEqual(new Set(batches.at(-1)), new Set([a, b]));
+    assert.equal((await service.list({ preview: true })).pendingFiles, 1, "an event during verification is not lost");
+    await service.list();
+    assert.deepEqual(batches.at(-1), [c]);
+    const extra = add(4, right); bump();
+    assert.equal((await service.list({ preview: true })).indexChanged, true);
+    assert.deepEqual((await service.list()).availability, { checkedFiles: 1, reusedFiles: 3 });
+    assert.deepEqual(batches.at(-1), [extra]);
+    db.exec("UPDATE local_files SET size=8 WHERE id=2"); bump();
+    const updated = await service.list();
+    assert.deepEqual(batches.at(-1), [b], "changed database metadata invalidates just that file");
+    assert.equal(updated.groups[0].files.find(row => row.id === "2").availabilityStatus, "unknown");
+    const listener = subscriptions.get(right);
+    watchOffline = true;
+    subscriptions.delete(right); listener.lost();
+    await service.list();
+    assert.deepEqual(new Set(batches.at(-1)), new Set([c, extra]), "watch loss invalidates only the affected root");
+    assert.deepEqual((await service.list()).availability, { checkedFiles: 0, reusedFiles: 4 }, "a failed reconnect must not force another scan");
+    watchOffline = false;
+    assert.deepEqual((await service.list()).availability, { checkedFiles: 2, reusedFiles: 2 });
+    assert.deepEqual(new Set(batches.at(-1)), new Set([c, extra]), "a restored subscription catches up only its own volume");
+    changed(right, path.basename(c)); failNext = true;
+    await assert.rejects(service.list(), { code: "DUPLICATE_UNAVAILABLE" });
+    await service.list();
+    assert.deepEqual(batches.at(-1), [c], "failed reads preserve outstanding changes");
+    const reading = Promise.withResolvers();
+    changed(left, path.relative(left, a)); during = () => reading.resolve();
+    const delta = service.list();
+    await reading.promise;
+    const manual = service.list({ refresh: true });
+    assert.equal((await delta).availability.checkedFiles, 1);
+    assert.equal((await manual).availability.checkedFiles, 4);
+    assert.equal(batches.at(-1), "full", "manual refresh cannot be satisfied by an active incremental check");
+    const beforeCleanup = batches.length;
+    assert.equal((await service.cleanup({ q: "not-in-this-index" })).checkedFiles, 0);
+    assert.deepEqual((await service.list()).availability, { checkedFiles: 0, reusedFiles: 4 });
+    assert.deepEqual(batches.slice(beforeCleanup), ["index"], "scoped cleanup and its follow-up must not scan other files");
+    fs.unlinkSync(extra); // Simulate an external change without a notification.
+    assert.equal((await service.list()).summary.candidateFiles, 4);
+    assert.equal((await service.list({ refresh: true })).summary.candidateFiles, 3);
+    checks += 29;
+  } finally { await service.stop(); db.close(); }
+  assert.equal(subscriptions.size, 0, "shutdown releases watchers"); checks++;
 }
 
 async function verifyRefreshOwnership(snapshot) {

@@ -16,7 +16,7 @@ export function createDuplicateRuntime(deps) {
       if (req.method === "GET" && !suffix) result = await service.list({
         q: url.searchParams.get("q") || "", offset: Number(url.searchParams.get("offset") || 0),
         limit: Number(url.searchParams.get("limit") || 20), refresh: url.searchParams.get("refresh") === "1",
-        preview: url.searchParams.get("view") === "index", verify: url.searchParams.get("view") === "details"
+        preview: url.searchParams.get("view") === "index"
       });
       else if (req.method === "GET" && /^checks\/[a-f0-9-]{36}$/.test(suffix)) result = service.check(suffix.split("/")[1]);
       else if (req.method === "POST" && ["resolve", "recheck", "cleanup", "refresh", "probe", "check"].includes(suffix)) {

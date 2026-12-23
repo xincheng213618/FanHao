@@ -42,9 +42,9 @@ async function verifyIndexPreview(browser, address) {
     await tab.route("**/api/fanhao/duplicates?*", async route => {
       const url = new URL(route.request().url());
       const view = url.searchParams.get("view");
-      requests.push(view);
-      if (view === "index") {
-        await route.fulfill({ json: { availabilityPending: true, summary, total: 21,
+      requests.push(url.searchParams.get("refresh") === "1" ? "full" : view);
+      if (view === "index" && requests.length === 1) {
+        await route.fulfill({ json: { availabilityPending: true, pendingFiles: 1, summary, total: 21,
           groups: [{ code: "TEST-999", title: "待核对".repeat(50), partLabel: "未标分卷" }] } });
         return;
       }
@@ -54,7 +54,7 @@ async function verifyIndexPreview(browser, address) {
     await tab.goto(address);
     await tab.locator(".index-preview").waitFor();
     assert.match(await tab.locator("#summary").textContent(), /索引预览/);
-    assert.match(await tab.locator("#status").textContent(), /核对本地文件/);
+    assert.match(await tab.locator("#status").textContent(), /核对 1 个/);
     assert.equal(await tab.locator("#groups button, .duplicate-group, .file-card").count(), 0);
     assert.equal(await tab.locator("#cleanup").isDisabled(), true);
     assert.equal(await tab.locator("#openReviewExport").isDisabled(), true);
@@ -69,11 +69,20 @@ async function verifyIndexPreview(browser, address) {
     await scope.locator("summary").click();
     gate.resolve();
     await tab.locator(".duplicate-group").waitFor();
-    assert.deepEqual(requests, ["index", "details"], "every new visit checks current filesystem availability after the preview");
+    assert.deepEqual(requests, ["index", "details"], "pending changes need a second request");
     assert.equal(await tab.locator(".index-preview").count(), 0);
     assert.equal(await tab.locator("#cleanup").isDisabled(), false);
     assert.doesNotMatch(await tab.locator("#summary").textContent(), /索引预览/);
     assert.equal(await tab.locator("#openReviewExport").isDisabled(), false);
+    await tab.reload();
+    await tab.locator(".duplicate-group").waitFor();
+    assert.deepEqual(requests, ["index", "details", "index"], "no verification request for an unchanged index");
+    await tab.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    await tab.locator(".duplicate-group").waitFor();
+    assert.deepEqual(requests, ["index", "details", "index", "index"], "returning to a saved page asks the server for changes");
+    await tab.locator("#refresh").click();
+    await tab.locator(".duplicate-group").waitFor();
+    assert.deepEqual(requests, ["index", "details", "index", "index", "full"]);
   } finally { gate.resolve(); await tab.close(); }
 }
 async function verifyCatalogRecovery(browser, address) {
@@ -661,6 +670,8 @@ try {
   await cleanup.waitFor();
   assert.equal(await page.locator("#status.error").textContent(), "候选索引读取测试失败",
     "a cleanup receipt must not replace the independent candidate read failure");
+  assert.equal(requests.filter(({ url }) => url.pathname === "/api/fanhao/duplicates").at(-1).url.searchParams.has("refresh"), false,
+    "reloading after a scoped cleanup must not request a full scan");
   await page.getByText(/已清理 0 条失效文件索引/).waitFor();
   const cleanupCount = () => requests.filter(({ method, url }) => method === "POST" && url.pathname.endsWith("/cleanup")).length;
   const beforeReadRetry = cleanupCount();

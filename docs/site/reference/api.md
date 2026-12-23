@@ -2,7 +2,7 @@
 title: 接口契约与定位
 description: 从真实路由确认访问权限、输入输出和副作用，避免把旧接口清单当作完整规范。
 status: maintained
-verified_at: 2026-12-13
+verified_at: 2026-12-23
 sources:
   - src/platform/server/http-app.js
   - src/platform/server/auth.js
@@ -17,6 +17,8 @@ sources:
   - public/js/read-timeout.js
   - tests/verify_duplicates_browser.mjs
   - src/modules/fanhao/server/duplicates/availability.js
+  - src/modules/fanhao/server/duplicates/changes.js
+  - src/modules/fanhao/server/library/root-watch.js
   - src/modules/fanhao/server/duplicates/index-cleanup.js
   - tests/verify_duplicates.mjs
   - tests/verify_duplicate_index_cleanup.mjs
@@ -87,7 +89,7 @@ Web 入口为 `/fanhao/duplicates`，位于番号侧栏的管理区域。接口�
 
 | Method / Path | 输入与行为 |
 | --- | --- |
-| `GET /api/fanhao/duplicates` | `q` 搜索番号、标题、名称或路径；`offset` 为非负整数，`limit` 为 1–50，默认 20。读取索引与匹配身份的现有探测缓存，检查候选路径状态后返回摘要和分页候选组。`refresh=1` 强制更新快照。此接口不写数据库。 |
+| `GET /api/fanhao/duplicates` | `q` 搜索番号、标题、名称或路径。`offset` 为非负整数，`limit` 为 1–50，默认 20。返回摘要、分页候选组和与文件身份匹配的现有探测缓存。`view=index` 允许先返回只读预览，`refresh=1` 强制重建分组并核对全部候选路径。此接口不写数据库。 |
 | `POST /api/fanhao/duplicates/resolve` | `groupId`、`fileId`；复核当前作品归属、文件身份及资料库边界后，返回播放器地址。 |
 | `POST /api/fanhao/duplicates/recheck` | `groupId`；检查本组文件状态并清理确认缺失的本地索引，返回剩余文件、`missingFileIds`、`warnings` 和 `cleanup`。磁盘离线、身份变化、权限或归属错误保留为待确认。 |
 | `POST /api/fanhao/duplicates/cleanup` | 可选 `q`、`groupId`；刷新并检查指定搜索范围或组的原始重复候选，包含列表已隐藏的失效路径。复核当前数据库行身份、真实路径边界和在线根目录后，事务删除失效的 `local_files`；整个目录确认消失时一并删除其 `local_works` 与目录内文件索引。返回删除索引的 ID、待确认数量和警告。 |
@@ -108,7 +110,11 @@ VR 作品在候选生成和摘要统计之前排除，依据 VR 存放位置、�
 
 ### 索引读取和校验进度
 
-浏览器先取 50 组索引元数据，随后每批最多并发 4 个请求，整次加载共用 60 秒。每页核对起点、总数、`catalogRevision`、组数和组标识。索引中途变化时重新读取候选，避免将不同版本的结果混排。
+首次进入或返回页面时，浏览器用 `view=index` 读取第一页。无变化时直接返回完整页。需要更新时返回 `availabilityPending: true` 和最多 10 组只读预览，不包含文件路径或操作标识。数据库变更时用 `indexChanged` 标记上次核对的结果，已知待核对范围时用 `pendingFiles` 标明数量。浏览器再用 `view=details` 取得最新分组。完整首页的 `availability.checkedFiles` 和 `availability.reusedFiles` 分别统计本次检查和复用的候选文件，包括已隐藏的缺失文件。
+
+服务启动时只预读数据库。首次打开核对全部候选，此后通过目录通知跟踪变化，包括目录改名和缺失文件恢复。数据库更新后重新分组，只有新增、文件身份变化或收到变动通知的路径需要核对。目录监听中断或恢复时只补查受影响的目录。网络共享可能漏报变动，可用“重新读取索引”全量核对。播放、清理和内容校验仍现场检查操作目标。
+
+浏览器每页读取 50 组索引元数据，每批最多并发 4 个续页请求，整次加载共用 60 秒。每页核对起点、总数、`catalogRevision`、组数和组标识。索引中途变化时重新读取候选，避免将不同版本的结果混排。
 
 同一搜索结果可在浏览器内复用 30 秒。手动重新读取时首页带 `refresh=1`，即使服务端正在检查旧缓存也会更新。服务端为每份索引快照保留最近一次查询的分组位置，只复制请求页的数据。失效文件集合变化时重建分组位置。
 

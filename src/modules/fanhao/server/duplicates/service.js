@@ -6,6 +6,7 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { ensureRealPathWithinRoots } from "../../../../platform/server/library-path-safety.js";
 import { checkDuplicateAvailability } from "./availability.js";
 import { databaseFileRevision } from "../library/database-revision.js";
+import { createDuplicateChanges } from "./changes.js";
 
 const failure = (message, statusCode = 409, code = "DUPLICATE_CHANGED") => Object.assign(new Error(message), { statusCode, code });
 const normalized = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
@@ -29,49 +30,92 @@ function fileTotals(files) {
 }
 
 export function createDuplicateService({ dbPath, roots, resolveWork, resolveVideo, videoProbeService,
-  cleanupMissing = null, libraryRefresh = null,
+  cleanupMissing = null, libraryRefresh = null, watchRoot,
   cacheMs = 30_000, workerTimeoutMs = 30_000, stopTimeoutMs = 5000,
   workerFactory = options => new Worker(new URL("./worker.js", import.meta.url), options), snapshotLoader = null } = {}) {
   let closing = false, cached = null, pending = null, workerOwner = null, checkOwner = null, probeTask = null, recheckTask = null;
   const jobs = new Map(), probes = new Map(), targets = new WeakMap(), missing = new Map();
   const pageIndexes = new WeakMap();
+  const changes = snapshotLoader ? null : createDuplicateChanges(roots || [], { watch: watchRoot, retryMs: cacheMs });
   let missingRevision = 0;
   const unavailable = () => failure("重复文件索引暂时不可用，请重试。", 503, "DUPLICATE_UNAVAILABLE");
   const accepting = () => { if (closing) throw unavailable(); };
-  // File presence expires independently of the database. Keep the grouped
-  // rows (including missing files) so the next check can find restorations.
-  async function snapshot({ refresh = false, indexOnly = false, verify = false } = {}) {
+  function publish(key, snapshot) {
+    const value = { ...snapshot, revision: crypto.randomUUID() };
+    cached = { key, at: Date.now(), value };
+    return value;
+  }
+
+  async function verifyChanges(key, value) {
+    const files = changes.pendingFiles().map(({ path, size, modifiedAt }) => ({ path, size, modifiedAt }));
+    changes.beginRead();
+    const result = await readWorkerSnapshot(false, { groups: [{ files }] });
     accepting();
-    // Upgrade a pending cache lookup, but share a worker already rebuilding it.
-    if (refresh) cached = null;
-    else if (verify && cached) cached.at = 0;
+    const checked = new Map(result.groups[0].files.map(file => [file.path, file]));
+    if (checked.size !== files.length || files.some(file => !checked.get(file.path)?.availabilityStatus)) throw unavailable();
+    const groups = value.groups.map(group => ({ ...group, files: group.files.map(file => {
+      const update = checked.get(file.path);
+      return update ? { ...file, availabilityStatus: update.availabilityStatus, availabilityError: update.availabilityError } : file;
+    }) }));
+    const updated = { ...value, groups, availability: result.availability };
+    changes.replace(updated, true);
+    return publish(key, updated);
+  }
+
+  async function snapshot({ refresh = false, indexOnly = false, continuation = false, allowPrevious = false } = {}) {
+    accepting();
     if (pending) {
-      if (indexOnly && pending.preview) return pending.preview;
-      if (indexOnly || !pending.indexOnly) return pending.task;
-      await pending.task;
-      return snapshot({ refresh, verify });
+      if (indexOnly && !refresh && pending.preview) return pending.preview;
+      // A manual reload may share a full scan, but must never settle for an
+      // in-flight subset. Keep the single worker slot until that read exits.
+      if ((!indexOnly && pending.indexOnly) || (refresh && pending.incremental) || (!allowPrevious && pending.allowPrevious)) {
+        await pending.task;
+        return snapshot({ refresh, indexOnly, continuation, allowPrevious });
+      }
+      if (refresh) pending.refresh = true;
+      return pending.task;
     }
     // A timed-out worker can still be unwinding native I/O.
     if (workerOwner) throw unavailable();
-    const task = (async () => {
+    const operation = { indexOnly, refresh, allowPrevious };
+    pending = operation;
+    operation.task = (async () => {
       const stamps = await Promise.all([databaseFileRevision(dbPath), databaseFileRevision(`${dbPath}-wal`, true)]);
       accepting();
       const key = stamps.join("|");
-      const prior = cached?.key === key ? cached : null;
-      if (indexOnly && prior) return { ...prior.value, previewOnly: true };
-      if (prior?.at && Date.now() - prior.at < cacheMs) return prior.value;
-      if (prior) pending.preview = { ...prior.value, previewOnly: true };
-      const snapshot = snapshotLoader ? await snapshotLoader() : await readWorkerSnapshot(indexOnly, prior?.value);
-      accepting();
-      if (indexOnly) {
-        cached = { key, value: snapshot };
-        return { ...snapshot, previewOnly: true };
+      const prior = !operation.refresh && cached?.key === key ? cached : null;
+      if (snapshotLoader) {
+        if (prior && Date.now() - prior.at < cacheMs) return prior.value;
+        const loaded = await snapshotLoader();
+        accepting();
+        return publish(key, loaded);
       }
-      const value = { ...snapshot, revision: crypto.randomUUID() };
-      cached = { key, at: Date.now(), value }; return value;
+      // Offset pages belong to the same revision. Apply later notifications
+      // on the next visit, never in the middle of assembling this catalog.
+      if (continuation && prior?.value.revision) return prior.value;
+      if (!indexOnly || cached?.value.revision) changes.listen();
+      if (prior?.value.revision && !changes.pending) return prior.value;
+      if (!prior) {
+        // While regrouping changed database rows the UI can already show
+        // the last verified titles. Never serve these to an action or cleanup.
+        if (allowPrevious && !operation.refresh && cached?.key && cached.value.revision) {
+          return { ...cached.value, previewOnly: true, indexChanged: true };
+        }
+        const onlyRows = indexOnly || Boolean(cached && !operation.refresh);
+        operation.incremental = onlyRows;
+        changes.beginRead();
+        const loaded = await readWorkerSnapshot(onlyRows);
+        accepting();
+        changes.replace(loaded, !onlyRows);
+        if (!onlyRows || !changes.pending) return publish(key, loaded);
+        cached = { key, value: loaded };
+      }
+      operation.preview = { ...cached.value, previewOnly: true };
+      if (indexOnly) return operation.preview;
+      operation.incremental = true;
+      return verifyChanges(key, cached.value);
     })();
-    pending = { task, indexOnly };
-    try { return await task; } finally { if (pending?.task === task) pending = null; }
+    try { return await operation.task; } finally { changes?.endRead(); pending = null; }
   }
 
   function readWorkerSnapshot(indexOnly, index) {
@@ -147,6 +191,14 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
   }
   async function restoreMissing(value) {
     if (!missing.size) return;
+    // The live index already tracks missing paths, including restorations.
+    // The manual overlay is only needed until the group recheck completes.
+    if (changes) {
+      if (!recheckTask && value === cached?.value && cached.key) {
+        for (const key of missing.keys()) removeMissing(key);
+      }
+      return;
+    }
     const current = pageIndexes.get(value)?.missingRevision === missingRevision
       ? null : new Set(value.groups.flatMap(group => group.files.map(signature)));
     for (const [key, record] of missing) {
@@ -156,14 +208,17 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
       catch (error) { if (error.code !== "ENOENT" || !await rootOnline(record.row)) removeMissing(key); else record.at = Date.now(); }
     }
   }
-  async function list({ q = "", offset = 0, limit = 20, refresh = false, preview = false, verify = false } = {}) {
+  async function list({ q = "", offset = 0, limit = 20, refresh = false, preview = false } = {}) {
     const query = String(q).normalize("NFKC").trim().toLowerCase();
     if (query.length > 120 || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw failure("搜索或分页参数无效。", 400, "DUPLICATE_QUERY_INVALID");
-    const value = await snapshot({ refresh, indexOnly: preview && !refresh && offset === 0, verify: verify && offset === 0 });
+    const previous = cached?.value;
+    const indexOnly = preview && !refresh && offset === 0;
+    const value = await snapshot({ refresh, indexOnly, allowPrevious: indexOnly, continuation: offset > 0 });
     if (value.previewOnly) {
       // No file handles, action IDs or definitive totals until the disk pass.
       const index = buildPageIndex(value, query);
       return { availabilityPending: true, previouslyChecked: Boolean(value.revision),
+        ...(value.indexChanged ? { indexChanged: true } : { pendingFiles: changes.pending }),
         summary: index.summary, total: index.groups.length,
         groups: index.groups.slice(0, Math.min(limit, 10)).map(({ code, partLabel, title }) => ({ code, partLabel, title })) };
     }
@@ -180,6 +235,10 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     const page = structuredClone({ summary: index.summary, total, offset, hasMore: offset + limit < total, catalogRevision,
       groups: index.groups.slice(offset, offset + limit).map(present) });
     if (offset === 0 && libraryRefresh) page.libraryRefresh = libraryRefresh.read();
+    if (offset === 0 && changes) {
+      const checkedFiles = value === previous ? 0 : value.availability?.checkedFiles || 0;
+      page.availability = { checkedFiles, reusedFiles: changes.count - checkedFiles };
+    }
     return page;
   }
   function refresh(body) {
@@ -211,7 +270,7 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
   }
   async function groupFor(id, includeMissing = false) {
     if (!/^[a-f0-9]{64}$/.test(String(id || ""))) throw failure("比对组标识无效。", 400);
-    const group = (await snapshot()).groups.find(group => group.id === id);
+    const group = (await snapshot({ indexOnly: includeMissing })).groups.find(group => group.id === id);
     if (!group) throw failure("比对组已变化，请重新读取列表。", 404);
     return includeMissing ? enrich(group) : present(group);
   }
@@ -268,10 +327,12 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     if (cleanupMissing && (checkOwner || probeTask)) throw failure("正在读取媒体，请结束比对后再清理索引。", 409);
     const cleanup = cleanupMissing ? await cleanupMissing(group.files.filter(file => missingFileIds.includes(file.id))) : null;
     if (cleanup) warnings.push(...cleanup.warnings);
-    cached = null;
-    return { group: present({ ...group, files: group.files.map(file => ({ ...file,
+    const files = group.files.map(file => ({ ...file,
       availabilityStatus: missingFileIds.includes(file.id) ? "missing" : warnings.some(warning => warning.fileId === file.id) ? "unknown" : "available",
-      availabilityError: warnings.find(warning => warning.fileId === file.id)?.error || "" })) }), missingFileIds, warnings, ...(cleanup ? { cleanup } : {}) };
+      availabilityError: warnings.find(warning => warning.fileId === file.id)?.error || "" }));
+    changes?.reconcile(files);
+    if (cached && (!changes || cleanup?.removedFileIds?.length)) cached.key = null;
+    return { group: present({ ...group, files }), missingFileIds, warnings, ...(cleanup ? { cleanup } : {}) };
     })();
     recheckTask = task;
     try { return await task; } finally { if (recheckTask === task) recheckTask = null; }
@@ -283,14 +344,16 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     const query = String(q).normalize("NFKC").trim().toLowerCase();
     if (query.length > 120 || groupId !== undefined && !/^[a-f0-9]{64}$/.test(String(groupId))) throw failure("清理范围无效。", 400);
     const task = (async () => {
-      const value = await snapshot({ refresh: true });
+      // Reload database ownership but inspect only the selected scope below.
+      const value = await snapshot({ refresh: true, indexOnly: true });
       const groups = value.groups.filter(group => (groupId === undefined || group.id === groupId)
         && (!query || matchesGroup(group, group.files, query)));
       const checked = await checkDuplicateAvailability({ groups }, roots);
       accepting();
       const files = checked.groups.flatMap(group => group.files);
       const result = await cleanupMissing(files.filter(file => file.availabilityStatus === "missing"));
-      cached = null;
+      changes?.reconcile(files);
+      if (cached && (!changes || result.removedFileIds.length)) cached.key = null;
       return { ...result, checkedFiles: files.length, uncertainFiles: files.filter(file => file.availabilityStatus === "unknown").length };
     })();
     recheckTask = task;
@@ -448,7 +511,7 @@ export function createDuplicateService({ dbPath, roots, resolveWork, resolveVide
     job.matches = [...hashes.values()].filter(ids => ids.length > 1).map(fileIds => ({ fileIds, bytes: group.files.find(file => file.id === fileIds[0]).size }));
     job.status = "complete";
   }
-  function beginStop() { closing = true; cached = null; checkOwner?.controller.abort(); }
+  function beginStop() { closing = true; cached = null; changes?.close(); checkOwner?.controller.abort(); }
   async function stop() {
     beginStop();
     const owner = workerOwner;

@@ -493,7 +493,9 @@ function updateGroup(group) {
 }
 function renderIndexPreview(page) {
   const label = page.previouslyChecked ? "上次核对" : "索引预览";
-  $("status").textContent = "正在核对本地文件，完成后会更新统计并开放比对。";
+  $("status").textContent = page.indexChanged ? "正在更新候选索引，随后只核对新增或有变化的文件。"
+    : page.pendingFiles ? `正在核对 ${count(page.pendingFiles)} 个候选文件，完成后可比对。`
+    : "正在核对本地文件，完成后会更新统计并开放比对。";
   $("resultCount").textContent = `${label} · ${count(page.total)} 组候选`;
   if (page.summary) {
     renderSummary(page.summary);
@@ -513,8 +515,8 @@ async function readCatalog(request, force) {
     q: search, offset: String(start), limit: String(INDEX_BATCH_SIZE), ...extra
   })}`, { signal: request.signal });
   const invalidCatalog = () => new Error("候选索引已变化，请重新读取候选。");
-  // A visit rechecks file presence. Only the explicit reload button discards
-  // unchanged database groups. Searches can use the verified snapshot.
+  // An unchanged index is already a complete first page. Only the explicit
+  // reload button requests a fresh database read and full availability pass.
   let first = await readPage(0, force ? { refresh: "1" } : catalog ? {} : { view: "index" });
   if (first?.availabilityPending) {
     request.signal.throwIfAborted();
@@ -732,8 +734,8 @@ $("cleanup").addEventListener("click", async () => {
     const warnings = fileWarnings(result);
     const scope = cleanupQuery ? `搜索「${cleanupQuery}」的候选中，` : "全部候选中，";
     status.textContent = `${scope}已清理 ${count(result.removedFileIds.length)} 条失效文件索引、${count(result.removedLocalWorkIds.length)} 条目录索引。作品资料、收藏和观看记录保留。${result.uncertainFiles ? ` ${count(result.uncertainFiles)} 份文件状态无法确认，已保留。` : ""}${warnings.length ? ` ${warnings.map(warning => warning.error).join(" ")}` : ""}`;
-    if (catalog) catalog.at = -Infinity;
-    if (active && cleanupView === view) await load({ force: true });
+    if (active && cleanupView === view) { catalog = null; await load(); }
+    else if (catalog) catalog.at = -Infinity;
   } catch (error) { status.textContent = error.message || "索引清理失败，请重试。"; status.classList.add("error"); }
   finally { cleaning = false; $("cleanup").disabled = loading; $("cleanup").textContent = "清理失效索引"; }
 });
@@ -746,5 +748,5 @@ function stepPage(step) {
 $("previous").addEventListener("click", () => stepPage(-1));
 $("next").addEventListener("click", () => stepPage(1));
 window.addEventListener("pagehide", () => { active = false; listRequest?.abort(); stopPolling(); if ($("reviewExport").open) $("reviewExport").close(); });
-window.addEventListener("pageshow", (event) => { if (event.persisted) { active = true; load(); } });
+window.addEventListener("pageshow", (event) => { if (event.persisted) { active = true; catalog = null; load(); } });
 load();

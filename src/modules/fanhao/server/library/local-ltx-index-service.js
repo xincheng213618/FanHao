@@ -9,6 +9,7 @@ import { ensureRealPathWithinRoots } from "../../../../platform/server/library-p
 import { hasIdentityTable } from "../people/person-identity.js";
 import { preserveVideoPlaybackIds } from "./video-playback-ids.js";
 import { backfillJasna } from "./jasna-backfill.js";
+import { watchLibraryRoot } from "./root-watch.js";
 import { tryRefreshLibrary } from "./refresh-receipts.js";
 
 const runFile = promisify(execFile);
@@ -233,7 +234,7 @@ export function createLocalLtxIndexer({ getDb, roots, videoExtensions, relativeF
     for (const root of watchRoots) {
       if (watchers.has(root)) continue;
       try {
-        const watcher = fs.watch(root, { recursive: true, persistent: false }, (event, name) => {
+        const watcher = watchLibraryRoot(root, (event, name) => {
           if (!name) return;
           const changedPath = path.resolve(root, name);
           const file = path.parse(changedPath);
@@ -245,10 +246,8 @@ export function createLocalLtxIndexer({ getDb, roots, videoExtensions, relativeF
               if (pathKey(output) !== pathKey(changedPath)) enqueue(output);
             }
           }
-        });
+        }, () => watchers.delete(root));
         watchers.set(root, watcher);
-        watcher.on("error", () => watcher.close());
-        watcher.on("close", () => watchers.delete(root));
       } catch { /* The indexed-path sweep also covers disconnected or unwatched roots. */ }
     }
   }

@@ -26,6 +26,8 @@ function replaceImport(before, after) {
 replaceImport('import fs from "node:fs/promises";', `const fs = globalThis.${binding}.fs;`);
 replaceImport('import { databaseFileRevision } from "../library/database-revision.js";',
   'const databaseFileRevision = async file => JSON.stringify(await fs.stat(file));');
+replaceImport('import { createDuplicateChanges } from "./changes.js";',
+  'const createDuplicateChanges = () => { throw new Error("Virtual snapshots must not subscribe to real library paths"); };');
 const guardImport = 'import { ensureRealPathWithinRoots } from ' + JSON.stringify("../../../../platform/server/library-path-safety.js") + ';';
 replaceImport(guardImport, `const ensureRealPathWithinRoots = globalThis.${binding}.guard;`);
 replaceImport('import { checkDuplicateAvailability } from ' + JSON.stringify("./availability.js") + ';',
